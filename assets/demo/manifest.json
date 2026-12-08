@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "machine_id": "actor",
+  "state_files": [
+    "states/base.json",
+    "states/flight.json",
+    "states/water.json",
+    "states/posture.json",
+    "states/action.json"
+  ],
+  "archetype_files": [
+    "archetypes/bird.json",
+    "archetypes/player.json",
+    "archetypes/fish.json"
+  ]
+}

@@ -1,0 +1,92 @@
+name: Performance
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Check out PR baseline
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+
+      - name: Test benchmark scripts
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        working-directory: candidate
+        run: python3 -m unittest discover -s scripts -p 'test_perf*.py'
+
+      - name: Build benchmark executables
+        run: |
+          results_dir="$GITHUB_WORKSPACE/perf-results"
+          mkdir -p "$results_dir"
+
+          build_perf() (
+            local side="$1"
+            local bin_dir="$RUNNER_TEMP/perf-bin/$side"
+            cd "$GITHUB_WORKSPACE/$side"
+            # Share compiled dependencies within a checkout, not between refs.
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/perf-target/$side"
+            mkdir -p "$bin_dir"
+            {
+              git rev-parse HEAD
+              rustc -Vv
+              cargo -V
+            } > "$results_dir/$side-build.txt"
+
+            cargo build --locked --release --example perf --no-default-features --features parallel-dispatch
+            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perf" "$bin_dir/latency"
+            cargo build --locked --release --example perf --no-default-features --features parallel-dispatch,perf-alloc
+            install -m 0755 "$CARGO_TARGET_DIR/release/examples/perf" "$bin_dir/allocation"
+          )
+
+          build_perf candidate
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            build_perf baseline
+          fi
+
+      - name: Run performance benchmarks
+        working-directory: candidate
+        run: |
+          args=(
+            --candidate-dir "$RUNNER_TEMP/perf-bin/candidate"
+            --output-dir "$GITHUB_WORKSPACE/perf-results"
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args+=(
+              --baseline-dir "$RUNNER_TEMP/perf-bin/baseline"
+              --baseline-manifest "$GITHUB_WORKSPACE/baseline/assets/demo/manifest.json"
+            )
+          fi
+          python3 scripts/perf_ci.py "${args[@]}"
+
+      - name: Upload performance results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: perf-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: perf-results/
+          if-no-files-found: warn
+          retention-days: 30

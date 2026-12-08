@@ -1,0 +1,5 @@
+{
+  "id": "fish",
+  "grant_capabilities": ["swim"],
+  "enable_states": ["actor.movement.swim"]
+}

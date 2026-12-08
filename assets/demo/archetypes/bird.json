@@ -1,0 +1,5 @@
+{
+  "id": "bird",
+  "grant_capabilities": ["walk", "flight", "attack"],
+  "enable_states": ["actor.movement.run", "actor.movement.fly", "actor.action.attack"]
+}

@@ -1,0 +1,29 @@
+{
+  "capabilities": ["swim"],
+  "states": [
+    {
+      "id": "actor.movement.swim",
+      "parent": "actor.movement",
+      "kind": "atomic",
+      "requires": ["swim"],
+      "entry": ["movement.swim"],
+      "on_revoke": {"policy": "fallback", "target": "actor.movement.idle"}
+    }
+  ],
+  "transitions": [
+    {
+      "id": "swim.start",
+      "source": "actor.movement",
+      "event": "swim",
+      "target": "actor.movement.swim",
+      "priority": 0
+    },
+    {
+      "id": "swim.stop",
+      "source": "actor.movement.swim",
+      "event": "water.exit",
+      "target": "actor.movement.idle",
+      "priority": 0
+    }
+  ]
+}

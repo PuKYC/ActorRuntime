@@ -1,0 +1,51 @@
+# Actor Runtime v2
+
+基于 Bevy 0.19 和 plusthree 0.1.7 的 Actor 状态机。一个 World 中的 Actor 共享同一份只读 Machine，各自持有 Snapshot；Alive 内的移动、动作、姿态是三个状态机并行区域。ECS 默认串行分发，可选择在不同 Actor 之间并行。
+
+## 运行
+
+使用 Rust 1.98.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。
+
+```sh
+cargo run --locked --example demo
+cargo test --locked
+cargo test --locked --features parallel-dispatch
+```
+
+[demo.rs](<examples/demo.rs>) 从 [manifest.json](<assets/demo/manifest.json>) 加载一张图，在两个固定 Tick 中驱动三种 Actor：鸟飞行并攻击，玩家奔跑并重击，鱼游泳。重击结束后，玩家的速度恢复到仍保持蹲伏时的倍率。typed Builder 原型和 JSON 版本运行[同一套行为测试](<tests/runtime.rs>)，其中包含 1,024 个 Actor 的权限隔离测试；这不是性能基准。实测延迟、内存、分配次数和复现命令见[本机 Release 压测](<PERFORMANCE.md>)。
+
+## 持续性能基准
+
+[GitHub Actions 性能工作流](<.github/workflows/performance.yml>)在 PR 中配对测试基线与候选版本，推送到 `main` 时记录该版本，也可手动触发。在 Actions → Performance 的 Summary 查看延迟与分配，下载 Artifact 查看每次运行的 CSV。[测试口径与本地复现](<PERFORMANCE.md#github-actions-持续性能基准>)。
+
+## 接入 Bevy
+
+1. 注册 Rust Action / Guard，然后用 `load_actor_runtime` 读取 JSON（或用 `prototype()` 直接创建演示图）。把返回的 `ActorRuntime` 插入 World，安装 `ActorRuntimePlugin`，用 `spawn_actor` 创建实例。
+2. 在 `ActorSet::Collect` 中发送定向的 `CapabilityMessage` 和 `ActorMessage`。每个 Tick 内，同一实体、同一消息类型按 `(producer, sequence)` 升序处理；撞键的一组消息全部拒绝，不取先到的一条。为各生产者分配固定的 `producer`，生产者自己维护 `sequence`。
+3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。完成动作时，回传当初收到的 `ActionInstanceId`，不要读取当前动作的 ID 来填旧回调。
+
+装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；重击等活动状态也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算。若协调超限或内核报错，隔离该实例并取消其定时器，不影响其他 Actor。
+
+### 启用跨 Actor 并行
+
+在依赖中加入 `features = ["parallel-dispatch"]`，然后在装插件时或之后设置：
+
+```rust
+use actor_runtime::{ActorDispatchMode, ActorRuntimePlugin};
+
+// app 已安装宿主插件，也已插入 ActorRuntime。
+app.add_plugins(ActorRuntimePlugin)
+    .insert_resource(ActorDispatchMode::Parallel { min_actors: 1_000 });
+```
+
+- 使用宿主的 Bevy `ComputeTaskPool`（常规 `DefaultPlugins` / `MinimalPlugins` 已安装）。没有池、少于两个池线程，或本 Tick 不同收件目标数小于阈值（至少两个）时走串行；阈值不按 World 里生成的 Actor 数计。Wasm 保留串行。`ActorEffects::parallel_tasks()` 是本 Tick 提交的任务块数，0 表示未走并行分支。
+- 同一 Actor 内仍顺序执行权限、定时器和事件。不同 Actor 共用只读 Machine，不共用 Snapshot；工作线程暂存输出，合并时按串行的实体顺序提交 Effect、诊断和定时器操作。自定义 Action / Guard 不得依赖跨 Actor 回调次序、线程身份或可变全局状态；跨 Actor 交互应在 Bevy 系统中通过消息协调。
+- `parallel-dispatch` 会启用 Bevy 的多线程 Cargo feature，但插件不替换宿主的 executor。无数据冲突的其他 `FixedUpdate` 系统仍可由多线程 executor 调度并行；读本 Tick Actor 结果的系统仍应进入 `ApplyEffects` 或 `Simulate`。阈值请按自己的负载压测，不建议给稀疏 Tick 强制开启。
+
+## 扩展 JSON
+
+- Manifest 的 `schema_version` 为 `1`。按列表顺序合并片段，支持跨文件引用，不支持覆盖同名状态、转换或原型。同一源状态的同一触发条件，优先级高的候选先试；同优先级取声明顺序。
+- [基础状态](<assets/demo/states/base.json>) 定义根和生命周期；[飞行片段](<assets/demo/states/flight.json>) 展示可选状态、入口权限及撤销回退。[bird.json](<assets/demo/archetypes/bird.json>) 同时授予飞行能力和可选状态。目标及其可选祖先都要获准；隐式默认入口始终可用。
+- 转换支持事件、`type: "always"` 和 `type: "after"`（`delay_ms`）。JSON 只能引用已注册的 Rust 回调，不执行脚本；加载失败时返回文件及 JSON 路径，不发布部分构建的 Machine。
+
+目前不支持热重载、history、动态或多目标转换；普通转换不允许跨状态机并行区域。

@@ -1,0 +1,38 @@
+{
+  "states": [
+    {
+      "id": "actor.posture",
+      "parent": "actor.alive",
+      "kind": "compound",
+      "initial": "actor.posture.standing"
+    },
+    {
+      "id": "actor.posture.standing",
+      "parent": "actor.posture",
+      "kind": "atomic"
+    },
+    {
+      "id": "actor.posture.crouch",
+      "parent": "actor.posture",
+      "kind": "atomic",
+      "modifiers": {"movement.speed_multiplier": 0.8},
+      "on_revoke": {"policy": "fallback", "target": "actor.posture.standing"}
+    }
+  ],
+  "transitions": [
+    {
+      "id": "posture.crouch",
+      "source": "actor.posture.standing",
+      "event": "crouch",
+      "target": "actor.posture.crouch",
+      "priority": 0
+    },
+    {
+      "id": "posture.stand",
+      "source": "actor.posture.crouch",
+      "event": "stand",
+      "target": "actor.posture.standing",
+      "priority": 0
+    }
+  ]
+}

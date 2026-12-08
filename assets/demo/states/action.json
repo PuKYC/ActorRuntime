@@ -1,0 +1,74 @@
+{
+  "capabilities": ["attack", "heavy_attack", "flight"],
+  "events": ["action.finished"],
+  "states": [
+    {
+      "id": "actor.action",
+      "parent": "actor.alive",
+      "kind": "compound",
+      "initial": "actor.action.none"
+    },
+    {
+      "id": "actor.action.none",
+      "parent": "actor.action",
+      "kind": "atomic"
+    },
+    {
+      "id": "actor.action.attack",
+      "parent": "actor.action",
+      "kind": "atomic",
+      "requires": ["attack"],
+      "entry": ["action.attack.start"],
+      "exit": ["action.attack.stop"],
+      "on_revoke": {"policy": "fallback", "target": "actor.action.none"}
+    },
+    {
+      "id": "actor.action.heavy",
+      "parent": "actor.action",
+      "kind": "atomic",
+      "requires": ["attack", "heavy_attack"],
+      "blocks": ["flight"],
+      "modifiers": {"movement.speed_multiplier": 0.4},
+      "entry": ["action.heavy.start"],
+      "exit": ["action.heavy.stop"],
+      "on_revoke": {"policy": "fallback", "target": "actor.action.none"}
+    }
+  ],
+  "transitions": [
+    {
+      "id": "attack.start",
+      "source": "actor.action.none",
+      "event": "attack",
+      "target": "actor.action.attack",
+      "priority": 0
+    },
+    {
+      "id": "heavy.start",
+      "source": "actor.action.none",
+      "event": "attack.heavy",
+      "target": "actor.action.heavy",
+      "priority": 0
+    },
+    {
+      "id": "attack.finish",
+      "source": "actor.action.attack",
+      "event": "action.finished",
+      "target": "actor.action.none",
+      "priority": 0
+    },
+    {
+      "id": "heavy.finish",
+      "source": "actor.action.heavy",
+      "event": "action.finished",
+      "target": "actor.action.none",
+      "priority": 0
+    },
+    {
+      "id": "demo.timer",
+      "source": "actor.alive",
+      "event": "demo.timer",
+      "priority": 0,
+      "actions": ["demo.timer"]
+    }
+  ]
+}

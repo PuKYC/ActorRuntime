@@ -1,0 +1,30 @@
+{
+  "capabilities": ["flight"],
+  "states": [
+    {
+      "id": "actor.movement.fly",
+      "parent": "actor.movement",
+      "kind": "atomic",
+      "requires": ["flight"],
+      "entry": ["movement.flight.start"],
+      "exit": ["movement.flight.stop"],
+      "on_revoke": {"policy": "fallback", "target": "actor.movement.idle"}
+    }
+  ],
+  "transitions": [
+    {
+      "id": "flight.start",
+      "source": "actor.movement",
+      "event": "fly",
+      "target": "actor.movement.fly",
+      "priority": 0
+    },
+    {
+      "id": "flight.land",
+      "source": "actor.movement.fly",
+      "event": "land",
+      "target": "actor.movement.idle",
+      "priority": 0
+    }
+  ]
+}

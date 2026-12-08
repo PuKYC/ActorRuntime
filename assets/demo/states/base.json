@@ -1,0 +1,87 @@
+{
+  "capabilities": ["walk"],
+  "events": [
+    "move",
+    "stop",
+    "fly",
+    "land",
+    "swim",
+    "water.exit",
+    "attack",
+    "attack.heavy",
+    "action.finished",
+    "actor.die",
+    "actor.revive",
+    "crouch",
+    "stand",
+    "demo.timer"
+  ],
+  "states": [
+    {
+      "id": "actor",
+      "kind": "compound",
+      "initial": "actor.alive"
+    },
+    {
+      "id": "actor.alive",
+      "parent": "actor",
+      "kind": "parallel"
+    },
+    {
+      "id": "actor.dead",
+      "parent": "actor",
+      "kind": "atomic",
+      "entry": ["movement.idle"]
+    },
+    {
+      "id": "actor.movement",
+      "parent": "actor.alive",
+      "kind": "compound",
+      "initial": "actor.movement.idle"
+    },
+    {
+      "id": "actor.movement.idle",
+      "parent": "actor.movement",
+      "kind": "atomic",
+      "entry": ["movement.idle"]
+    },
+    {
+      "id": "actor.movement.run",
+      "parent": "actor.movement",
+      "kind": "atomic",
+      "requires": ["walk"],
+      "entry": ["movement.run"],
+      "on_revoke": {"policy": "fallback", "target": "actor.movement.idle"}
+    }
+  ],
+  "transitions": [
+    {
+      "id": "move.start",
+      "source": "actor.movement.idle",
+      "event": "move",
+      "target": "actor.movement.run",
+      "priority": 0
+    },
+    {
+      "id": "move.stop",
+      "source": "actor.movement.run",
+      "event": "stop",
+      "target": "actor.movement.idle",
+      "priority": 0
+    },
+    {
+      "id": "actor.die",
+      "source": "actor.alive",
+      "event": "actor.die",
+      "target": "actor.dead",
+      "priority": 0
+    },
+    {
+      "id": "actor.revive",
+      "source": "actor.dead",
+      "event": "actor.revive",
+      "target": "actor.alive",
+      "priority": 0
+    }
+  ]
+}
