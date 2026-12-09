@@ -162,11 +162,13 @@ struct StateMetadata {
     fallback: bool,
 }
 
-type StateIds = Arc<OnceLock<Vec<StateId>>>;
+pub(crate) type StateIds = Arc<OnceLock<Vec<StateId>>>;
 
 /// One immutable, compiled statechart for all actors in a World. IDs and
-/// archetypes belong to this particular compiled runtime.
+/// archetypes belong to this particular compiled runtime. Removing or replacing
+/// the resource permanently faults its existing actors, even if reinserted.
 #[derive(Resource)]
+#[component(immutable, on_discard = crate::dispatcher::runtime_discarded)]
 pub struct ActorRuntime {
     pub(crate) machine: Machine<Kernel>,
     names: BTreeMap<String, StateKey>,
@@ -174,7 +176,7 @@ pub struct ActorRuntime {
     event_names: BTreeMap<String, EventId>,
     archetype_names: BTreeMap<String, ArchetypeId>,
     archetypes: Vec<PermissionSource>,
-    state_ids: StateIds,
+    pub(crate) state_ids: StateIds,
     keys_by_id: Vec<StateKey>,
     metadata: Vec<StateMetadata>,
     requirements: Arc<Vec<Requirements>>,

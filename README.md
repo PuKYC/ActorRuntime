@@ -24,7 +24,9 @@ cargo test --locked --features parallel-dispatch
 2. 在 `ActorSet::Collect` 中发送定向的 `CapabilityMessage` 和 `ActorMessage`。每个 Tick 内，同一实体、同一消息类型按 `(producer, sequence)` 升序处理；撞键的一组消息全部拒绝，不取先到的一条。为各生产者分配固定的 `producer`，生产者自己维护 `sequence`。
 3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。完成动作时，回传当初收到的 `ActionInstanceId`，不要读取当前动作的 ID 来填旧回调。
 
-装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；重击等活动状态也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算。若协调超限或内核报错，隔离该实例并取消其定时器，不影响其他 Actor。
+装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；重击等活动状态也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算。若协调超限、内核报错或 Action 返回 `Err`，隔离该实例并取消其定时器，不影响其他 Actor。Action / Guard 的 `panic` 不在隔离保证内；库不捕获它，也不保证捕获后能安全继续分发。
+
+`ActorRuntime` 是只读资源。移除（包括 `World::resource_scope` 临时移出）或替换它，会立即隔离其现有实例，清理 Snapshot、定时器及未发布的初始通知。即使插回同一个 Runtime，旧实例仍保持 `fault()`，不再处理消息；需要重新调用 `spawn_actor` 创建实例。`take::<ActorInstance>()` 视为卸载，取出的实例即使插回原实体也不能恢复运行。不要用可变组件借用直接交换实例；`ActorEffects` 由插件维护，宿主应只读，不应移除或替换。
 
 ### 启用跨 Actor 并行
 

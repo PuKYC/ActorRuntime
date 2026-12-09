@@ -4,13 +4,13 @@ use std::{collections::HashMap, path::Path, time::Duration};
 
 use actor_runtime::{
     ActionIntent, ActionKind, ActorDispatchMode, ActorEffect, ActorEffects, ActorEvent,
-    ActorInstance, ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, ActorSet,
-    CallbackRegistry, CapabilityMessage, CapabilityUpdate, MovementIntent, MovementModifiers,
-    PermissionSource, RuntimeSettings, SourceToken, load_actor_runtime, prototype, spawn_actor,
+    ActorInstance, ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, CallbackRegistry,
+    CapabilityMessage, CapabilityUpdate, MovementIntent, MovementModifiers, PermissionSource,
+    RuntimeSettings, SourceToken, load_actor_runtime, prototype, spawn_actor,
 };
 use bevy::{
     app::FixedUpdate,
-    prelude::{App, Entity, IntoScheduleConfigs, World},
+    prelude::{App, Entity},
     tasks::{ComputeTaskPool, TaskPoolBuilder},
 };
 
@@ -432,112 +432,6 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
     assert_eq!(rearmed.actors[revived].action, Some(new));
 
     vec![armed, died, due, reborn, late, quiet, rearmed]
-}
-
-fn exercise_recycled_target(mode: ActorDispatchMode, parallel: bool) -> [Frame; 3] {
-    use ActorEffect::Signal;
-
-    let mut h = Harness::new(prototype().unwrap(), Some(mode));
-    let slot = ACTORS / 2;
-    let retired = h.actors[slot];
-    let replacement =
-        Entity::from_index_and_generation(retired.index(), retired.generation().after_versions(1));
-    let player = h.runtime().archetype_id("player").unwrap();
-    let arm = h.timer_event(4); // Tied deadlines at +2 and one late deadline at +4.
-
-    h.app.add_systems(
-        FixedUpdate,
-        (move |world: &mut World| {
-            if world.resource::<ActorEffects>().tick() != 3 {
-                return;
-            }
-            // Recycle the exact index without relying on allocator reuse order.
-            let temporary = spawn_actor(world, player).unwrap();
-            let fresh = world.entity_mut(temporary).take::<ActorInstance>().unwrap();
-            assert!(world.despawn(temporary));
-            let next_generation = world.despawn_no_free(retired).unwrap();
-            assert_eq!(next_generation, replacement);
-            world.spawn_at(next_generation, fresh).unwrap();
-        })
-        .after(ActorSet::UpdateCapabilities)
-        .before(ActorSet::Dispatch),
-    );
-    for i in (0..ACTORS).rev() {
-        h.event(i, order(0, 0), arm);
-    }
-    let armed = h.tick(parallel);
-    assert!(armed.actors.iter().all(|actor| actor.pending == 3));
-    assert!(h.tick(false).effects.is_empty());
-
-    // Both generations are in the prepared inbox: old due timers and a stale
-    // message, plus a valid message arming the same timer keys on the new actor.
-    h.event(slot, order(0, 0), h.timer_event(3));
-    h.event_to(replacement, order(0, 0), arm);
-    h.app.world_mut().run_schedule(FixedUpdate);
-    let world = h.app.world();
-    let output = world.resource::<ActorEffects>();
-    assert!(world.get::<ActorInstance>(retired).is_none());
-    assert_eq!(output.pending_timers(retired), 0);
-    assert!(
-        output
-            .effects()
-            .iter()
-            .all(|(entity, _)| *entity != retired)
-    );
-    h.actors[slot] = replacement;
-    h.labels.remove(&retired);
-    h.labels.insert(replacement, slot);
-    let due = h.capture(parallel);
-
-    let mut sorted: Vec<_> = (0..ACTORS).collect();
-    sorted.sort_unstable_by_key(|&i| h.actors[i]);
-    assert_eq!(
-        due.effects,
-        sorted
-            .iter()
-            .copied()
-            .filter(|&i| i != slot)
-            .flat_map(|i| [(i, Signal(5)), (i, Signal(6))])
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(due.actors[slot].pending, 3);
-    assert!(h.tick(false).effects.is_empty());
-
-    let late = h.tick(parallel);
-    let mut expected = Vec::new();
-    for i in sorted {
-        if i == slot {
-            expected.extend([(i, Signal(5)), (i, Signal(6))]);
-        } else {
-            expected.push((i, Signal(7)));
-        }
-    }
-    assert_eq!(late.effects, expected);
-    assert_eq!(late.actors[slot].pending, 1);
-    assert!(h.tick(false).effects.is_empty());
-
-    let last = h.tick(false);
-    assert_eq!(last.effects, [(slot, Signal(7))]);
-    assert!(last.actors.iter().all(|actor| actor.pending == 0));
-    [due, late, last]
-}
-
-#[test]
-fn recycled_target_after_due_timer_extraction_matches_serial() {
-    let serial = exercise_recycled_target(ActorDispatchMode::Serial, false);
-    let parallel = exercise_recycled_target(ActorDispatchMode::Parallel { min_actors: 2 }, true);
-    for (serial, parallel) in serial.iter().zip(&parallel) {
-        assert_eq!(parallel.effects, serial.effects, "tick {}", serial.tick);
-        assert_eq!(
-            parallel.diagnostics, serial.diagnostics,
-            "tick {}",
-            serial.tick
-        );
-        assert!(serial.diagnostics.is_empty(), "tick {}", serial.tick);
-        for (i, (actual, expected)) in parallel.actors.iter().zip(&serial.actors).enumerate() {
-            assert_eq!(actual, expected, "tick {}, actor {i}", serial.tick);
-        }
-    }
 }
 
 #[test]

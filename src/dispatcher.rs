@@ -3,12 +3,12 @@
 #[cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
 mod parallel;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use bevy::{
     ecs::{
-        entity_disabling::Disabled, lifecycle::HookContext, message::MessageCursor, query::Allow,
-        world::DeferredWorld,
+        entity::EntityHashSet, entity_disabling::Disabled, lifecycle::HookContext,
+        message::MessageCursor, query::Allow, world::DeferredWorld,
     },
     prelude::*,
 };
@@ -19,6 +19,7 @@ use crate::{
     ActionIntent, ActorEffect, ActorEvent, ActorRuntime, ArchetypeId, CapabilityId, MovementIntent,
     MovementModifiers, PermissionSource, SourceToken, StateKey,
     adapter::{Kernel, KernelEvent},
+    graph::StateIds,
     model::Intents,
     perf::{self, Sections},
     permissions::PermissionScratch,
@@ -26,6 +27,8 @@ use crate::{
 };
 
 const DEFAULT_TIMESTEP: Duration = Duration::from_micros(15_625);
+const RUNTIME_DISCARDED: &str = "ActorRuntime was removed or replaced";
+const ACTOR_DETACHED: &str = "ActorInstance was detached";
 
 /// The producer's deterministic ordering key. A producer must use a unique
 /// sequence per target and message kind within the next dispatch batch.
@@ -148,10 +151,13 @@ impl Plugin for ActorRuntimePlugin {
     }
 }
 
+/// An actor installed by [`spawn_actor`]. Removing or replacing the component
+/// unloads it; a value returned by Bevy's `take` cannot be reinserted as a live actor.
 #[derive(Component)]
-#[component(on_remove = actor_removed)]
+#[component(on_discard = actor_discarded)]
 pub struct ActorInstance {
     archetype: ArchetypeId,
+    runtime_ids: StateIds,
     snapshot: Option<Snapshot<Kernel>>,
     sources: BTreeMap<SourceToken, PermissionSource>,
     modifiers: MovementModifiers,
@@ -160,11 +166,12 @@ pub struct ActorInstance {
 
 impl ActorInstance {
     pub fn is_active(&self, runtime: &ActorRuntime, state: StateKey) -> bool {
-        self.snapshot.as_ref().is_some_and(|snapshot| {
-            runtime
-                .state_id(state)
-                .is_some_and(|id| snapshot.config().contains(id))
-        })
+        self.belongs_to(runtime)
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                runtime
+                    .state_id(state)
+                    .is_some_and(|id| snapshot.config().contains(id))
+            })
     }
 
     pub fn movement(&self) -> MovementIntent {
@@ -192,6 +199,18 @@ impl ActorInstance {
     /// An isolated actor no longer has a live Snapshot or accepts messages.
     pub fn fault(&self) -> Option<&str> {
         self.fault.as_deref()
+    }
+
+    fn belongs_to(&self, runtime: &ActorRuntime) -> bool {
+        // Each compilation owns a distinct ID map, even for identical definitions.
+        Arc::ptr_eq(&self.runtime_ids, &runtime.state_ids)
+    }
+
+    fn isolate(&mut self, fault: String) {
+        self.snapshot = None;
+        self.sources.clear();
+        self.modifiers = MovementModifiers::default();
+        self.fault = Some(fault);
     }
 }
 
@@ -240,12 +259,63 @@ impl ActorEffects {
     }
 }
 
-fn actor_removed(mut world: DeferredWorld, context: HookContext) {
+fn actor_discarded(mut world: DeferredWorld, context: HookContext) {
+    let entity = context.entity;
+    // Bevy runs discard before extracting the value for take or a component move.
+    if let Some(mut actor) = world.get_mut::<ActorInstance>(entity)
+        && actor.snapshot.is_some()
+    {
+        actor.isolate(ACTOR_DETACHED.into());
+    }
     if let Some(mut output) = world.get_resource_mut::<ActorEffects>() {
-        let entity = context.entity;
         output.timers.cancel_entity(entity);
         output.initial.retain(|(target, _)| *target != entity);
         output.effects.retain(|(target, _)| *target != entity);
+    }
+}
+
+pub(crate) fn runtime_discarded(mut world: DeferredWorld, context: HookContext) {
+    let Some(runtime) = world.get::<ActorRuntime>(context.entity) else {
+        return;
+    };
+    let Some(component) = world.component_id::<ActorInstance>() else {
+        return;
+    };
+    // This scan only runs on removal/replacement. Use the archetype index so
+    // disabled actors are included, even with custom Bevy query filters.
+    let archetypes = world.archetypes();
+    let Some(with_actors) = archetypes.component_index().get(&component) else {
+        return;
+    };
+    let affected: EntityHashSet = with_actors
+        .keys()
+        .flat_map(|&id| archetypes[id].entities())
+        .map(|entity| entity.id())
+        .filter(|&entity| {
+            world
+                .get::<ActorInstance>(entity)
+                .is_some_and(|actor| actor.snapshot.is_some() && actor.belongs_to(runtime))
+        })
+        .collect();
+    for &entity in &affected {
+        world
+            .get_mut::<ActorInstance>(entity)
+            .expect("actor still exists in the discard hook")
+            .isolate(RUNTIME_DISCARDED.into());
+    }
+    if !affected.is_empty()
+        && let Some(mut output) = world.get_resource_mut::<ActorEffects>()
+    {
+        for &entity in &affected {
+            // Cancel through the live map, including any timers already in the inbox.
+            output.timers.cancel_entity(entity);
+        }
+        output
+            .initial
+            .retain(|(target, _)| !affected.contains(target));
+        output
+            .effects
+            .retain(|(target, _)| !affected.contains(target));
     }
 }
 
@@ -264,6 +334,14 @@ pub enum SpawnError {
 /// Initializes an actor to its first stable configuration before inserting it.
 /// A failed initialization installs neither an entity nor its effects/timers.
 pub fn spawn_actor(world: &mut World, archetype: ArchetypeId) -> Result<Entity, SpawnError> {
+    spawn_actor_with(world, archetype, |world, actor| world.spawn(actor).id())
+}
+
+fn spawn_actor_with(
+    world: &mut World,
+    archetype: ArchetypeId,
+    insert: impl FnOnce(&mut World, ActorInstance) -> Entity,
+) -> Result<Entity, SpawnError> {
     let runtime = world
         .get_resource::<ActorRuntime>()
         .ok_or(SpawnError::MissingRuntime)?;
@@ -300,17 +378,21 @@ pub fn spawn_actor(world: &mut World, archetype: ArchetypeId) -> Result<Entity, 
     let after = snapshot.context().intents;
     let dead = runtime.dead(&snapshot);
 
-    let entity = world
-        .spawn(ActorInstance {
-            archetype,
-            snapshot: Some(snapshot),
-            sources,
-            modifiers,
-            fault: None,
-        })
-        .id();
-    // An On<Add, ActorInstance> observer may immediately remove or despawn it.
-    if world.get::<ActorInstance>(entity).is_some() {
+    let actor = ActorInstance {
+        archetype,
+        runtime_ids: Arc::clone(&runtime.state_ids),
+        snapshot: Some(snapshot),
+        sources,
+        modifiers,
+        fault: None,
+    };
+    let entity = insert(world, actor);
+    // Spawn observers can detach the instance or discard the runtime before
+    // spawn returns. Neither case may publish the old actor's initial work.
+    if world
+        .get::<ActorInstance>(entity)
+        .is_some_and(|actor| actor.snapshot.is_some())
+    {
         let mut output = world.resource_mut::<ActorEffects>();
         let output = &mut *output;
         scratch.commit(
@@ -570,7 +652,7 @@ fn run_actor(
     scratch: &mut Reconciler,
     output: &mut BatchOutput<impl TimerSink>,
 ) {
-    let (Some(runtime), Some(mut actor)) = (runtime, actor) else {
+    let Some(mut actor) = actor else {
         // A timer may have been extracted before its actor was removed.
         output.timers.cancel_all(entity);
         return;
@@ -580,15 +662,18 @@ fn run_actor(
     }
 
     let output_start = output.effects.len();
-    if let Err(fault) = dispatch_actor(entity, work, runtime, &mut actor, tick, scratch, output) {
+    let result = match runtime {
+        Some(runtime) if actor.belongs_to(runtime) => {
+            dispatch_actor(entity, work, runtime, &mut actor, tick, scratch, output)
+        }
+        Some(_) | None => Err(RUNTIME_DISCARDED.into()),
+    };
+    if let Err(fault) = result {
         // Earlier effects for this actor in the tick have not been observed.
         output.effects.truncate(output_start);
         output.timers.cancel_all(entity);
         output.diagnostics.push((entity, fault.clone()));
-        actor.snapshot = None;
-        actor.sources.clear();
-        actor.modifiers = MovementModifiers::default();
-        actor.fault = Some(fault);
+        actor.isolate(fault);
         scratch.discard();
     }
 }
@@ -1021,6 +1106,8 @@ mod tests {
         graph::{Definition, EventMatch, StateDef, StateKind, TransitionDef, Trigger, compile},
         prototype,
     };
+
+    mod lifecycle;
 
     fn app(runtime: ActorRuntime) -> App {
         let mut app = App::new();
