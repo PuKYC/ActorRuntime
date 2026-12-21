@@ -1031,7 +1031,7 @@ impl Reconciler {
         // transaction-local staging area; commit only after permissions settle.
         for effect in self.kernel.drain() {
             match effect {
-                Effect::Action(effect @ ActorEffect::Signal(_)) => self.signals.push(effect),
+                Effect::Action(effect) => record_effect(&mut self.signals, effect),
                 Effect::Schedule(timer) => {
                     let due = deadline(now, step, timer.delay).ok_or("timer deadline overflow")?;
                     self.timers.push(TimerOp::Schedule(timer.key, due));
@@ -1081,14 +1081,6 @@ impl Reconciler {
         if before.movement != after.movement {
             output.push((entity, ActorEffect::Movement(after.movement)));
         }
-        if before.action != after.action {
-            if let Some(action) = before.action {
-                output.push((entity, ActorEffect::ActionStopped(action)));
-            }
-            if let Some(action) = after.action {
-                output.push((entity, ActorEffect::ActionStarted(action)));
-            }
-        }
         output.extend(self.signals.drain(..).map(|effect| (entity, effect)));
     }
 
@@ -1096,6 +1088,43 @@ impl Reconciler {
         self.kernel.drain();
         self.timers.clear();
         self.signals.clear();
+    }
+}
+
+/// Exit and transition callbacks can both observe the same ending action
+/// during one microstep. Lifecycle notifications are idempotent per instance:
+/// one start, one execution, one stop, and no repeated phase entry.
+fn record_effect(signals: &mut Vec<ActorEffect>, effect: ActorEffect) {
+    let duplicate = match effect {
+        ActorEffect::ActionStarted(action) => signals.iter().any(|existing| {
+            matches!(
+                existing,
+                ActorEffect::ActionStarted(seen) if seen.instance == action.instance
+            )
+        }),
+        ActorEffect::ActionExecuted(action) => signals.iter().any(|existing| {
+            matches!(
+                existing,
+                ActorEffect::ActionExecuted(seen) if seen.instance == action.instance
+            )
+        }),
+        ActorEffect::ActionStopped(action) => signals.iter().any(|existing| {
+            matches!(
+                existing,
+                ActorEffect::ActionStopped(seen) if seen.instance == action.instance
+            )
+        }),
+        ActorEffect::ActionPhaseChanged(action) => signals.iter().any(|existing| {
+            matches!(
+                existing,
+                ActorEffect::ActionPhaseChanged(seen)
+                    if seen.instance == action.instance && seen.phase == action.phase
+            )
+        }),
+        ActorEffect::Movement(_) | ActorEffect::Signal(_) => false,
+    };
+    if !duplicate {
+        signals.push(effect);
     }
 }
 

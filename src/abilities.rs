@@ -56,14 +56,7 @@ impl AbilityRegistry {
     /// A repeat request can release a charge, stop a channel, or toggle off a
     /// toggle. Other templates ignore repeat requests while executing.
     pub(crate) fn repeat_allowed(&self, id: AbilityId, phase: AbilityPhase) -> bool {
-        let Some(def) = self.get(id) else {
-            return false;
-        };
-        use crate::AbilityTemplate as T;
-        match def.spec.template {
-            T::Charge => phase == AbilityPhase::Preparing,
-            T::Channel | T::Toggle => phase == AbilityPhase::Executing,
-            T::Instant | T::Cast => false,
-        }
+        self.get(id)
+            .is_some_and(|def| def.spec.repeat_transition(phase).is_some())
     }
 }

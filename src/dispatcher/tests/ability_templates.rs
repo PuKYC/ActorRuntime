@@ -174,6 +174,16 @@ fn pending(app: &App, target: Entity) -> usize {
         .pending_timers(target)
 }
 
+fn effects(app: &App, target: Entity) -> Vec<ActorEffect> {
+    app.world()
+        .resource::<ActorEffects>()
+        .effects()
+        .iter()
+        .filter(|(entity, _)| *entity == target)
+        .map(|(_, effect)| *effect)
+        .collect()
+}
+
 #[test]
 fn instant_ability_finishes_within_one_tick() {
     let mut app = app(ability_runtime(vec![(
@@ -186,6 +196,14 @@ fn instant_ability_finishes_within_one_tick() {
     assert_eq!(phase(&app, actor), None);
     assert_state(&app, actor, false);
     assert_eq!(pending(&app, actor), 0);
+    let observed = effects(&app, actor);
+    assert_eq!(observed.len(), 3, "{observed:?}");
+    let ActorEffect::ActionStarted(started) = observed[0] else {
+        panic!("expected ActionStarted, got {:?}", observed[0]);
+    };
+    assert_eq!(started.phase, AbilityPhase::Executing);
+    assert_eq!(observed[1], ActorEffect::ActionExecuted(started));
+    assert_eq!(observed[2], ActorEffect::ActionStopped(started));
 }
 
 #[test]
@@ -199,21 +217,77 @@ fn cast_progresses_through_timed_phases() {
     fixed(&mut app);
     assert_eq!(phase(&app, actor), Some(AbilityPhase::Preparing));
     assert_eq!(pending(&app, actor), 1);
+    let observed = effects(&app, actor);
+    assert_eq!(observed.len(), 1, "{observed:?}");
+    let ActorEffect::ActionStarted(preparing) = observed[0] else {
+        panic!("expected ActionStarted, got {:?}", observed[0]);
+    };
+    assert_eq!(preparing.phase, AbilityPhase::Preparing);
 
     fixed(&mut app);
     assert_eq!(phase(&app, actor), Some(AbilityPhase::Executing));
     assert_eq!(pending(&app, actor), 1);
+    let executing = ActionIntent {
+        phase: AbilityPhase::Executing,
+        ..preparing
+    };
+    assert_eq!(
+        effects(&app, actor),
+        [
+            ActorEffect::ActionPhaseChanged(executing),
+            ActorEffect::ActionExecuted(executing),
+        ]
+    );
 
     fixed(&mut app);
     assert_eq!(phase(&app, actor), Some(AbilityPhase::Executing));
+    assert!(effects(&app, actor).is_empty());
 
     fixed(&mut app);
     assert_eq!(phase(&app, actor), Some(AbilityPhase::Recovering));
     assert_eq!(pending(&app, actor), 1);
+    let recovering = ActionIntent {
+        phase: AbilityPhase::Recovering,
+        ..preparing
+    };
+    assert_eq!(
+        effects(&app, actor),
+        [ActorEffect::ActionPhaseChanged(recovering)]
+    );
 
     fixed(&mut app);
     assert_eq!(phase(&app, actor), None);
     assert_state(&app, actor, false);
+    assert_eq!(pending(&app, actor), 0);
+    assert_eq!(
+        effects(&app, actor),
+        [ActorEffect::ActionStopped(recovering)]
+    );
+}
+
+#[test]
+fn interrupting_before_execution_stops_without_executing() {
+    let mut app = app(ability_runtime(vec![(
+        "cast",
+        def(spec(AbilityTemplate::Cast, 50, 20, 10)),
+    )]));
+    let actor = spawn(app.world_mut(), "actor");
+    request(&mut app, actor, 1, "cast");
+    fixed(&mut app);
+    let preparing = action(&app, actor).unwrap();
+    assert_eq!(preparing.phase, AbilityPhase::Preparing);
+    assert_eq!(
+        effects(&app, actor),
+        [ActorEffect::ActionStarted(preparing)]
+    );
+
+    event(&mut app, actor, 2, ActorEvent::Die);
+    fixed(&mut app);
+    assert_eq!(action(&app, actor), None);
+    assert_eq!(
+        effects(&app, actor),
+        [ActorEffect::ActionStopped(preparing)]
+    );
     assert_eq!(pending(&app, actor), 0);
 }
 
@@ -234,12 +308,21 @@ fn charge_releases_on_repeat_and_ignores_extra_repeat() {
     fixed(&mut app);
     assert_eq!(phase(&app, actor), Some(AbilityPhase::Executing));
     assert_eq!(pending(&app, actor), 1);
+    let executing = action(&app, actor).unwrap();
+    assert_eq!(
+        effects(&app, actor),
+        [
+            ActorEffect::ActionPhaseChanged(executing),
+            ActorEffect::ActionExecuted(executing),
+        ]
+    );
 
     // A repeat during execution is not a valid release point for Charge.
     request(&mut app, actor, 3, "charge");
     fixed(&mut app);
     assert_eq!(phase(&app, actor), Some(AbilityPhase::Executing));
     assert_eq!(pending(&app, actor), 1);
+    assert!(effects(&app, actor).is_empty());
 
     // Execution expires into recovery; a repeat while recovering is ignored.
     request(&mut app, actor, 4, "charge");
@@ -269,12 +352,23 @@ fn channel_and_toggle_stay_active_until_repeat_closes_them() {
     assert_eq!(phase(&app, toggle_actor), Some(AbilityPhase::Executing));
     assert_eq!(pending(&app, channel_actor), 0);
     assert_eq!(pending(&app, toggle_actor), 0);
+    for target in [channel_actor, toggle_actor] {
+        let executing = action(&app, target).unwrap();
+        assert_eq!(
+            effects(&app, target),
+            [
+                ActorEffect::ActionStarted(executing),
+                ActorEffect::ActionExecuted(executing),
+            ]
+        );
+    }
 
     // A different ability request cannot replace or close the active one.
     request(&mut app, channel_actor, 2, "toggle");
     fixed(&mut app);
     assert_eq!(phase(&app, channel_actor), Some(AbilityPhase::Executing));
     assert_eq!(action(&app, channel_actor).unwrap().ability.index(), 0);
+    assert!(effects(&app, channel_actor).is_empty());
 
     request(&mut app, channel_actor, 3, "channel");
     request(&mut app, toggle_actor, 2, "toggle");
@@ -283,12 +377,28 @@ fn channel_and_toggle_stay_active_until_repeat_closes_them() {
     assert_eq!(phase(&app, toggle_actor), Some(AbilityPhase::Recovering));
     assert_eq!(pending(&app, channel_actor), 1);
     assert_eq!(pending(&app, toggle_actor), 1);
+    for target in [channel_actor, toggle_actor] {
+        let recovering = action(&app, target).unwrap();
+        assert_eq!(
+            effects(&app, target),
+            [ActorEffect::ActionPhaseChanged(recovering)]
+        );
+    }
+
+    let recovering = [channel_actor, toggle_actor].map(|target| {
+        let action = action(&app, target).unwrap();
+        assert_eq!(action.phase, AbilityPhase::Recovering);
+        action
+    });
 
     fixed(&mut app);
     assert_eq!(phase(&app, channel_actor), None);
     assert_eq!(phase(&app, toggle_actor), None);
     assert_state(&app, channel_actor, false);
     assert_state(&app, toggle_actor, false);
+    for (target, stopped) in [channel_actor, toggle_actor].into_iter().zip(recovering) {
+        assert_eq!(effects(&app, target), [ActorEffect::ActionStopped(stopped)]);
+    }
 }
 
 #[test]
@@ -316,6 +426,24 @@ fn zero_duration_phases_are_skipped() {
     request(&mut app, indefinite_channel, 1, "indefinite_channel");
     fixed(&mut app);
     assert_eq!(phase(&app, zero_cast), None);
+    let zero_events = effects(&app, zero_cast);
+    assert_eq!(zero_events.len(), 4, "{zero_events:?}");
+    let ActorEffect::ActionStarted(started) = zero_events[0] else {
+        panic!("expected ActionStarted, got {:?}", zero_events[0]);
+    };
+    assert_eq!(started.phase, AbilityPhase::Executing);
+    assert_eq!(zero_events[1], ActorEffect::ActionExecuted(started));
+    let recovering = ActionIntent {
+        phase: AbilityPhase::Recovering,
+        ..started
+    };
+    assert_eq!(
+        zero_events[2..],
+        [
+            ActorEffect::ActionPhaseChanged(recovering),
+            ActorEffect::ActionStopped(recovering),
+        ]
+    );
     assert_eq!(phase(&app, zero_charge), None);
     assert_eq!(phase(&app, skip_preparation), Some(AbilityPhase::Executing));
     assert_eq!(

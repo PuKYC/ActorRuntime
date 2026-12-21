@@ -224,7 +224,7 @@ fn invalid_source() -> CapabilityUpdate {
 }
 
 fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bool) -> Vec<Frame> {
-    use ActorEffect::{ActionStarted, ActionStopped, Movement, Signal};
+    use ActorEffect::{ActionExecuted, ActionStarted, ActionStopped, Movement, Signal};
     use MovementIntent::{Fly, Idle, Run};
 
     let mut h = Harness::new(runtime, mode);
@@ -304,6 +304,7 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
             effects.push((i, Movement(Fly)));
         }
         effects.push((i, ActionStarted(action)));
+        effects.push((i, ActionExecuted(action)));
         if i.is_multiple_of(5) {
             diagnostics.push((i, "duplicate actor message order Capability"));
         }
@@ -393,7 +394,13 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
     let reborn = h.tick(false);
     let new = reborn.actors[revived].action.unwrap();
     assert_ne!(new.instance, old.instance);
-    assert_eq!(reborn.effects, [(revived, ActionStarted(new))]);
+    assert_eq!(
+        reborn.effects,
+        [
+            (revived, ActionStarted(new)),
+            (revived, ActionExecuted(new)),
+        ]
+    );
     assert!(reborn.diagnostics.is_empty());
 
     // 35 ms rounds to four ticks. The old late timers fire at arm + 4,

@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use actor_runtime::{
-    AbilityPhase, ActorEffect, ActorEffects, ActorEvent, ActorInstance, ActorMessage, ActorOrder,
-    ActorRuntime, ActorRuntimePlugin, CapabilityId, CapabilityMessage, CapabilityUpdate,
-    MovementIntent, MovementModifiers, PermissionSource, RuntimeSettings, SourceToken, StateKey,
-    prototype, spawn_actor,
+    AbilityPhase, ActionIntent, ActorEffect, ActorEffects, ActorEvent, ActorInstance, ActorMessage,
+    ActorOrder, ActorRuntime, ActorRuntimePlugin, CapabilityId, CapabilityMessage,
+    CapabilityUpdate, MovementIntent, MovementModifiers, PermissionSource, RuntimeSettings,
+    SourceToken, StateKey, prototype, spawn_actor,
 };
 use bevy::{
     app::FixedUpdate,
@@ -237,9 +237,13 @@ fn orthogonal_run_attack(runtime: ActorRuntime) {
 
     h.step(player, h.ability("attack"));
     h.assert_default_alive(player);
+    let terminating = ActionIntent {
+        phase: AbilityPhase::Recovering,
+        ..attack
+    };
     assert!(
         h.effects(player)
-            .any(|effect| effect == ActorEffect::ActionStopped(attack))
+            .any(|effect| effect == ActorEffect::ActionStopped(terminating))
     );
 
     // Independently revoking Attack should not reset a legal Movement state.

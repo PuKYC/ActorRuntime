@@ -8,9 +8,9 @@ use plusthree::{
 };
 
 use crate::{
-    AbilityId, AbilityPhase, AbilitySpec, AbilityTemplate, ActionInstanceId, ActionIntent,
-    ActorEffect, ActorEvent, CapabilityId, EventId, MovementIntent, StateKey,
-    abilities::AbilityRegistry, model::Intents, permissions::PermissionView,
+    AbilityId, AbilityPhase, AbilitySpec, ActionInstanceId, ActionIntent, ActorEffect, ActorEvent,
+    CapabilityId, EventId, MovementIntent, StateKey, abilities::AbilityRegistry, model::Intents,
+    permissions::PermissionView,
 };
 
 /// Internal timer name used for ability phase deadlines. It is a named timer
@@ -163,6 +163,9 @@ pub(crate) fn clear_timers(a: &Args<'_, Kernel>, enq: &mut Enq<'_, Kernel>) -> O
     let Envelope::Event(KernelEvent::ClearTimers(names)) = a.event else {
         return None;
     };
+    if let Some(action) = a.context.intents.action {
+        enq.action(ActorEffect::ActionStopped(action));
+    }
     for name in names {
         enq.cancel(name.clone());
     }
@@ -235,7 +238,8 @@ impl ActionWriter<'_, '_> {
     }
 
     /// Starts an ability owned by the shared ExecutingAbility state. The
-    /// runtime schedules its phases as private events.
+    /// runtime schedules its phases as private events and publishes explicit
+    /// lifecycle notifications.
     pub fn start_ability(&mut self, ability: AbilityId) -> Result<ActionInstanceId, &'static str> {
         let spec = self
             .abilities
@@ -247,35 +251,29 @@ impl ActionWriter<'_, '_> {
             .checked_add(1)
             .ok_or("action instance ID exhausted")?;
         let instance = ActionInstanceId(self.last_action);
+        if let Some(previous) = self.intents.action {
+            self.enq.action(ActorEffect::ActionStopped(previous));
+        }
         self.enq.cancel(TimerName::from(ABILITY_TIMER));
-        let initial = match spec.template {
-            AbilityTemplate::Instant => AbilityPhase::Executing,
-            AbilityTemplate::Channel | AbilityTemplate::Toggle => AbilityPhase::Executing,
-            AbilityTemplate::Cast | AbilityTemplate::Charge => {
-                if !spec.preparation.is_zero() {
-                    AbilityPhase::Preparing
-                } else if !spec.execution.is_zero() {
-                    AbilityPhase::Executing
-                } else {
-                    AbilityPhase::Recovering
-                }
-            }
-        };
-        self.intents.action = Some(ActionIntent {
+        let initial = spec.initial_phase();
+        let action = ActionIntent {
             ability,
             instance,
             phase: initial,
-        });
-        match spec.template {
-            AbilityTemplate::Instant => {
-                self.enq.raise(KernelEvent::AbilityFinish(instance));
-            }
-            _ => self.schedule_phase(instance, &spec, initial, false)?,
+        };
+        self.intents.action = Some(action);
+        self.enq.action(ActorEffect::ActionStarted(action));
+        if initial == AbilityPhase::Executing {
+            self.enq.action(ActorEffect::ActionExecuted(action));
         }
+        self.schedule_phase(instance, &spec, initial, false)?;
         Ok(instance)
     }
 
     pub fn stop_action(&mut self) {
+        if let Some(action) = self.intents.action {
+            self.enq.action(ActorEffect::ActionStopped(action));
+        }
         self.enq.cancel(TimerName::from(ABILITY_TIMER));
         self.intents.action = None;
     }
@@ -307,6 +305,29 @@ impl ActionWriter<'_, '_> {
         }
     }
 
+    fn set_phase(
+        &mut self,
+        instance: ActionInstanceId,
+        phase: AbilityPhase,
+    ) -> Result<bool, &'static str> {
+        let Some(action) = self.intents.action else {
+            return Ok(false);
+        };
+        if action.instance != instance {
+            return Ok(false);
+        }
+        if action.phase == phase {
+            return Ok(true);
+        }
+        let action = ActionIntent { phase, ..action };
+        self.intents.action = Some(action);
+        self.enq.action(ActorEffect::ActionPhaseChanged(action));
+        if phase == AbilityPhase::Executing {
+            self.enq.action(ActorEffect::ActionExecuted(action));
+        }
+        Ok(true)
+    }
+
     fn schedule_phase(
         &mut self,
         instance: ActionInstanceId,
@@ -317,70 +338,36 @@ impl ActionWriter<'_, '_> {
         if cancel_previous {
             self.enq.cancel(TimerName::from(ABILITY_TIMER));
         }
-        let duration = match phase {
-            AbilityPhase::Preparing => spec.preparation,
-            AbilityPhase::Executing => spec.execution,
-            AbilityPhase::Recovering => spec.recovery,
-        };
-        let indefinite = match (spec.template, phase) {
-            (AbilityTemplate::Toggle, AbilityPhase::Executing) => true,
-            (AbilityTemplate::Channel, AbilityPhase::Executing) => duration.is_zero(),
-            _ => false,
-        };
-        if indefinite {
+        self.schedule_phase_inner(instance, spec, phase)
+    }
+
+    fn schedule_phase_inner(
+        &mut self,
+        instance: ActionInstanceId,
+        spec: &AbilitySpec,
+        phase: AbilityPhase,
+    ) -> Result<(), &'static str> {
+        if spec.is_indefinite(phase) {
             return Ok(());
         }
+        let duration = spec.phase_duration(phase);
         if !duration.is_zero() {
-            let next = match phase {
-                AbilityPhase::Preparing => Some(AbilityPhase::Executing),
-                AbilityPhase::Executing => Some(AbilityPhase::Recovering),
-                AbilityPhase::Recovering => None,
-            };
             self.enq.raise_after(
-                KernelEvent::AbilityPhase { instance, next },
+                KernelEvent::AbilityPhase {
+                    instance,
+                    next: spec.next_phase(phase),
+                },
                 duration,
                 Some(TimerName::from(ABILITY_TIMER)),
             );
             return Ok(());
         }
-        self.skip_zero_phase(instance, *spec, phase, cancel_previous)
-    }
-
-    fn skip_zero_phase(
-        &mut self,
-        instance: ActionInstanceId,
-        spec: AbilitySpec,
-        phase: AbilityPhase,
-        cancel_previous: bool,
-    ) -> Result<(), &'static str> {
-        let next = match phase {
-            AbilityPhase::Preparing => Some(AbilityPhase::Executing),
-            AbilityPhase::Executing => Some(AbilityPhase::Recovering),
-            AbilityPhase::Recovering => None,
-        };
-        match next {
+        match spec.next_phase(phase) {
             Some(next_phase) => {
-                if let Some(action) = self.intents.action.as_mut() {
-                    action.phase = next_phase;
+                if self.set_phase(instance, next_phase)? {
+                    self.schedule_phase_inner(instance, spec, next_phase)?;
                 }
-                let duration = match next_phase {
-                    AbilityPhase::Preparing => spec.preparation,
-                    AbilityPhase::Executing => spec.execution,
-                    AbilityPhase::Recovering => spec.recovery,
-                };
-                let indefinite = match (spec.template, next_phase) {
-                    (AbilityTemplate::Toggle, AbilityPhase::Executing) => true,
-                    (AbilityTemplate::Channel, AbilityPhase::Executing) => duration.is_zero(),
-                    _ => false,
-                };
-                if indefinite {
-                    return Ok(());
-                }
-                if duration.is_zero() {
-                    self.skip_zero_phase(instance, spec, next_phase, cancel_previous)
-                } else {
-                    self.schedule_phase(instance, &spec, next_phase, cancel_previous)
-                }
+                Ok(())
             }
             None => {
                 self.enq.raise(KernelEvent::AbilityFinish(instance));
@@ -407,10 +394,10 @@ impl ActionWriter<'_, '_> {
             .spec;
         match next {
             Some(phase) => {
-                if let Some(action) = self.intents.action.as_mut() {
-                    action.phase = phase;
+                if self.set_phase(instance, phase)? {
+                    self.schedule_phase(instance, &spec, phase, true)?;
                 }
-                self.schedule_phase(instance, &spec, phase, true)
+                Ok(())
             }
             None => {
                 self.enq.raise(KernelEvent::AbilityFinish(instance));
@@ -431,21 +418,12 @@ impl ActionWriter<'_, '_> {
             .get(ability)
             .ok_or("active ability is missing from the runtime")?
             .spec;
-        match (spec.template, action.phase) {
-            (AbilityTemplate::Charge, AbilityPhase::Preparing) => {
-                if let Some(action) = self.intents.action.as_mut() {
-                    action.phase = AbilityPhase::Executing;
-                }
-                self.schedule_phase(action.instance, &spec, AbilityPhase::Executing, true)
-            }
-            (AbilityTemplate::Toggle | AbilityTemplate::Channel, AbilityPhase::Executing) => {
-                if let Some(action) = self.intents.action.as_mut() {
-                    action.phase = AbilityPhase::Recovering;
-                }
-                self.schedule_phase(action.instance, &spec, AbilityPhase::Recovering, true)
-            }
-            _ => Ok(()),
+        if let Some(phase) = spec.repeat_transition(action.phase)
+            && self.set_phase(action.instance, phase)?
+        {
+            self.schedule_phase(action.instance, &spec, phase, true)?;
         }
+        Ok(())
     }
 
     fn finish_ability(&mut self, instance: ActionInstanceId) {

@@ -22,7 +22,7 @@ cargo test --locked --features parallel-dispatch
 
 1. 注册 Rust Action / Guard，然后用 `load_actor_runtime` 读取 JSON（或用 `prototype()` 直接创建演示图）。把返回的 `ActorRuntime` 插入 World，安装 `ActorRuntimePlugin`，用 `spawn_actor` 创建实例。
 2. 在 `ActorSet::Collect` 中发送定向的 `CapabilityMessage` 和 `ActorMessage`。每个 Tick 内，同一实体、同一消息类型按 `(producer, sequence)` 升序处理；撞键的一组消息全部拒绝，不取先到的一条。为各生产者分配固定的 `producer`，生产者自己维护 `sequence`。
-3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。`ActionStarted` / `ActionStopped` 通知携带 `ActionInstanceId` 和阶段；实例 ID 在同一 Actor 上永不复用，过期的内部阶段或完成事件不会推进或结束新的动作实例。
+3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。动作生命周期通知明确区分四种语义：`ActionStarted` 表示新实例创建，`ActionPhaseChanged` 表示同一实例切换阶段，`ActionExecuted` 表示技能到达执行阶段且每个实例只报告一次，`ActionStopped` 表示实例终止并携带终止时的阶段。`Instant` 会在请求的同一 Tick 内依次发出开始、执行和终止通知，不再因为前后意图相同而丢失执行通知。实例 ID 在同一 Actor 上永不复用，过期的内部阶段或完成事件不会推进或结束新的动作实例。
 
 装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；活动状态与当前技能定义也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算；技能所需能力被撤销时，`executes_ability` 状态回退并释放该技能的阻断与修饰。若协调超限、内核报错或 Action 返回 `Err`，隔离该实例并取消其定时器，不影响其他 Actor。Action / Guard 的 `panic` 不在隔离保证内；库不捕获它，也不保证捕获后能安全继续分发。
 
@@ -46,15 +46,18 @@ app.add_plugins(ActorRuntimePlugin)
 
 ## 技能与共享执行状态
 
+当技能直接映射为状态节点时，技能数量的增长会同步增加状态图规模、转换定义和维护成本。`ActorRuntime` 将技能内容移入独立注册表，通过共享执行状态管理互斥关系，通过模板管理时间行为，使状态图复杂度与技能内容数量解耦。该设计适用于具有相似生命周期的技能；拥有独立复杂控制流的行为仍可通过专用状态图表达。
+
 - 技能内容存放在 `AbilityDef` 注册表（`spec`、`requires`、`blocks`、`modifiers`），不按技能数量扩展状态节点。状态图只保留一份共享执行状态（demo 中为 `actor.action.executing`，通过 `executes_ability: true` 标记）；该状态必须是原子状态并配置回退目标，增加技能只增加注册表条目，不增加状态节点。
 - 公共请求事件统一为 `ActorEvent::RequestAbility(AbilityId)`；通过 `ActorRuntime::request_ability("name")` 在 API 边界解析名称。技能执行期间，当前 `ActionIntent` 携带技能 ID、实例 ID 和阶段，技能的 `blocks` / `modifiers` 只在该动作存活期间参与权限协调。
-- 共享阶段为 `Preparing` → `Executing` → `Recovering`，模板决定行为：
+- 共享阶段为 `Preparing` → `Executing` → `Recovering`，阶段策略集中在 `AbilitySpec`（初始阶段、阶段时长、下一阶段、是否无限持续、重复请求转移），Adapter 只负责修改执行状态与调度定时器。模板决定行为：
   - `Instant`：请求后在同一 Tick 内立即完成。
   - `Cast`：按 `preparation` / `execution` / `recovery` 时长自动推进阶段；零时长阶段跳过。
   - `Charge`：从 `Preparing` 开始（零时长阶段跳过）；在 `Preparing` 再次请求同一技能会取消准备计时并进入 `Executing`，随后按时长自动推进。
   - `Channel`：进入 `Executing` 后保持；`execution` 为零时无限持续，直到再次请求同一技能进入 `Recovering`；非零时长会按 `execution` 自动进入 `Recovering`。
   - `Toggle`：进入 `Executing` 后保持，直到再次请求同一技能进入 `Recovering`。
 - 重复请求仅在 `Charge/Preparing`、`Channel/Executing`、`Toggle/Executing` 生效；`Instant` / `Cast` 以及非释放阶段的重复请求会被忽略，也不能用另一个技能的请求替换当前技能。
+- 零时长阶段不会创建定时器，会在同一宏步内立即推进；阶段推进仍按发生顺序发出 `ActionPhaseChanged`，若随后直接完成也会在同一 Tick 发出 `ActionStopped`。进入 `Executing` 时发出一次 `ActionExecuted`，准备阶段被中断的技能不会发出执行通知。
 - 阶段推进与完成使用私有内核事件 `AbilityPhase` / `AbilityFinish` 和内部命名定时器；`ActorEvent` 不提供对应变体，也不能通过 `custom_event` 或 `Custom` 事件伪造。死亡、卸载或回退会取消技能计时器并清理动作意图。
 
 ## 扩展 JSON
