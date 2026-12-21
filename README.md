@@ -4,6 +4,8 @@
 
 ## 运行
 
+当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.2.1（Extension API Stabilization）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
+
 使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
 ```sh
@@ -13,6 +15,7 @@ cargo test --locked --no-default-features
 cargo test --locked --features parallel-dispatch
 cargo test --locked --no-default-features --features parallel-dispatch
 cargo test --locked --all-features
+cargo test --locked --doc
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
@@ -21,13 +24,17 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 ## 扩展与无 JSON 构建
 
-Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorSet`](<src/dispatcher/plugin.rs>) 阶段接入，不需要修改核心调度器。固定 Tick 的完整时序、各阶段可见的数据、消息延迟规则，以及无 JSON 时的公开 Rust Builder 用法，见[扩展运行时](<EXTENDING.md>)。可直接运行的扩展示例是 [custom_plugin.rs](<examples/custom_plugin.rs>)，阶段顺序与反馈延迟由 [extensions.rs](<tests/extensions.rs>) 回归。
+Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorSet`](<src/dispatcher/plugin.rs>) 阶段接入，不需要修改核心调度器。固定 Tick 的完整时序、各阶段可见的数据、消息延迟规则、Actor 生命周期语义、同阶段插件的 Bevy `SystemSet` 排序方式，以及无 JSON 时的公开 Rust Builder 用法，见[扩展运行时](<EXTENDING.md>)。可直接运行的扩展示例是 [custom_plugin.rs](<examples/custom_plugin.rs>) 和验收用冰冻插件 [freeze_plugin.rs](<examples/freeze_plugin.rs>)；阶段顺序与反馈延迟由 [extensions.rs](<tests/extensions.rs>) 回归，生命周期时序由 [lifecycle.rs](<tests/lifecycle.rs>) 回归，多插件组合见 [composition.rs](<tests/composition.rs>)，随机事件序列及串并行差分见 [randomized.rs](<tests/randomized.rs>)。
+
+扩展公共 API 的补充：`ActorProducer` 为每个逻辑生产者维护单调序号并直接生成 `ActorOrder`；`ExtensionIdAllocator::allocate_source_token_allocator()` 为需要在运行时动态创建权限来源的插件预留互不相交的 `SourceToken` 命名空间，插件只需持有自己的 `SourceTokenAllocator`，分配结果不依赖 Bevy 系统调度顺序。`ActorSet` 标记为 `#[non_exhaustive]`，旧代码若对它做无通配符的穷举 `match` 需要补 `_ =>`，作为 Bevy `SystemSet` 使用则不受影响。
 
 默认启用 `assets-json`。关闭默认 feature 后，JSON 加载器及其依赖不会编译，但 `ActorBuilder`、typed 图、`spawn_actor` 和 `ActorRuntimePlugin` 仍可用；[tests/builder.rs](<tests/builder.rs>) 覆盖这条路径。
 
 ## 持续性能基准
 
 [GitHub Actions 性能工作流](<.github/workflows/performance.yml>)在 PR 中配对测试基线与候选版本，推送到 `main` 时记录该版本，也可手动触发。在 Actions → Performance 的 Summary 查看延迟与分配，下载 Artifact 查看每次运行的 CSV。[测试口径与本地复现](<PERFORMANCE.md#github-actions-持续性能基准>)。
+
+[CI](<.github/workflows/ci.yml>)除五组 feature 组合的测试与 Clippy 外，还运行文档测试（README 与 EXTENDING 中的可运行示例）、`cargo doc -D warnings`、可运行示例以及 Rust 1.95.0 最低版本检查。
 
 ## 接入 Bevy
 
@@ -44,11 +51,16 @@ Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorS
 在依赖中加入 `features = ["parallel-dispatch"]`，然后在装插件时或之后设置：
 
 ```rust
-use actor_runtime::{ActorDispatchMode, ActorRuntimePlugin};
-
+# use bevy::prelude::*;
+# use actor_runtime::{ActorDispatchMode, ActorRuntimePlugin};
+#
+# let mut app = App::new();
+# #[cfg(feature = "parallel-dispatch")]
+# {
 // app 已安装宿主插件，也已插入 ActorRuntime。
 app.add_plugins(ActorRuntimePlugin)
     .insert_resource(ActorDispatchMode::Parallel { min_actors: 1_000 });
+# }
 ```
 
 - 使用宿主的 Bevy `ComputeTaskPool`（常规 `DefaultPlugins` / `MinimalPlugins` 已安装）。没有池、少于两个池线程，或本 Tick 不同收件目标数小于阈值（至少两个）时走串行；阈值不按 World 里生成的 Actor 数计。Wasm 保留串行。`ActorEffects::parallel_tasks()` 是本 Tick 提交的任务块数，0 表示未走并行分支。
@@ -73,9 +85,9 @@ app.add_plugins(ActorRuntimePlugin)
 
 ## 扩展 JSON
 
-- Manifest 的 `schema_version` 为 `1`。按列表顺序合并片段，支持跨文件引用，不支持覆盖同名状态、转换或原型。同一源状态的同一触发条件，优先级高的候选先试；同优先级取声明顺序。
+- Manifest 的 `schema_version` 为 `1`。按列表顺序合并片段，支持跨文件引用，不支持覆盖同名状态、转换、能力、技能或原型。`capabilities` / `events` 是集合式声明，重复出现幂等并保留首次 ID；Rust Builder 则拒绝所有命名空间的重复声明。同一源状态的同一触发条件，优先级高的候选先试；同优先级取声明顺序。
 - [基础状态](<assets/demo/states/base.json>) 定义根和生命周期；[飞行片段](<assets/demo/states/flight.json>) 展示可选状态、入口权限及撤销回退。[bird.json](<assets/demo/archetypes/bird.json>) 同时授予飞行能力和可选状态。目标及其可选祖先都要获准；隐式默认入口始终可用。
-- JSON 的 `abilities` 定义技能：`id`、`template`（`instant` / `cast` / `charge` / `channel` / `toggle`，默认 `cast`）、`preparation_ms` / `execution_ms` / `recovery_ms`、`requires` / `blocks` 能力列表及 `modifiers`。状态通过 `executes_ability: true` 标记共享执行状态；`ability.request` / `ability.phase` / `ability.finish` 是保留的内建事件名，旧名称 `attack`、`attack.heavy`、`action.finished` 会被拒绝。
+- JSON 的 `abilities` 定义技能：`id`、`template`（`instant` / `cast` / `charge` / `channel` / `toggle`，默认 `cast`）、`preparation_ms` / `execution_ms` / `recovery_ms`、`requires` / `blocks` 能力列表及 `modifiers`。状态通过 `executes_ability: true` 标记共享执行状态；`ability.request` / `ability.phase` / `ability.finish` 是内建事件名，可声明但不能构造为自定义事件；旧名称 `attack`、`attack.heavy`、`action.finished`、`capabilities.changed` 在 JSON 与 Builder 共用的编译校验阶段于事件声明处统一拒绝。
 - 转换支持事件、`type: "always"` 和 `type: "after"`（`delay_ms`）。JSON 只能引用已注册的 Rust 回调，不执行脚本；加载失败时返回文件及 JSON 路径，不发布部分构建的 Machine。
 
 目前不支持热重载、history、动态或多目标转换；普通转换不允许跨状态机并行区域。

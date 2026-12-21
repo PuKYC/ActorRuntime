@@ -16,6 +16,56 @@ pub const MAX_SPEED_MULTIPLIER: f32 = 8.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceToken(pub u64);
 
+/// Deterministic runtime allocator for permission source tokens.
+///
+/// Reserve one allocator per extension plugin at app-build time through
+/// [`ExtensionIdAllocator::allocate_source_token_allocator`](crate::ExtensionIdAllocator::allocate_source_token_allocator).
+/// The plugin owns its allocator (for example in a resource or `Local`) and
+/// calls [`allocate`](Self::allocate) only from its own systems. Because no
+/// two plugins share an allocator, their source-token ranges are disjoint and
+/// execution order between unrelated plugins cannot affect the tokens they
+/// produce. This is the recommended way to create tokens for permission
+/// sources that come and go at runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceTokenAllocator {
+    next: u64,
+    end: u64,
+}
+
+impl SourceTokenAllocator {
+    pub(crate) const fn new(next: u64, end: u64) -> Self {
+        Self { next, end }
+    }
+
+    /// Allocate the next token from this plugin's reserved namespace.
+    ///
+    /// Panics when the reserved namespace is exhausted.
+    pub fn allocate(&mut self) -> SourceToken {
+        self.try_allocate()
+            .expect("extension source token namespace exhausted")
+    }
+
+    /// Allocate the next token, returning `None` when the namespace is full.
+    pub fn try_allocate(&mut self) -> Option<SourceToken> {
+        if self.next >= self.end {
+            return None;
+        }
+        let token = SourceToken(self.next);
+        self.next += 1;
+        Some(token)
+    }
+
+    /// Number of tokens still available in this namespace.
+    pub fn remaining(&self) -> u64 {
+        self.end - self.next
+    }
+
+    /// Whether every token in this namespace has been allocated.
+    pub fn is_exhausted(&self) -> bool {
+        self.next >= self.end
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PermissionSource {
     pub grant_states: Vec<StateKey>,

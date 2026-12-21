@@ -15,7 +15,7 @@ struct ActionCounter {
 
 #[derive(Resource, Clone, Copy)]
 struct ActionCounterIds {
-    producer: u32,
+    producer: ActorProducer,
     source: SourceToken,
 }
 
@@ -30,7 +30,7 @@ impl Plugin for ActionCounterPlugin {
 fn count_actions(
     runtime: Res<ActorRuntime>,
     effects: Res<ActorEffects>,
-    ids: Res<ActionCounterIds>,
+    mut ids: ResMut<ActionCounterIds>,
     mut counters: Query<&mut ActionCounter>,
     mut capabilities: MessageWriter<CapabilityMessage>,
 ) {
@@ -49,10 +49,7 @@ fn count_actions(
             // fixed tick rather than mutating the actor during dispatch.
             capabilities.write(CapabilityMessage {
                 target: entity,
-                order: ActorOrder {
-                    producer: ids.producer,
-                    sequence: 1,
-                },
+                order: ids.producer.next_order(),
                 update: CapabilityUpdate::Set(
                     ids.source,
                     PermissionSource {
@@ -84,7 +81,7 @@ fn main() {
         )
     };
     app.insert_resource(ActionCounterIds {
-        producer: plugin_producer,
+        producer: ActorProducer::new(plugin_producer),
         source: plugin_source,
     })
     .add_plugins(ActionCounterPlugin);

@@ -9,7 +9,7 @@ use super::{
     dispatch::dispatch,
     inbox::{Inbox, begin_tick, collect, prepare_work},
 };
-use crate::SourceToken;
+use crate::{SourceToken, SourceTokenAllocator};
 
 /// Deterministic fixed-tick phases. Producer systems run in `Collect`;
 /// extension modules can attach work around dispatch and simulation using the
@@ -52,7 +52,7 @@ pub struct RuntimeSettings {
     /// Maximum accepted messages and live timer firings per actor per tick.
     /// Exceeding the limit isolates the actor instead of silently dropping work.
     pub max_events_per_entity: usize,
-    /// Used when Bevy has no Time<Fixed> resource. Zero uses the default.
+    /// Used when Bevy has no `Time<Fixed>` resource. Zero uses the default.
     /// Timer delays are rounded up to at least one tick at scheduling time.
     pub fixed_timestep: Duration,
 }
@@ -86,9 +86,11 @@ pub enum ActorDispatchMode {
 /// identifies one permission source on an actor. Reusing a producer ID for
 /// unrelated producers can make their ordering keys collide, and sharing a
 /// source token between two live sources makes `CapabilityUpdate::Set` replace
-/// the earlier source. Allocate both from this resource while the app is being
-/// built, keep the returned IDs for the extension's lifetime, and let each
-/// producer maintain its own monotonic `sequence` counter.
+/// the earlier source. Allocate producer IDs and dynamic source-token
+/// namespaces from this resource while the app is being built, keep the
+/// returned values for the extension's lifetime, and use
+/// [`ActorProducer`](crate::ActorProducer) for each producer's monotonic
+/// `sequence` counter.
 ///
 /// The allocator is monotonic and never reuses an ID. Manually chosen IDs may
 /// be mixed with it only when the host reserves disjoint ranges. Allocation
@@ -114,7 +116,8 @@ impl ExtensionIdAllocator {
     }
 
     /// Allocate a token for one live permission source instance (buff,
-    /// equipment item, skill restriction, and so on).
+    /// equipment item, skill restriction, and so on) chosen while the app is
+    /// being built.
     ///
     /// Panics if the source token space is exhausted.
     pub fn allocate_source_token(&mut self) -> SourceToken {
@@ -124,6 +127,33 @@ impl ExtensionIdAllocator {
             .checked_add(1)
             .expect("extension source token space exhausted");
         SourceToken(id)
+    }
+
+    /// Reserve a disjoint namespace for runtime-created source tokens.
+    ///
+    /// Call this once per extension plugin while building the app, store the
+    /// returned [`SourceTokenAllocator`] in a plugin-owned resource or
+    /// `Local`, and allocate from it only inside that plugin's systems. Each
+    /// namespace contains 2^32 tokens, so unrelated plugins cannot collide on
+    /// an actor regardless of Bevy system ordering, and a plugin's token
+    /// sequence depends only on its own deterministic work.
+    ///
+    /// Panics if the source token namespace space is exhausted.
+    pub fn allocate_source_token_allocator(&mut self) -> SourceTokenAllocator {
+        const BLOCK_SIZE: u64 = 1 << 32;
+        let remainder = self.next_source_token % BLOCK_SIZE;
+        let base = if remainder == 0 {
+            self.next_source_token
+        } else {
+            self.next_source_token
+                .checked_add(BLOCK_SIZE - remainder)
+                .expect("extension source token space exhausted")
+        };
+        let end = base
+            .checked_add(BLOCK_SIZE)
+            .expect("extension source token space exhausted");
+        self.next_source_token = end;
+        SourceTokenAllocator::new(base, end)
     }
 }
 

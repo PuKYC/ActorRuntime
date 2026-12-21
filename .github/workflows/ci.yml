@@ -22,6 +22,52 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - name: Run documentation tests
+        run: |
+          cargo test --locked --doc
+          cargo test --locked --doc --all-features
+
+      - name: Check rustdoc warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --all-features
+
+      - name: Run runnable examples
+        run: |
+          cargo run --locked --example custom_plugin
+          cargo run --locked --example freeze_plugin
+          cargo run --locked --example demo
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    name: minimum Rust 1.95.0
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned MSRV toolchain
+        run: |
+          rustc -Vv
+          test "$(rustc --version | awk '{print $2}')" = "1.95.0"
+          cargo check --locked --all-targets --all-features
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

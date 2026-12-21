@@ -522,16 +522,11 @@ fn internal_ability_events_are_not_public_custom_events() {
     assets.write(
         "extra.json",
         json!({
-            "events": ["ability.request", "ability.phase", "ability.finish", "attack"],
+            "events": ["ability.request", "ability.phase", "ability.finish"],
         }),
     );
     let runtime = assets.load(&CallbackRegistry::default()).unwrap();
-    for name in [
-        "ability.request",
-        "ability.phase",
-        "ability.finish",
-        "attack",
-    ] {
+    for name in ["ability.request", "ability.phase", "ability.finish"] {
         assert!(runtime.event_id(name).is_some(), "{name} is declared");
         assert!(
             runtime.custom_event(name, 0).is_none(),
@@ -540,18 +535,68 @@ fn internal_ability_events_are_not_public_custom_events() {
     }
     assert!(runtime.custom_event("pulse", 0).is_some());
 
+    // Legacy reserved names are rejected in the shared compile validation at
+    // their declaration site, whether or not a transition references them.
+    for name in [
+        "attack",
+        "attack.heavy",
+        "action.finished",
+        "capabilities.changed",
+    ] {
+        assets.write(
+            "extra.json",
+            json!({
+                "events": [name],
+                "transitions": [{"id": "legacy", "source": "idle", "event": name}],
+            }),
+        );
+        assets.expect_error(
+            &CallbackRegistry::default(),
+            "extra.json",
+            "$.events[0]",
+            &format!("event {name:?} is reserved for the dispatcher"),
+        );
+    }
+}
+
+#[test]
+fn json_duplicate_declarations_are_idempotent_for_sets_but_not_definitions() {
+    let assets = Assets::new();
+    assets.manifest(&["base.json", "extra.json"], &[]);
+    // Capabilities and events are set-like declarations in JSON: repeating
+    // them in another fragment (or in the same list) keeps the first ID.
     assets.write(
         "extra.json",
         json!({
-            "events": ["attack"],
-            "transitions": [{"id": "legacy", "source": "idle", "event": "attack"}],
+            "capabilities": ["walk", "flight", "flight"],
+            "events": ["pulse", "pulse", "freeze"],
+            "states": [{"id": "extra", "parent": "region", "kind": "atomic"}],
+            "transitions": [{"id": "extra.noop", "source": "idle", "event": "freeze"}],
         }),
     );
+    let runtime = assets.load(&CallbackRegistry::default()).unwrap();
+    assert_eq!(runtime.capability_id("walk").unwrap().index(), 0);
+    assert_eq!(runtime.capability_id("flight").unwrap().index(), 1);
+    assert_eq!(runtime.event_id("pulse").unwrap().index(), 2);
+    assert_eq!(runtime.event_id("freeze").unwrap().index(), 3);
+    assert!(runtime.custom_event("freeze", 0).is_some());
+
+    // Definitions still have unique IDs with the first declaration reported.
+    assets.write(
+        "extra.json",
+        json!({
+            "states": [{"id": "idle", "parent": "region", "kind": "atomic"}],
+        }),
+    );
+    let first = assets.0.join("base.json");
     assets.expect_error(
         &CallbackRegistry::default(),
         "extra.json",
-        "$.transitions[0].event",
-        "event \"attack\" is reserved for the dispatcher",
+        "$.states[0].id",
+        &format!(
+            "duplicate ID \"idle\"; first declared at {}:$.states[4].id",
+            first.display()
+        ),
     );
 }
 

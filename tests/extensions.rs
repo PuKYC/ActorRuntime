@@ -913,3 +913,39 @@ fn extension_behavior_is_identical_under_serial_and_parallel_dispatch() {
     assert_eq!(serial.parallel_tasks, [0, 0]);
     assert!(parallel.parallel_tasks.iter().all(|&tasks| tasks > 1));
 }
+
+#[test]
+fn actor_producer_and_dynamic_source_token_namespaces_are_deterministic() {
+    let mut producer = ActorProducer::new(7);
+    assert_eq!(producer.id(), 7);
+    assert_eq!(producer.sequence(), 0);
+    assert_eq!(
+        producer.next_order(),
+        ActorOrder {
+            producer: 7,
+            sequence: 0
+        }
+    );
+    assert_eq!(
+        producer.next_order(),
+        ActorOrder {
+            producer: 7,
+            sequence: 1
+        }
+    );
+    assert_eq!(producer.sequence(), 2);
+
+    let mut allocator = ExtensionIdAllocator::default();
+    assert_eq!(allocator.allocate_source_token(), SourceToken(0));
+    let mut first = allocator.allocate_source_token_allocator();
+    let mut second = allocator.allocate_source_token_allocator();
+    let individual = allocator.allocate_source_token();
+    assert_eq!(first.remaining(), 1 << 32);
+    let a = first.allocate();
+    let b = first.allocate();
+    assert_eq!((a, b), (SourceToken(1 << 32), SourceToken((1 << 32) + 1)));
+    assert_eq!(first.remaining(), (1 << 32) - 2);
+    assert_eq!(second.allocate(), SourceToken(2 << 32));
+    assert_eq!(individual, SourceToken(3 << 32));
+    assert!(!first.is_exhausted());
+}

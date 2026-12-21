@@ -353,6 +353,32 @@ impl ActorRuntime {
 const MAX_HIERARCHY_DEPTH: usize = 64;
 const MAX_MICROSTEPS: u32 = 128;
 
+/// Validate that every declared event name can be classified by the shared
+/// compiler (public builtin, internal builtin, or custom), rejecting legacy
+/// names reserved by the dispatcher. JSON and Rust Builder both call this
+/// before resolving transition references.
+pub(crate) fn validate_event_names(names: &[String]) -> Result<(), BuildError> {
+    for name in names {
+        if EventMatch::named(EventId(0), name).is_none() {
+            return Err(BuildError::new(
+                BuildSection::Event,
+                name,
+                format!("event {name:?} is reserved for the dispatcher"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn index_event_names(names: &[String]) -> Result<BTreeMap<String, EventId>, BuildError> {
+    validate_event_names(names)?;
+    index_names(
+        names.iter().map(String::as_str),
+        EventId,
+        BuildSection::Event,
+    )
+}
+
 pub(crate) fn index_names<'a, I: Copy>(
     names: impl IntoIterator<Item = &'a str>,
     id: impl Fn(u32) -> I,
@@ -902,11 +928,7 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
     let abilities = Arc::new(AbilityRegistry::new(
         def.abilities.iter().map(|(_, def)| def.clone()).collect(),
     ));
-    let event_names = index_names(
-        def.events.iter().map(String::as_str),
-        EventId,
-        BuildSection::Event,
-    )?;
+    let event_names = index_event_names(&def.events)?;
     let archetype_names = index_names(
         def.archetypes.iter().map(|(name, _)| name.as_str()),
         ArchetypeId,

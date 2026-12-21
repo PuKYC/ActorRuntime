@@ -75,6 +75,26 @@ fn public_builder_constructs_a_runnable_chart_without_json() {
 }
 
 #[test]
+fn public_builder_rejects_reserved_events_at_declaration() {
+    for name in [
+        "attack",
+        "attack.heavy",
+        "action.finished",
+        "capabilities.changed",
+    ] {
+        let Err(error) = ActorBuilder::new("demo").event(name).build() else {
+            panic!("reserved event {name:?} must be rejected");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("event {name:?} is reserved for the dispatcher")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn public_builder_reports_invalid_names() {
     let Err(duplicate) = ActorBuilder::new("demo")
         .event("move")

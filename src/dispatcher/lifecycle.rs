@@ -33,6 +33,7 @@ pub struct ActorInstance {
     pub(super) snapshot: Option<Snapshot<Kernel>>,
     pub(super) sources: BTreeMap<SourceToken, PermissionSource>,
     pub(super) modifiers: MovementModifiers,
+    pub(super) spawn_tick: u64,
     fault: Option<String>,
 }
 
@@ -211,6 +212,7 @@ pub(super) fn spawn_actor_with(
         snapshot: Some(snapshot),
         sources,
         modifiers,
+        spawn_tick: tick.now,
         fault: None,
     };
     let entity = insert(world, actor);

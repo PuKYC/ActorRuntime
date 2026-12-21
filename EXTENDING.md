@@ -20,16 +20,119 @@
 
 `Collect` 是推荐的生产者阶段。`ApplyEffects`、`PostEffects`、`Simulate` 和 `PostSimulate` 都在本 Tick 的 `Dispatch` 之后，消息游标已经读过本 Tick 的批次，因此从这些阶段写出的消息不会回头影响当前 Tick，而是在下一 Tick 生效。这个延迟是有意的：扩展模块读取结果时，不会在同一个 Actor 上制造未定义的分派顺序。
 
-`ActorSet` 标记为 `#[non_exhaustive]`；后续版本可能增加扩展阶段，因此请把集合当作排序锚点，不要对枚举做穷举匹配。本 crate 的 `prelude` 只重导出运行时类型，不重导出 Bevy；使用方应显式同时引入 `bevy::prelude::*` 和 `actor_runtime::prelude::*`。
+在 Tick 进行中（`PreCollect`、`Collect`、`ApplyEffects` 等阶段）新创建的 Actor，其初始通知固定在下一 Tick 发布；创建当 Tick 写给它的事件和权限消息也会延后到下一 Tick，并与初始通知一起按“初始通知 → 权限更新 → 定时器 → 普通事件”的顺序处理。这样不会出现行为通知先于初始通知、或初始通知在 Actor 已经变化后才到达的过期通知。详见 [Actor 生命周期与 Effect 时序](#actor-生命周期与-effect-时序)。
 
-## 标识符分配规范
+本 crate 的 `prelude` 只重导出运行时类型，不重导出 Bevy；使用方应显式同时引入 `bevy::prelude::*` 和 `actor_runtime::prelude::*`。
 
-扩展消息使用两类标识符：
+## API 兼容性
 
-- `ActorOrder::producer` 按**逻辑生产者**分配，一经分配应保持稳定；每个生产者自己维护单调递增的 `sequence`，并保证同一 Tick 内每个目标、每种消息类型的 `sequence` 不重复。相同 `(producer, sequence)` 的消息组会被整体拒绝。
-- `SourceToken` 按**活跃权限来源实例**分配（一个 Buff 实例、一件装备、一条技能限制等）。同一 Actor 上两个独立来源共用 token 时，后写的 `CapabilityUpdate::Set` 会覆盖前者；`Remove` 也只会移除该 token。
+- `ActorSet` 是 `#[non_exhaustive]` 的公开枚举。如果旧代码对 `ActorSet` 写了不带通配符的穷举 `match`，升级到 v2.2 后需要补 `_ => ...` 分支；之后新增阶段不会迫使每个作为排序锚点使用的调用方改动。把 `ActorSet` 当作 Bevy `SystemSet` 使用（`.in_set(...)`、`.before(...)`、`.configure_sets(...)`）不受影响。
+- 本版本没有继续增加核心 `ActorSet` 成员。插件内部的先后顺序请使用 Bevy `SystemSet`、`.before()`、`.after()` 或 `.chain()` 表达；这些关系可以随插件一起安装，不会修改核心调度器。
+- 公开类型 `ActorOrder`、`SourceToken`、`ActorProducer`、`SourceTokenAllocator` 及消息结构保持字段/构造语义稳定；新增的运行时分配能力是增量 API。crate 的 package version 仍为 `0.1.0`，与内部架构里程碑的对应关系见 [CHANGELOG.md](<CHANGELOG.md>)。
 
-`ActorRuntimePlugin` 会初始化 `ExtensionIdAllocator` 资源。宿主在构建 App 时集中调用 `allocate_producer()` / `allocate_source_token()`，把结果存入自己的资源或插件配置；不要在调度系统中临时分配，因为 Bevy 不保证竞争同一资源的无关系统顺序。分配器单调递增且不复用 ID。手工指定 ID 与分配器混用时，宿主必须保证编号范围互不相交。当前阶段使用这个宿主集中分配方案；需要按名称查找或跨插件发布时，再考虑引入注册表。
+## Actor 生命周期与 Effect 时序
+
+扩展对 Actor 生命周期的处理语义如下，回归测试见 [`tests/lifecycle.rs`](tests/lifecycle.rs)：
+
+| 场景 | 行为 |
+| --- | --- |
+| 在 `PreCollect` 创建 Actor | Snapshot、定时器和初始意图立即安装；初始通知在下一 Tick 的 `Dispatch` 中发布，创建当 Tick 的 `ActorEffects` 不包含它 |
+| 在 `Collect` 创建并立即发送消息 | 初始通知与消息都延后到下一 Tick；同一批内先发布初始通知，再执行消息产生的行为 Effect |
+| 在 `ApplyEffects` 之后销毁 Actor | 丢弃钩子取消该实体的定时器，清除尚未发布的初始通知和本 Tick 结果；之后排队的消息找不到 Actor，不产生 Effect 或诊断 |
+| Actor 被隔离（`fault()` 为 `Some`） | 核心停止为该 Actor 分派并清空 Snapshot、权限来源和定时器；实体和扩展组件仍在。扩展系统必须检查 `ActorInstance::fault().is_none()`（或监听诊断）后跳过，否则会继续看到并处理该实体的组件 |
+| Actor 死亡 / 复活 | 实体、扩展组件和已设置的权限来源保留；动作实例与旧定时器失效。需要跨死亡保留的扩展数据可以放在普通 ECS 组件中，若不应保留则自行清理 |
+| 移除 `ActorInstance` 或实体 | 核心清理运行时痕迹；扩展组件由宿主拥有。要卸载 Actor 时建议直接 despawn 实体，或用 `On<Remove, ActorInstance>` 观察者/`RemovedComponents<ActorInstance>` 清理扩展数据。查询带 `With<ActorInstance>` 的扩展系统会自然停止看到已卸载 Actor |
+
+`ActorEffects` 是本 Tick 的结果视图；扩展在 `ApplyEffects` 写出的 `ActorMessage` / `CapabilityMessage` 下一 Tick 生效。不要在销毁 Actor 后假设残留消息会被迁移到新实体：消息目标是带代次的 `Entity`，旧代次不会命中新实例。
+
+## 标识符与序号分配规范
+
+扩展需要区分三类标识符；本版本只引入前两类，`EffectInstanceId` 留到 Effect 模块真正实现时再设计：
+
+| 标识符 | 分配时机 | 用途 |
+| --- | --- | --- |
+| Producer ID（经 `ActorProducer` 维护序号） | App 初始化 | 消息生产者；决定同一目标、同一消息类型的处理顺序 |
+| `SourceToken` | 宿主静态设置，或插件运行时动态分配 | 一个活跃权限来源实例（Buff、装备、技能限制等） |
+| `EffectInstanceId`（后续） | 运行时 | 未来的持久 Effect 实例 |
+
+- `ActorOrder::producer` 按**逻辑生产者**分配，一经分配保持稳定。每个生产者持有自己的 `ActorProducer`，用 `next_order()` 生成单调递增的 `sequence`，不要手工拼接相同序号；同一 Tick 内每个目标、每种消息类型的 `(producer, sequence)` 必须唯一，重复键的一组消息会全部拒绝：
+
+  ```rust
+  use actor_runtime::prelude::*;
+
+  let mut producer = ActorProducer::new(1);
+  let order = producer.next_order();
+  assert_eq!(order, ActorOrder { producer: 1, sequence: 0 });
+  ```
+
+- `SourceToken` 按**活跃权限来源实例**分配。同一 Actor 上两个独立来源共用 token 时，后写的 `CapabilityUpdate::Set` 会覆盖前者，`Remove` 只移除该 token；不同 Actor 可以使用相同的 token 数值。
+- 静态来源可在构建 App 时用 `ExtensionIdAllocator::allocate_source_token()` 一次分配一个；**运行时动态产生**的来源（会创建/销毁的 Buff、冻结、持续效果）推荐每个插件在构建 App 时调用 `allocate_source_token_allocator()` 预留一个互不相交的命名空间，把返回的 `SourceTokenAllocator` 放进插件自己的资源或 `Local`：
+
+  ```rust
+  use actor_runtime::prelude::*;
+
+  let mut allocator = ExtensionIdAllocator::default();
+  let mut plugin_tokens = allocator.allocate_source_token_allocator();
+  let first = plugin_tokens.allocate();
+  let second = plugin_tokens.allocate();
+  assert_ne!(first, second);
+  ```
+
+  每个命名空间有 2^32 个 token。插件只在自己的系统里、只从自己的 `SourceTokenAllocator` 分配，因此无关插件之间不存在资源竞争，Bevy 系统调度顺序不会影响 token 序列，串行与并行分发也得到相同的分配结果。
+- `ExtensionIdAllocator` 是宿主资源，单调递增且不复用 ID。不要在调度系统中临时 `ResMut<ExtensionIdAllocator>` 分配，因为 Bevy 不保证竞争同一资源的无关系统顺序；手工 ID 与分配器混用时，宿主必须保证编号范围互不相交。需要按名称查找或跨插件发布时，再考虑引入注册表。
+
+## 同阶段插件执行顺序
+
+`ActorSet` 是粗粒度的固定 Tick 锚点，不是插件内部顺序表。当多个插件都注册在 `ApplyEffects`（例如 Damage → Shield → Healing → Death）时，用 Bevy 的 `SystemSet` 配合 `.chain()` / `.before()` / `.after()` 表达内部顺序：
+
+```rust
+use actor_runtime::prelude::*;
+use bevy::prelude::*;
+
+#[derive(SystemSet, Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum CombatPhases {
+    Damage,
+    Shield,
+    Healing,
+    Death,
+}
+
+# fn apply_damage() {}
+# fn shield_absorb() {}
+# fn apply_healing() {}
+# fn death_check() {}
+
+fn configure_combat(app: &mut App) {
+    app.configure_sets(
+        FixedUpdate,
+        (
+            CombatPhases::Damage,
+            CombatPhases::Shield,
+            CombatPhases::Healing,
+            CombatPhases::Death,
+        )
+            .chain()
+            .in_set(ActorSet::ApplyEffects),
+    );
+    app.add_systems(
+        FixedUpdate,
+        (
+            apply_damage.in_set(CombatPhases::Damage),
+            shield_absorb.in_set(CombatPhases::Shield),
+            apply_healing.in_set(CombatPhases::Healing),
+            death_check.in_set(CombatPhases::Death),
+        ),
+    );
+}
+```
+
+这些自定义集合可以定义在插件 crate 中，不要求核心新增 `ActorSet` 成员。跨阶段顺序仍由 `ActorSet` 保证；同阶段内没有声明顺序的独立插件之间不要依赖执行次序。
+
+## 重复声明与保留事件
+
+- **保留事件**：旧名称 `attack`、`attack.heavy`、`action.finished`、`capabilities.changed` 在公共编译校验阶段被拒绝，错误指向事件声明本身，JSON 与 Rust Builder 行为一致。`ability.request` / `ability.phase` / `ability.finish` 是内部内建事件名：可以声明用于状态图转换，但不能通过 `custom_event` 构造为 `Custom` 事件。
+- **JSON 重复声明**：`capabilities` 与 `events` 是集合式声明，跨片段或同一列表重复出现是幂等的，保留首次分配的 ID；`states`、`transitions`、`abilities`、`archetypes` 是唯一定义，重复会报错并同时指出首次声明位置。
+- **Rust Builder 重复声明**：所有命名空间（包括 `event` 和 `capability`）都按顺序分配 ID，`ActorBuilder` 会拒绝重复名称。Builder 与 JSON 在名称解析、保留事件、未知引用、状态层级、转换和原型校验上共用同一套编译逻辑，重复标量声明上的这一差异是有意保留的：JSON 片段便于声明集合，Builder 要求显式唯一声明。
 
 ## 最小扩展插件
 
@@ -47,7 +150,7 @@ struct ActionCounter {
 
 #[derive(Resource, Clone, Copy)]
 struct ActionCounterIds {
-    producer: u32,
+    producer: ActorProducer,
     source: SourceToken,
 }
 
@@ -62,7 +165,7 @@ impl Plugin for ActionCounterPlugin {
 fn count_actions(
     runtime: Res<ActorRuntime>,
     effects: Res<ActorEffects>,
-    ids: Res<ActionCounterIds>,
+    mut ids: ResMut<ActionCounterIds>,
     mut counters: Query<&mut ActionCounter>,
     mut capabilities: MessageWriter<CapabilityMessage>,
 ) {
@@ -79,7 +182,7 @@ fn count_actions(
             let attack = runtime.capability_id("attack").unwrap();
             capabilities.write(CapabilityMessage {
                 target: entity,
-                order: ActorOrder { producer: ids.producer, sequence: 1 },
+                order: ids.producer.next_order(),
                 update: CapabilityUpdate::Set(
                     ids.source,
                     PermissionSource {
@@ -93,15 +196,15 @@ fn count_actions(
 }
 ```
 
-安装方式：
+安装方式（`ActionCounterPlugin` / `ActionCounterIds` 即上文定义）：
 
-```rust
+```rust,ignore
 app.add_plugins(ActorRuntimePlugin);
 
 let ids = {
     let mut allocator = app.world_mut().resource_mut::<ExtensionIdAllocator>();
     ActionCounterIds {
-        producer: allocator.allocate_producer(),
+        producer: ActorProducer::new(allocator.allocate_producer()),
         source: allocator.allocate_source_token(),
     }
 };
@@ -156,6 +259,8 @@ fn build() -> Result<ActorRuntime, BuildError> {
     ActorBuilder::new("demo")
         .event("move")
         .event("stop")
+        .event("actor.die")
+        .event("actor.revive")
         .capability("walk")
         .state(StateBuilder::compound("demo", "demo.alive"))
         .state(StateBuilder::parallel("demo.alive").parent("demo"))
@@ -174,6 +279,12 @@ fn build() -> Result<ActorRuntime, BuildError> {
         .transition(
             TransitionBuilder::event("stop", "run", "stop").target("idle"),
         )
+        .transition(
+            TransitionBuilder::event("die", "demo.alive", "actor.die").target("demo.dead"),
+        )
+        .transition(
+            TransitionBuilder::event("revive", "demo.dead", "actor.revive").target("demo.alive"),
+        )
         .archetype(
             ArchetypeBuilder::new("walker")
                 .grant_capabilities(["walk"])
@@ -181,9 +292,13 @@ fn build() -> Result<ActorRuntime, BuildError> {
         )
         .build()
 }
+
+let runtime = build().expect("builder example is valid");
+assert_eq!(runtime.machine_id(), "demo");
+assert_eq!(runtime.state_count(), 6);
 ```
 
-名称按声明顺序解析为 typed ID。转换和原型可以引用状态、能力、事件和技能名称；未知名称、重复名称、保留事件名以及层级/转换校验失败都会返回 `BuildError`。Builder 还支持：
+名称按声明顺序解析为 typed ID。转换和原型可以引用状态、能力、事件和技能名称；未知名称、重复名称、保留事件名以及层级/转换校验失败都会返回 `BuildError`。保留事件名在事件声明处统一校验，JSON 与 Builder 的重复声明语义差异见上文“重复声明与保留事件”。Builder 还支持：
 
 - `StateBuilder::entry` / `exit` / `blocks` / `modifiers` / `executes_ability` / `fallback`。
 - `TransitionBuilder::always` / `after` / `priority` / `guard` / `action`。
@@ -224,9 +339,9 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`、`parallel-dispatch`、`--no-default-features --features parallel-dispatch` 和 `--all-features` 五组组合，并在每组上运行测试与 Clippy。
+CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`、`parallel-dispatch`、`--no-default-features --features parallel-dispatch` 和 `--all-features` 五组组合，并在每组上运行测试与 Clippy；另有文档 job 运行 `cargo test --locked --doc`、`cargo doc --locked --no-deps --all-features`（警告视为错误）和可运行扩展示例，以及固定 Rust 1.95.0 的最低 Rust 版本检查。
 
-`demo` 和 `perf` 示例依赖 `assets-json`，因此分别声明了 `required-features = ["assets-json"]`。`custom_plugin` 和 `tests/builder.rs` 不依赖 JSON，可在 `--no-default-features` 下运行。
+`demo` 和 `perf` 示例依赖 `assets-json`，因此分别声明了 `required-features = ["assets-json"]`。`custom_plugin`、`freeze_plugin` 和 `tests/builder.rs` 不依赖 JSON，可在 `--no-default-features` 下运行。`freeze_plugin` 是验收样例：只使用公开 API、Bevy Plugin 和本指南实现一个具有持续时间、权限限制和自动解除功能的冰冻插件；[`tests/composition.rs`](tests/composition.rs) 验证它在串行与并行分发下结果一致。测试还包括随机事件序列不变量与串并行差分（[`tests/randomized.rs`](tests/randomized.rs)）以及 Builder/JSON 全量差分（[`tests/parity.rs`](tests/parity.rs)）。
 
 ## 扩展时必须保持的不变量
 

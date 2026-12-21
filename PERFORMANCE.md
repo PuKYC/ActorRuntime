@@ -1,6 +1,40 @@
 # Actor Runtime v2：本机 Release 性能实测
 
-> **历史基线说明**：本文所有数据均在共享技能模板重构（提交 `1c201fa`）之前、Rust 1.98.0 下采集，对应 `056f6bc` 及更早的实现，未在 Rust 1.95 与新的技能生命周期通知/Ability 注册表改动后重新测量。后续版本加入的 `ActionPhaseChanged` / `ActionExecuted` 通知、阶段策略重构和共享执行状态不在这些数字的覆盖范围内；比较新版本时应重新运行配对基准，不能直接把这些表格当作当前版本性能。
+> **基线说明**：文首 `v2.2.1 本机基线（2026-12-21）` 是当前 crate `0.1.0` 的参考采样，`plusthree 0.1.9 升级回归` 是同日版本间配对记录。其余表格为共享技能模板重构（提交 `1c201fa`）之前、Rust 1.98.0 下采集的历史数据，对应 `056f6bc` 及更早的实现，未在 Rust 1.95 与新的技能生命周期通知/Ability 注册表改动后重新测量。后续版本加入的 `ActionPhaseChanged` / `ActionExecuted` 通知、阶段策略重构和共享执行状态不在这些历史数字的覆盖范围内；比较新版本时应重新运行配对基准，不能直接把这些表格当作当前版本性能。
+
+## v2.2.1 本机基线（2026-12-21）
+
+这是当前 v2.2.1（package version `0.1.0`，包含共享能力执行、Actor 生命周期时序修复及扩展 API）在同一台 ARM64 Linux（PRoot）主机上的未配对 Release 采样：Rust 1.95.0，允许 7 个逻辑 CPU，World 固定 10,000 Actor，2 个 Bevy 计算线程，外层 `--executor single`，未固定 CPU 亲和性。用 `scripts/perf_ci.py` 做 3 轮，每轮延迟 300 Tick、分配 100 Tick，表中取三轮中位数；并行门槛 `--min-actors 64`。原始逐轮 CSV 保存在本地 `target/` 下，未纳入版本库。
+
+| 负载 | 收件 Actor | 分派 | P50 ms | P95 ms | P99 ms | 分配调用 / Tick | 分配字节 / Tick |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 空闲 | 0 | 串行 | 0.001 | 0.001 | 0.001 | 0.0 | 0.0 |
+| 移动 | 1,000 | 串行 | 0.444 | 0.557 | 0.588 | 0.0 | 0.0 |
+| 移动 | 1,000 | 并行 | 0.427 | 0.482 | 0.599 | 5.1 | 9,675.3 |
+| 移动 | 10,000 | 串行 | 4.737 | 4.843 | 4.910 | 0.0 | 0.0 |
+| 移动 | 10,000 | 并行 | 4.166 | 4.899 | 5.190 | 5.1 | 9,675.3 |
+| 移动＋动作 | 10,000 | 串行 | 13.015 | 16.095 | 16.154 | 0.0 | 0.0 |
+| 移动＋动作 | 10,000 | 并行 | 12.205 | 15.562 | 16.930 | 5.1 | 9,675.3 |
+| 撤权 | 10,000 | 串行 | 12.332 | 12.549 | 12.635 | 10,000.0 | 80,000.0 |
+| 撤权 | 10,000 | 并行 | 10.650 | 12.007 | 12.862 | 10,005.1 | 89,675.3 |
+| 定时器到期 | 1,000 | 串行 | 1.121 | 1.162 | 1.197 | 0.0 | 0.0 |
+| 定时器到期 | 1,000 | 并行 | 1.156 | 1.207 | 1.283 | 5.1 | 9,670.2 |
+| 定时器到期 | 10,000 | 串行 | 12.042 | 12.453 | 12.691 | 0.0 | 0.0 |
+| 定时器到期 | 10,000 | 并行 | 11.977 | 15.091 | 16.250 | 5.1 | 9,670.2 |
+
+热路径分配与同日 0.1.9 回归一致：串行移动、组合和到期定时器为 0 调用／0 B，串行撤权为 10,000 调用／80,000 B；并行非空闲负载的固定开销平均约 5.1 调用／9.7 KB，撤权额外承担线性权限消息分配。该结果是共享 PRoot 主机上的单次采样基线，不代表桌面 CPU 或完整游戏预算，也不替代同 runner 的配对回归；PR 性能门禁继续使用下文 [GitHub Actions 持续性能基准](<#github-actions-持续性能基准>)。
+
+复现命令（从仓库根目录执行）：
+
+~~~sh
+mkdir -p target
+bins=$(mktemp -d target/perf-ci.XXXXXX)
+cargo build --locked --release --example perf --no-default-features --features assets-json,parallel-dispatch
+cp target/release/examples/perf "$bins/latency"
+cargo build --locked --release --example perf --no-default-features --features assets-json,parallel-dispatch,perf-alloc
+cp target/release/examples/perf "$bins/allocation"
+python3 scripts/perf_ci.py --candidate-dir "$bins" --output-dir "$bins/results"
+~~~
 
 ## plusthree 0.1.9 升级回归（2026-12-21）
 

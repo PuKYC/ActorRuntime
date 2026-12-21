@@ -15,6 +15,7 @@ use thiserror::Error;
 use crate::abilities::AbilityDef;
 use crate::graph::{
     BuildSection, Definition, EventMatch, StateDef, StateKind, TransitionDef, Trigger, compile,
+    validate_event_names,
 };
 use crate::{
     AbilitySpec, AbilityTemplate, ActorRuntime, CapabilityId, EventId, GuardFn, MovementModifiers,
@@ -515,6 +516,10 @@ impl Merge {
         machine_id: String,
         registry: &CallbackRegistry,
     ) -> Result<ActorRuntime, LoadError> {
+        if let Err(error) = validate_event_names(&self.events.ordered) {
+            let at = self.events.site(&error.item).unwrap_or(machine);
+            return Err(at.error(error.to_string()));
+        }
         let resolve = Resolve {
             states: &self.states,
             capabilities: &self.capabilities,
@@ -696,9 +701,10 @@ impl Resolve<'_> {
                     .as_deref()
                     .ok_or_else(|| at.error("event transition requires an event name"))?;
                 let id = self.events.get(name, &at, "event")?;
-                Trigger::Event(EventMatch::named(EventId(id), name).ok_or_else(|| {
-                    at.error(format!("event {name:?} is reserved for the dispatcher"))
-                })?)
+                Trigger::Event(
+                    EventMatch::named(EventId(id), name)
+                        .expect("event names are validated before transition resolution"),
+                )
             }
             RawTrigger::Always | RawTrigger::After => {
                 if raw.event.is_some() {

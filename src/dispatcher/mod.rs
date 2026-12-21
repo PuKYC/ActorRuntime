@@ -18,7 +18,7 @@ use bevy::prelude::{Entity, Fixed, Resource, Time};
 
 use crate::{ActorEffect, perf::Sections, timers::TimerQueue};
 
-pub use inbox::{ActorMessage, ActorOrder, CapabilityMessage, CapabilityUpdate};
+pub use inbox::{ActorMessage, ActorOrder, ActorProducer, CapabilityMessage, CapabilityUpdate};
 pub use lifecycle::{ActorInstance, SpawnError, spawn_actor};
 pub use plugin::{
     ActorDispatchMode, ActorRuntimePlugin, ActorSet, ExtensionIdAllocator, RuntimeSettings,

@@ -26,10 +26,18 @@ pub use core::model::{
     ActorEffect, ActorEvent, ArchetypeId, CapabilityId, EventId, MovementIntent, StateKey,
 };
 pub use dispatcher::{
-    ActorDispatchMode, ActorEffects, ActorInstance, ActorMessage, ActorOrder, ActorRuntimePlugin,
-    ActorSet, CapabilityMessage, CapabilityUpdate, ExtensionIdAllocator, RuntimeSettings,
-    SpawnError, spawn_actor,
+    ActorDispatchMode, ActorEffects, ActorInstance, ActorMessage, ActorOrder, ActorProducer,
+    ActorRuntimePlugin, ActorSet, CapabilityMessage, CapabilityUpdate, ExtensionIdAllocator,
+    RuntimeSettings, SpawnError, spawn_actor,
 };
 pub use perf::Sections as DispatchSections;
-pub use permissions::{MovementModifiers, PermissionSource, SourceToken};
+pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};
 pub use prototype::prototype;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDocTests;
+
+#[cfg(doctest)]
+#[doc = include_str!("../EXTENDING.md")]
+struct ExtendingDocTests;

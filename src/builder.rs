@@ -7,12 +7,12 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use crate::{
-    AbilitySpec, ActorRuntime, CapabilityId, EventId, GuardFn, MovementModifiers, PermissionSource,
+    AbilitySpec, ActorRuntime, CapabilityId, GuardFn, MovementModifiers, PermissionSource,
     RegisteredAction, StateKey,
     abilities::AbilityDef,
     graph::{
         BuildError, BuildSection, Definition, EventMatch, StateDef, StateKind, TransitionDef,
-        Trigger, compile, index_names,
+        Trigger, compile, index_event_names, index_names,
     },
 };
 
@@ -87,11 +87,7 @@ impl ActorBuilder {
             CapabilityId,
             BuildSection::Capability,
         )?;
-        let event_ids = index_names(
-            self.events.iter().map(String::as_str),
-            EventId,
-            BuildSection::Event,
-        )?;
+        let event_ids = index_event_names(&self.events)?;
 
         let states = self
             .states
@@ -229,13 +225,8 @@ impl ActorBuilder {
                     TriggerBuilder::Event(event) => {
                         let id =
                             lookup(&event_ids, &event, BuildSection::Transition, &name, "event")?;
-                        let event = EventMatch::named(id, &event).ok_or_else(|| {
-                            BuildError::new(
-                                BuildSection::Transition,
-                                &name,
-                                format!("event {event:?} is reserved for the dispatcher"),
-                            )
-                        })?;
+                        let event = EventMatch::named(id, &event)
+                            .expect("event names are validated before transition resolution");
                         Trigger::Event(event)
                     }
                     TriggerBuilder::Always => Trigger::Always,

@@ -9,16 +9,17 @@
 //! ```
 //!
 //! Extension modules that only need the public interfaces can import this
-//! prelude and register systems in the documented [`ActorSet`](crate::ActorSet)
+//! prelude and register systems in the documented [`ActorSet`]
 //! phases.
 
 pub use crate::{
     AbilityId, AbilityPhase, AbilitySpec, AbilityTemplate, ActionArgs, ActionInstanceId,
     ActionIntent, ActionWriter, ActorDispatchMode, ActorEffect, ActorEffects, ActorEvent,
-    ActorInstance, ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, ActorSet,
-    BuildError, CapabilityId, CapabilityMessage, CapabilityUpdate, EventId, ExtensionIdAllocator,
-    GuardFn, MovementIntent, MovementModifiers, PermissionSource, RegisteredAction,
-    RuntimeSettings, SourceToken, SpawnError, StateKey, spawn_actor,
+    ActorInstance, ActorMessage, ActorOrder, ActorProducer, ActorRuntime, ActorRuntimePlugin,
+    ActorSet, BuildError, CapabilityId, CapabilityMessage, CapabilityUpdate, EventId,
+    ExtensionIdAllocator, GuardFn, MovementIntent, MovementModifiers, PermissionSource,
+    RegisteredAction, RuntimeSettings, SourceToken, SourceTokenAllocator, SpawnError, StateKey,
+    spawn_actor,
 };
 
 pub use crate::builder::{
