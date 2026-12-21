@@ -32,9 +32,14 @@ fn removing_and_reinserting_the_same_runtime_does_not_revive_actors() {
                 ..Default::default()
             },
         );
+        let attack = app
+            .world()
+            .resource::<ActorRuntime>()
+            .request_ability("attack")
+            .unwrap();
         event(&mut app, armed, 0, arm);
         event(&mut app, armed, 1, ActorEvent::Move);
-        event(&mut app, armed, 2, ActorEvent::Attack);
+        event(&mut app, armed, 2, attack);
         fixed(&mut app);
         let actor = app.world().get::<ActorInstance>(armed).unwrap();
         assert_eq!(actor.movement(), MovementIntent::Run);

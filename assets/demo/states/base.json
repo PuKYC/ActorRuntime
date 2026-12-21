@@ -1,5 +1,7 @@
 {
-  "capabilities": ["walk"],
+  "capabilities": [
+    "walk"
+  ],
   "events": [
     "move",
     "stop",
@@ -7,9 +9,9 @@
     "land",
     "swim",
     "water.exit",
-    "attack",
-    "attack.heavy",
-    "action.finished",
+    "ability.request",
+    "ability.phase",
+    "ability.finish",
     "actor.die",
     "actor.revive",
     "crouch",
@@ -31,7 +33,9 @@
       "id": "actor.dead",
       "parent": "actor",
       "kind": "atomic",
-      "entry": ["movement.idle"]
+      "entry": [
+        "movement.idle"
+      ]
     },
     {
       "id": "actor.movement",
@@ -43,15 +47,24 @@
       "id": "actor.movement.idle",
       "parent": "actor.movement",
       "kind": "atomic",
-      "entry": ["movement.idle"]
+      "entry": [
+        "movement.idle"
+      ]
     },
     {
       "id": "actor.movement.run",
       "parent": "actor.movement",
       "kind": "atomic",
-      "requires": ["walk"],
-      "entry": ["movement.run"],
-      "on_revoke": {"policy": "fallback", "target": "actor.movement.idle"}
+      "requires": [
+        "walk"
+      ],
+      "entry": [
+        "movement.run"
+      ],
+      "on_revoke": {
+        "policy": "fallback",
+        "target": "actor.movement.idle"
+      }
     }
   ],
   "transitions": [

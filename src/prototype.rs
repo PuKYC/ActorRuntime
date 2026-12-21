@@ -2,12 +2,15 @@
 
 use std::time::Duration;
 
+use crate::abilities::AbilityDef;
 use crate::adapter::{ActionArgs, ActionWriter, RegisteredAction};
 use crate::graph::{
     ActorRuntime, BuildError, Definition, EventMatch, StateDef, StateKind, TransitionDef, Trigger,
     compile,
 };
-use crate::model::{ActionKind, ActorEvent, CapabilityId, EventId, MovementIntent, StateKey};
+use crate::model::{
+    AbilitySpec, AbilityTemplate, ActorEvent, CapabilityId, EventId, MovementIntent, StateKey,
+};
 use crate::permissions::{MovementModifiers, PermissionSource};
 
 // State and capability keys are indices into their respective declarations below.
@@ -24,8 +27,7 @@ const STANDING: StateKey = StateKey(9);
 const CROUCH: StateKey = StateKey(10);
 const ACTION: StateKey = StateKey(11);
 const NONE: StateKey = StateKey(12);
-const ATTACK: StateKey = StateKey(13);
-const HEAVY: StateKey = StateKey(14);
+const EXECUTING: StateKey = StateKey(13);
 
 const WALK: CapabilityId = CapabilityId(0);
 const FLIGHT: CapabilityId = CapabilityId(1);
@@ -42,9 +44,9 @@ const EVENTS: &[&str] = &[
     "land",
     "swim",
     "water.exit",
-    "attack",
-    "attack.heavy",
-    "action.finished",
+    "ability.request",
+    "ability.phase",
+    "ability.finish",
     "actor.die",
     "actor.revive",
     "crouch",
@@ -59,6 +61,26 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
     compile(Definition {
         machine_id: "actor".into(),
         capabilities: CAPABILITIES.iter().map(|name| (*name).into()).collect(),
+        abilities: vec![
+            (
+                "attack".into(),
+                AbilityDef {
+                    spec: channel_spec(),
+                    requires: vec![CAN_ATTACK],
+                    blocks: Vec::new(),
+                    modifiers: MovementModifiers::default(),
+                },
+            ),
+            (
+                "heavy".into(),
+                AbilityDef {
+                    spec: channel_spec(),
+                    requires: vec![CAN_ATTACK, HEAVY_ATTACK],
+                    blocks: vec![FLIGHT],
+                    modifiers: speed(0.4),
+                },
+            ),
+        ],
         events: EVENTS.iter().map(|name| (*name).into()).collect(),
         states: vec![
             state("actor", None, Compound { initial: ALIVE }),
@@ -94,21 +116,9 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
             state("actor.action", Some(ALIVE), Compound { initial: NONE }),
             state("actor.action.none", Some(ACTION), Atomic),
             StateDef {
-                entry: vec![action_attack_start],
-                exit: vec![action_stop],
-                ..optional("actor.action.attack", ACTION, &[CAN_ATTACK], NONE)
-            },
-            StateDef {
-                blocks: vec![FLIGHT],
-                modifiers: speed(0.4),
-                entry: vec![action_heavy_start],
-                exit: vec![action_stop],
-                ..optional(
-                    "actor.action.heavy",
-                    ACTION,
-                    &[CAN_ATTACK, HEAVY_ATTACK],
-                    NONE,
-                )
+                fallback: Some(NONE),
+                executes_ability: true,
+                ..state("actor.action.executing", Some(ACTION), Atomic)
             },
         ],
         transitions: vec![
@@ -122,25 +132,34 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
             on("swim.stop", SWIM, "water.exit", Some(IDLE)),
             on("posture.crouch", STANDING, "crouch", Some(CROUCH)),
             on("posture.stand", CROUCH, "stand", Some(STANDING)),
-            on("attack.start", NONE, "attack", Some(ATTACK)),
-            on("heavy.start", NONE, "attack.heavy", Some(HEAVY)),
-            on("attack.finish", ATTACK, "action.finished", Some(NONE)),
-            on("heavy.finish", HEAVY, "action.finished", Some(NONE)),
+            on("ability.start", NONE, "ability.request", Some(EXECUTING)),
+            on("ability.repeat", EXECUTING, "ability.request", None),
+            on("ability.phase", EXECUTING, "ability.phase", None),
+            on("ability.finish", EXECUTING, "ability.finish", Some(NONE)),
             TransitionDef {
                 actions: vec![demo_timer],
                 ..on("demo.timer", ALIVE, TIMER_EVENT, None)
             },
         ],
         archetypes: vec![
-            archetype("bird", &[WALK, FLIGHT, CAN_ATTACK], &[RUN, FLY, ATTACK]),
+            archetype("bird", &[WALK, FLIGHT, CAN_ATTACK], &[RUN, FLY, EXECUTING]),
             archetype(
                 "player",
                 &[WALK, CAN_ATTACK, HEAVY_ATTACK],
-                &[RUN, CROUCH, ATTACK, HEAVY],
+                &[RUN, CROUCH, EXECUTING],
             ),
             archetype("fish", &[SWIMMING], &[SWIM]),
         ],
     })
+}
+
+fn channel_spec() -> AbilitySpec {
+    AbilitySpec {
+        template: AbilityTemplate::Channel,
+        preparation: Duration::ZERO,
+        execution: Duration::ZERO,
+        recovery: Duration::ZERO,
+    }
 }
 
 fn state(name: &str, parent: Option<StateKey>, kind: StateKind) -> StateDef {
@@ -154,6 +173,7 @@ fn state(name: &str, parent: Option<StateKey>, kind: StateKind) -> StateDef {
         entry: Vec::new(),
         exit: Vec::new(),
         fallback: None,
+        executes_ability: false,
     }
 }
 
@@ -218,10 +238,6 @@ pub(crate) fn demo_actions() -> &'static [(&'static str, RegisteredAction)] {
         ("movement.flight.start", movement_flight_start),
         ("movement.flight.stop", movement_idle),
         ("movement.swim", movement_swim),
-        ("action.attack.start", action_attack_start),
-        ("action.attack.stop", action_stop),
-        ("action.heavy.start", action_heavy_start),
-        ("action.heavy.stop", action_stop),
         ("demo.timer", demo_timer),
     ]
 }
@@ -252,27 +268,6 @@ fn movement_swim(
     writer: &mut ActionWriter<'_, '_>,
 ) -> Result<(), &'static str> {
     writer.movement(MovementIntent::Swim);
-    Ok(())
-}
-
-fn action_attack_start(
-    _: &ActionArgs<'_>,
-    writer: &mut ActionWriter<'_, '_>,
-) -> Result<(), &'static str> {
-    writer.start_action(ActionKind::Attack)?;
-    Ok(())
-}
-
-fn action_heavy_start(
-    _: &ActionArgs<'_>,
-    writer: &mut ActionWriter<'_, '_>,
-) -> Result<(), &'static str> {
-    writer.start_action(ActionKind::Heavy)?;
-    Ok(())
-}
-
-fn action_stop(_: &ActionArgs<'_>, writer: &mut ActionWriter<'_, '_>) -> Result<(), &'static str> {
-    writer.stop_action();
     Ok(())
 }
 

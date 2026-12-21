@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use actor_runtime::{
-    ActionKind, ActorEffect, ActorEffects, ActorEvent, ActorInstance, ActorMessage, ActorOrder,
+    AbilityPhase, ActorEffect, ActorEffects, ActorEvent, ActorInstance, ActorMessage, ActorOrder,
     ActorRuntime, ActorRuntimePlugin, CapabilityId, CapabilityMessage, CapabilityUpdate,
     MovementIntent, MovementModifiers, PermissionSource, RuntimeSettings, SourceToken, StateKey,
     prototype, spawn_actor,
@@ -62,8 +62,15 @@ impl Harness {
     }
 
     fn custom(&self, name: &str, payload: u64) -> ActorEvent {
-        let id = self.runtime().event_id(name).expect(name);
-        ActorEvent::Custom { id, payload }
+        self.runtime().custom_event(name, payload).expect(name)
+    }
+
+    fn ability(&self, name: &str) -> ActorEvent {
+        self.runtime().request_ability(name).expect(name)
+    }
+
+    fn ability_id(&self, name: &str) -> actor_runtime::AbilityId {
+        self.runtime().ability_id(name).expect(name)
     }
 
     fn is_active(&self, entity: Entity, state: &str) -> bool {
@@ -201,25 +208,26 @@ fn orthogonal_run_attack(runtime: ActorRuntime) {
     h.assert_default_alive(player);
 
     h.step(player, ActorEvent::Move);
-    h.step(player, ActorEvent::Attack);
+    h.step(player, h.ability("attack"));
     h.assert_active(
         player,
         &[
             "actor.movement.run",
-            "actor.action.attack",
+            "actor.action.executing",
             "actor.posture.standing",
         ],
     );
     assert_eq!(h.actor(player).movement(), MovementIntent::Run);
     let attack = h.actor(player).action().expect("attack started");
-    assert_eq!(attack.kind, ActionKind::Attack);
+    assert_eq!(attack.ability, h.ability_id("attack"));
+    assert_eq!(attack.phase, AbilityPhase::Executing);
     assert!(
         h.effects(player)
             .any(|effect| effect == ActorEffect::ActionStarted(attack))
     );
 
     h.step(player, ActorEvent::Stop);
-    h.assert_active(player, &["actor.movement.idle", "actor.action.attack"]);
+    h.assert_active(player, &["actor.movement.idle", "actor.action.executing"]);
     assert_eq!(h.actor(player).action(), Some(attack));
     assert_eq!(h.actor(player).movement(), MovementIntent::Idle);
     assert!(
@@ -227,7 +235,7 @@ fn orthogonal_run_attack(runtime: ActorRuntime) {
             .any(|effect| matches!(effect, ActorEffect::ActionStopped(_)))
     );
 
-    h.step(player, ActorEvent::ActionFinished(attack.instance));
+    h.step(player, h.ability("attack"));
     h.assert_default_alive(player);
     assert!(
         h.effects(player)
@@ -236,9 +244,9 @@ fn orthogonal_run_attack(runtime: ActorRuntime) {
 
     // Independently revoking Attack should not reset a legal Movement state.
     h.event(player, ActorEvent::Move);
-    h.event(player, ActorEvent::Attack);
+    h.event(player, h.ability("attack"));
     h.tick();
-    h.assert_active(player, &["actor.movement.run", "actor.action.attack"]);
+    h.assert_active(player, &["actor.movement.run", "actor.action.executing"]);
     h.update(
         player,
         CapabilityUpdate::Set(
@@ -276,19 +284,22 @@ fn one_update_revokes_two_regions_but_retains_posture(runtime: ActorRuntime) {
         ),
     );
     h.event(bird, ActorEvent::Fly);
-    h.event(bird, ActorEvent::Attack);
+    h.event(bird, h.ability("attack"));
     h.event(bird, crouch);
     h.tick();
     h.assert_active(
         bird,
         &[
             "actor.movement.fly",
-            "actor.action.attack",
+            "actor.action.executing",
             "actor.posture.crouch",
         ],
     );
     assert_eq!(h.actor(bird).movement(), MovementIntent::Fly);
-    assert_eq!(h.actor(bird).action().unwrap().kind, ActionKind::Attack);
+    assert_eq!(
+        h.actor(bird).action().unwrap().ability,
+        h.ability_id("attack")
+    );
     h.assert_speed(bird, 0.8);
 
     h.update(
@@ -332,19 +343,20 @@ fn heavy_and_buff_release_only_their_own_constraints(runtime: ActorRuntime) {
     h.step(player, ActorEvent::Fly);
     h.assert_active(player, &["actor.movement.fly", "actor.action.none"]);
 
-    h.step(player, ActorEvent::HeavyAttack);
-    h.assert_active(player, &["actor.movement.idle", "actor.action.heavy"]);
+    h.step(player, h.ability("heavy"));
+    h.assert_active(player, &["actor.movement.idle", "actor.action.executing"]);
     assert_eq!(h.actor(player).movement(), MovementIntent::Idle);
     let heavy = h
         .actor(player)
         .action()
         .expect("heavy attack survives stabilization");
-    assert_eq!(heavy.kind, ActionKind::Heavy);
+    assert_eq!(heavy.ability, h.ability_id("heavy"));
+    assert_eq!(heavy.phase, AbilityPhase::Executing);
     assert!(!h.actor(player).has_capability(flight));
     h.assert_speed(player, 0.4);
 
     h.step(player, ActorEvent::Fly);
-    h.assert_active(player, &["actor.movement.idle", "actor.action.heavy"]);
+    h.assert_active(player, &["actor.movement.idle", "actor.action.executing"]);
     assert_eq!(h.actor(player).action(), Some(heavy));
 
     let buff = SourceToken(14);
@@ -365,7 +377,7 @@ fn heavy_and_buff_release_only_their_own_constraints(runtime: ActorRuntime) {
     h.tick();
     h.assert_speed(player, 0.2);
 
-    h.step(player, ActorEvent::ActionFinished(heavy.instance));
+    h.step(player, h.ability("heavy"));
     h.assert_default_alive(player);
     assert!(!h.actor(player).has_capability(flight));
     h.assert_speed(player, 0.5);
@@ -524,7 +536,7 @@ fn death_revive_and_stale_action_instance(runtime: ActorRuntime) {
     );
     h.event(player, ActorEvent::Move);
     h.event(player, h.custom("crouch", 0));
-    h.event(player, ActorEvent::HeavyAttack);
+    h.event(player, h.ability("heavy"));
     h.step(player, h.custom("demo.timer", 4)); // Includes one timer due after revival.
     h.assert_signals(player, &[]);
     assert_eq!(h.output().pending_timers(player), 3);
@@ -532,13 +544,13 @@ fn death_revive_and_stale_action_instance(runtime: ActorRuntime) {
         player,
         &[
             "actor.movement.run",
-            "actor.action.heavy",
+            "actor.action.executing",
             "actor.posture.crouch",
         ],
     );
     assert_eq!(h.actor(player).movement(), MovementIntent::Run);
     let old = h.actor(player).action().unwrap();
-    assert_eq!(old.kind, ActionKind::Heavy);
+    assert_eq!(old.ability, h.ability_id("heavy"));
     h.assert_speed(player, 0.32);
     assert!(!h.actor(player).has_capability(flight));
 
@@ -569,19 +581,20 @@ fn death_revive_and_stale_action_instance(runtime: ActorRuntime) {
     h.step(player, ActorEvent::Revive);
     h.assert_default_alive(player);
     h.assert_signals(player, &[]);
-    h.step(player, ActorEvent::HeavyAttack);
+    h.step(player, h.ability("heavy"));
     let new = h.actor(player).action().unwrap();
-    assert_eq!(new.kind, old.kind);
+    assert_eq!(new.ability, old.ability);
+    assert_eq!(new.phase, AbilityPhase::Executing);
     assert_ne!(new.instance, old.instance);
     h.assert_signals(player, &[]);
 
     // The later timer would now reach actor.alive again if death didn't cancel it.
-    h.step(player, ActorEvent::ActionFinished(old.instance));
+    h.step(player, h.ability("heavy"));
     h.assert_signals(player, &[]);
-    h.assert_active(player, &["actor.action.heavy"]);
-    assert_eq!(h.actor(player).action(), Some(new));
-    h.step(player, ActorEvent::ActionFinished(new.instance));
-    h.assert_default_alive(player);
+    h.assert_active(player, &["actor.action.none"]);
+    assert_eq!(h.actor(player).action(), None);
+    // The old action instance cannot be finished or reused through public events.
+    assert_eq!(new.ability, old.ability);
 }
 
 fn actors_have_independent_events_and_permissions(runtime: ActorRuntime) {
@@ -600,15 +613,15 @@ fn actors_have_independent_events_and_permissions(runtime: ActorRuntime) {
     h.assert_default_alive(fish);
     h.event(bird, ActorEvent::Fly);
     h.event(fish, ActorEvent::Swim);
-    h.event(bird, ActorEvent::Attack);
-    h.event(fish, ActorEvent::Attack);
+    h.event(bird, h.ability("attack"));
+    h.event(fish, h.ability("attack"));
     h.tick();
-    h.assert_active(bird, &["actor.movement.fly", "actor.action.attack"]);
+    h.assert_active(bird, &["actor.movement.fly", "actor.action.executing"]);
     h.assert_active(fish, &["actor.movement.swim", "actor.action.none"]);
     assert_eq!(h.actor(fish).movement(), MovementIntent::Swim);
     h.step(fish, ActorEvent::LeaveWater);
     h.assert_default_alive(fish);
-    h.assert_active(bird, &["actor.movement.fly", "actor.action.attack"]);
+    h.assert_active(bird, &["actor.movement.fly", "actor.action.executing"]);
 
     // Same token value can mean different things for each Actor.
     let source = SourceToken(17);
@@ -626,7 +639,7 @@ fn actors_have_independent_events_and_permissions(runtime: ActorRuntime) {
     h.step(fish, ActorEvent::Fly);
     assert!(!h.actor(bird).has_capability(flight));
     assert!(h.actor(fish).has_capability(flight));
-    h.assert_active(bird, &["actor.movement.idle", "actor.action.attack"]);
+    h.assert_active(bird, &["actor.movement.idle", "actor.action.executing"]);
     h.assert_active(fish, &["actor.movement.fly", "actor.action.none"]);
 }
 

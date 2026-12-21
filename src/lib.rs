@@ -1,5 +1,6 @@
 //! A shared, immutable statechart with ordered per-actor dispatch for Bevy.
 
+mod abilities;
 mod adapter;
 mod assets;
 mod dispatcher;
@@ -18,8 +19,8 @@ pub use dispatcher::{
 };
 pub use graph::{ActorRuntime, BuildError};
 pub use model::{
-    ActionInstanceId, ActionIntent, ActionKind, ActorEffect, ActorEvent, ArchetypeId, CapabilityId,
-    EventId, MovementIntent, StateKey,
+    AbilityId, AbilityPhase, AbilitySpec, AbilityTemplate, ActionInstanceId, ActionIntent,
+    ActorEffect, ActorEvent, ArchetypeId, CapabilityId, EventId, MovementIntent, StateKey,
 };
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken};

@@ -2083,8 +2083,6 @@ dependencies = [
 [[package]]
 name = "plusthree"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "953da34dc851c8b47e0f05fefecfed5c245648ffef3b870f2325567790d3f6ed"
 dependencies = [
  "once_cell",
  "plusthree-core",
@@ -2096,8 +2094,6 @@ dependencies = [
 [[package]]
 name = "plusthree-core"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f27391d8d5fd341b16cc7b19371f1f358c642852180e665592b43d9f7aa19fb"
 dependencies = [
  "plusthree-ir",
 ]
@@ -2105,8 +2101,6 @@ dependencies = [
 [[package]]
 name = "plusthree-derive"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28952d8f59c07cf5cb8fd23597645a1cd9f8e6df656a85ba4783d6f934bc6bf2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2116,14 +2110,10 @@ dependencies = [
 [[package]]
 name = "plusthree-ir"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a912bcdc5e7ce98a428f46661ea5b2a55a02f744ea41caf306629c54fa75d2a"
 
 [[package]]
 name = "plusthree-system"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88d9f6e49deffd6f65295e354ab2f0b1ca42ff0568a43042756b90df2b4ca893"
 dependencies = [
  "plusthree-core",
  "plusthree-ir",

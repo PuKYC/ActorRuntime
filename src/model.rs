@@ -15,6 +15,7 @@ macro_rules! id {
 // IDs refer to one compiled ActorRuntime, not to persistent save data.
 id!(StateKey);
 id!(CapabilityId);
+id!(AbilityId);
 id!(EventId);
 id!(ArchetypeId);
 
@@ -23,8 +24,39 @@ id!(ArchetypeId);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ActionInstanceId(pub(crate) u64);
 
-/// Events producers can put into the public inbox. Permission coordination
-/// events are deliberately not part of this type.
+/// Shared behavior template for an ability. All templates use the
+/// parameterized ExecutingAbility phases; the template records the intended
+/// behavior class for asset authors and future phase policies.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AbilityTemplate {
+    Instant,
+    #[default]
+    Cast,
+    Charge,
+    Channel,
+    Toggle,
+}
+
+/// The active phase inside the shared ExecutingAbility state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbilityPhase {
+    Preparing,
+    Executing,
+    Recovering,
+}
+
+/// Portable timing data for one ability, exposed to registered actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbilitySpec {
+    pub template: AbilityTemplate,
+    pub preparation: std::time::Duration,
+    pub execution: std::time::Duration,
+    pub recovery: std::time::Duration,
+}
+
+/// Events producers can put into the public inbox. Requests are fallible;
+/// permission coordination and action-phase completion are deliberately not
+/// part of this type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorEvent {
     Move,
@@ -33,9 +65,7 @@ pub enum ActorEvent {
     Land,
     Swim,
     LeaveWater,
-    Attack,
-    HeavyAttack,
-    ActionFinished(ActionInstanceId),
+    RequestAbility(AbilityId),
     Die,
     Revive,
     Custom { id: EventId, payload: u64 },
@@ -51,15 +81,10 @@ pub enum MovementIntent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActionKind {
-    Attack,
-    Heavy,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionIntent {
-    pub kind: ActionKind,
+    pub ability: AbilityId,
     pub instance: ActionInstanceId,
+    pub phase: AbilityPhase,
 }
 
 /// Ordered notifications from stable macrosteps. Continuous behavior should

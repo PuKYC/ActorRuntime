@@ -1,10 +1,13 @@
 {
   "id": "player",
-  "grant_capabilities": ["walk", "attack", "heavy_attack"],
+  "grant_capabilities": [
+    "walk",
+    "attack",
+    "heavy_attack"
+  ],
   "enable_states": [
     "actor.movement.run",
     "actor.posture.crouch",
-    "actor.action.attack",
-    "actor.action.heavy"
+    "actor.action.executing"
   ]
 }

@@ -4,7 +4,7 @@
 
 ## 运行
 
-使用 Rust 1.98.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。
+使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.7 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
 ```sh
 cargo run --locked --example demo
@@ -12,7 +12,7 @@ cargo test --locked
 cargo test --locked --features parallel-dispatch
 ```
 
-[demo.rs](<examples/demo.rs>) 从 [manifest.json](<assets/demo/manifest.json>) 加载一张图，在两个固定 Tick 中驱动三种 Actor：鸟飞行并攻击，玩家奔跑并重击，鱼游泳。重击结束后，玩家的速度恢复到仍保持蹲伏时的倍率。typed Builder 原型和 JSON 版本运行[同一套行为测试](<tests/runtime.rs>)，其中包含 1,024 个 Actor 的权限隔离测试；这不是性能基准。实测延迟、内存、分配次数和复现命令见[本机 Release 压测](<PERFORMANCE.md>)。
+[demo.rs](<examples/demo.rs>) 从 [manifest.json](<assets/demo/manifest.json>) 加载一张图，在两个固定 Tick 中驱动三种 Actor：鸟飞行并攻击，玩家奔跑并重击，鱼游泳。`attack` 和 `heavy` 都是零时长 `Channel`：首次请求开始并保持，再次请求同一技能进入 `Recovering` 并完成；重击结束后，玩家的速度恢复到仍保持蹲伏时的倍率。typed Builder 原型和 JSON 版本运行[同一套行为测试](<tests/runtime.rs>)，其中包含 1,024 个 Actor 的权限隔离测试；这不是性能基准。实测延迟、内存、分配次数和复现命令见[本机 Release 压测](<PERFORMANCE.md>)。
 
 ## 持续性能基准
 
@@ -22,9 +22,9 @@ cargo test --locked --features parallel-dispatch
 
 1. 注册 Rust Action / Guard，然后用 `load_actor_runtime` 读取 JSON（或用 `prototype()` 直接创建演示图）。把返回的 `ActorRuntime` 插入 World，安装 `ActorRuntimePlugin`，用 `spawn_actor` 创建实例。
 2. 在 `ActorSet::Collect` 中发送定向的 `CapabilityMessage` 和 `ActorMessage`。每个 Tick 内，同一实体、同一消息类型按 `(producer, sequence)` 升序处理；撞键的一组消息全部拒绝，不取先到的一条。为各生产者分配固定的 `producer`，生产者自己维护 `sequence`。
-3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。完成动作时，回传当初收到的 `ActionInstanceId`，不要读取当前动作的 ID 来填旧回调。
+3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。`ActionStarted` / `ActionStopped` 通知携带 `ActionInstanceId` 和阶段；实例 ID 在同一 Actor 上永不复用，过期的内部阶段或完成事件不会推进或结束新的动作实例。
 
-装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；重击等活动状态也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算。若协调超限、内核报错或 Action 返回 `Err`，隔离该实例并取消其定时器，不影响其他 Actor。Action / Guard 的 `panic` 不在隔离保证内；库不捕获它，也不保证捕获后能安全继续分发。
+装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；活动状态与当前技能定义也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算；技能所需能力被撤销时，`executes_ability` 状态回退并释放该技能的阻断与修饰。若协调超限、内核报错或 Action 返回 `Err`，隔离该实例并取消其定时器，不影响其他 Actor。Action / Guard 的 `panic` 不在隔离保证内；库不捕获它，也不保证捕获后能安全继续分发。
 
 `ActorRuntime` 是只读资源。移除（包括 `World::resource_scope` 临时移出）或替换它，会立即隔离其现有实例，清理 Snapshot、定时器及未发布的初始通知。即使插回同一个 Runtime，旧实例仍保持 `fault()`，不再处理消息；需要重新调用 `spawn_actor` 创建实例。`take::<ActorInstance>()` 视为卸载，取出的实例即使插回原实体也不能恢复运行。不要用可变组件借用直接交换实例；`ActorEffects` 由插件维护，宿主应只读，不应移除或替换。
 
@@ -44,10 +44,24 @@ app.add_plugins(ActorRuntimePlugin)
 - 同一 Actor 内仍顺序执行权限、定时器和事件。不同 Actor 共用只读 Machine，不共用 Snapshot；工作线程暂存输出，合并时按串行的实体顺序提交 Effect、诊断和定时器操作。自定义 Action / Guard 不得依赖跨 Actor 回调次序、线程身份或可变全局状态；跨 Actor 交互应在 Bevy 系统中通过消息协调。
 - `parallel-dispatch` 会启用 Bevy 的多线程 Cargo feature，但插件不替换宿主的 executor。无数据冲突的其他 `FixedUpdate` 系统仍可由多线程 executor 调度并行；读本 Tick Actor 结果的系统仍应进入 `ApplyEffects` 或 `Simulate`。阈值请按自己的负载压测，不建议给稀疏 Tick 强制开启。
 
+## 技能与共享执行状态
+
+- 技能内容存放在 `AbilityDef` 注册表（`spec`、`requires`、`blocks`、`modifiers`），不按技能数量扩展状态节点。状态图只保留一份共享执行状态（demo 中为 `actor.action.executing`，通过 `executes_ability: true` 标记）；该状态必须是原子状态并配置回退目标，增加技能只增加注册表条目，不增加状态节点。
+- 公共请求事件统一为 `ActorEvent::RequestAbility(AbilityId)`；通过 `ActorRuntime::request_ability("name")` 在 API 边界解析名称。技能执行期间，当前 `ActionIntent` 携带技能 ID、实例 ID 和阶段，技能的 `blocks` / `modifiers` 只在该动作存活期间参与权限协调。
+- 共享阶段为 `Preparing` → `Executing` → `Recovering`，模板决定行为：
+  - `Instant`：请求后在同一 Tick 内立即完成。
+  - `Cast`：按 `preparation` / `execution` / `recovery` 时长自动推进阶段；零时长阶段跳过。
+  - `Charge`：从 `Preparing` 开始（零时长阶段跳过）；在 `Preparing` 再次请求同一技能会取消准备计时并进入 `Executing`，随后按时长自动推进。
+  - `Channel`：进入 `Executing` 后保持；`execution` 为零时无限持续，直到再次请求同一技能进入 `Recovering`；非零时长会按 `execution` 自动进入 `Recovering`。
+  - `Toggle`：进入 `Executing` 后保持，直到再次请求同一技能进入 `Recovering`。
+- 重复请求仅在 `Charge/Preparing`、`Channel/Executing`、`Toggle/Executing` 生效；`Instant` / `Cast` 以及非释放阶段的重复请求会被忽略，也不能用另一个技能的请求替换当前技能。
+- 阶段推进与完成使用私有内核事件 `AbilityPhase` / `AbilityFinish` 和内部命名定时器；`ActorEvent` 不提供对应变体，也不能通过 `custom_event` 或 `Custom` 事件伪造。死亡、卸载或回退会取消技能计时器并清理动作意图。
+
 ## 扩展 JSON
 
 - Manifest 的 `schema_version` 为 `1`。按列表顺序合并片段，支持跨文件引用，不支持覆盖同名状态、转换或原型。同一源状态的同一触发条件，优先级高的候选先试；同优先级取声明顺序。
 - [基础状态](<assets/demo/states/base.json>) 定义根和生命周期；[飞行片段](<assets/demo/states/flight.json>) 展示可选状态、入口权限及撤销回退。[bird.json](<assets/demo/archetypes/bird.json>) 同时授予飞行能力和可选状态。目标及其可选祖先都要获准；隐式默认入口始终可用。
+- JSON 的 `abilities` 定义技能：`id`、`template`（`instant` / `cast` / `charge` / `channel` / `toggle`，默认 `cast`）、`preparation_ms` / `execution_ms` / `recovery_ms`、`requires` / `blocks` 能力列表及 `modifiers`。状态通过 `executes_ability: true` 标记共享执行状态；`ability.request` / `ability.phase` / `ability.finish` 是保留的内建事件名，旧名称 `attack`、`attack.heavy`、`action.finished` 会被拒绝。
 - 转换支持事件、`type: "always"` 和 `type: "after"`（`delay_ms`）。JSON 只能引用已注册的 Rust 回调，不执行脚本；加载失败时返回文件及 JSON 路径，不发布部分构建的 Machine。
 
 目前不支持热重载、history、动态或多目标转换；普通转换不允许跨状态机并行区域。

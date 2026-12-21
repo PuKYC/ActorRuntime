@@ -6,9 +6,9 @@ use std::{
 };
 
 use actor_runtime::{
-    ActorEffect, ActorEffects, ActorEvent, ActorInstance, ActorMessage, ActorOrder, ActorRuntime,
-    ActorRuntimePlugin, CallbackRegistry, LoadError, RuntimeSettings, load_actor_runtime,
-    spawn_actor,
+    AbilityPhase, AbilityTemplate, ActorEffect, ActorEffects, ActorEvent, ActorInstance,
+    ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, CallbackRegistry, LoadError,
+    RuntimeSettings, load_actor_runtime, spawn_actor,
 };
 use bevy::{
     app::FixedUpdate,
@@ -449,4 +449,241 @@ fn due_after_transitions_apply_and_remove_state_contributions() {
     assert_phase(&app, true, &changed);
     tick(&mut app);
     assert_phase(&app, false, &changed);
+}
+
+#[test]
+fn ability_definitions_validate_and_parse() {
+    let assets = Assets::new();
+    let registry = CallbackRegistry::default();
+    assets.manifest(&["base.json", "abilities.json"], &[]);
+    assets.write(
+        "abilities.json",
+        json!({
+            "events": ["ability.request", "ability.phase", "ability.finish"],
+            "capabilities": ["attack"],
+            "abilities": [
+                {"id": "instant", "template": "instant"},
+                {"id": "cast", "template": "cast", "preparation_ms": 10,
+                 "execution_ms": 20, "recovery_ms": 30, "requires": ["walk"],
+                 "blocks": ["attack"],
+                 "modifiers": {"movement.speed_multiplier": 0.5, "movement.locked": true}},
+                {"id": "charge", "template": "charge"},
+                {"id": "channel", "template": "channel"},
+                {"id": "toggle", "template": "toggle"},
+            ],
+        }),
+    );
+    let runtime = assets.load(&registry).unwrap();
+    assert_eq!(runtime.ability_count(), 5);
+    let cast = runtime.ability_id("cast").unwrap();
+    let spec = runtime.ability_spec(cast).unwrap();
+    assert_eq!(spec.template, AbilityTemplate::Cast);
+    assert_eq!(spec.preparation, Duration::from_millis(10));
+    assert_eq!(spec.execution, Duration::from_millis(20));
+    assert_eq!(spec.recovery, Duration::from_millis(30));
+    for (name, template) in [
+        ("instant", AbilityTemplate::Instant),
+        ("charge", AbilityTemplate::Charge),
+        ("channel", AbilityTemplate::Channel),
+        ("toggle", AbilityTemplate::Toggle),
+    ] {
+        let id = runtime.ability_id(name).unwrap();
+        assert_eq!(runtime.ability_spec(id).unwrap().template, template);
+    }
+
+    for (ability, path, reason) in [
+        (
+            json!({"id": "bad", "requires": ["warp"]}),
+            "$.abilities[0].requires[0]",
+            "unknown capability \"warp\"",
+        ),
+        (
+            json!({"id": "bad", "requires": ["walk"], "blocks": ["walk"]}),
+            "$.abilities[0].id",
+            "ability blocks one of its own required capabilities",
+        ),
+        (
+            json!({"id": "bad", "modifiers": {"movement.speed_multiplier": 9.0}}),
+            "$.abilities[0].modifiers[\"movement.speed_multiplier\"]",
+            "expected a finite multiplier in 0..=8",
+        ),
+    ] {
+        assets.write("abilities.json", json!({"abilities": [ability]}));
+        assets.expect_error(&registry, "abilities.json", path, reason);
+    }
+}
+
+#[test]
+fn internal_ability_events_are_not_public_custom_events() {
+    let assets = Assets::new();
+    assets.manifest(&["base.json", "extra.json"], &[]);
+    assets.write(
+        "extra.json",
+        json!({
+            "events": ["ability.request", "ability.phase", "ability.finish", "attack"],
+        }),
+    );
+    let runtime = assets.load(&CallbackRegistry::default()).unwrap();
+    for name in [
+        "ability.request",
+        "ability.phase",
+        "ability.finish",
+        "attack",
+    ] {
+        assert!(runtime.event_id(name).is_some(), "{name} is declared");
+        assert!(
+            runtime.custom_event(name, 0).is_none(),
+            "{name} must not be constructible as a custom event"
+        );
+    }
+    assert!(runtime.custom_event("pulse", 0).is_some());
+
+    assets.write(
+        "extra.json",
+        json!({
+            "events": ["attack"],
+            "transitions": [{"id": "legacy", "source": "idle", "event": "attack"}],
+        }),
+    );
+    assets.expect_error(
+        &CallbackRegistry::default(),
+        "extra.json",
+        "$.transitions[0].event",
+        "event \"attack\" is reserved for the dispatcher",
+    );
+}
+
+#[test]
+fn abilities_share_one_state_graph() {
+    fn build(count: usize) -> (usize, usize) {
+        let assets = Assets::new();
+        assets.manifest(&["base.json", "action.json"], &[]);
+        let abilities: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "id": format!("ability{i}"),
+                    "template": if i % 2 == 0 { "channel" } else { "cast" },
+                    "preparation_ms": 10,
+                    "execution_ms": 20,
+                    "recovery_ms": 30,
+                })
+            })
+            .collect();
+        assets.write(
+            "action.json",
+            json!({
+                "events": ["ability.request", "ability.phase", "ability.finish"],
+                "states": [
+                    {"id": "action", "parent": "actor.alive", "kind": "compound",
+                     "initial": "action.none"},
+                    {"id": "action.none", "parent": "action", "kind": "atomic"},
+                    {"id": "action.executing", "parent": "action", "kind": "atomic",
+                     "executes_ability": true,
+                     "on_revoke": {"policy": "fallback", "target": "action.none"}},
+                ],
+                "transitions": [
+                    {"id": "ability.start", "source": "action.none",
+                     "event": "ability.request", "target": "action.executing"},
+                    {"id": "ability.repeat", "source": "action.executing",
+                     "event": "ability.request"},
+                    {"id": "ability.phase", "source": "action.executing",
+                     "event": "ability.phase"},
+                    {"id": "ability.finish", "source": "action.executing",
+                     "event": "ability.finish", "target": "action.none"},
+                ],
+                "abilities": abilities,
+            }),
+        );
+        let runtime = assets.load(&CallbackRegistry::default()).unwrap();
+        (runtime.state_count(), runtime.ability_count())
+    }
+
+    let (small_states, small_abilities) = build(1);
+    let (large_states, large_abilities) = build(64);
+    assert_eq!(small_states, large_states);
+    assert_eq!(small_states, 8);
+    assert_eq!(small_abilities, 1);
+    assert_eq!(large_abilities, 64);
+}
+
+#[test]
+fn json_cast_ability_drives_shared_execution_phases() {
+    let assets = Assets::new();
+    assets.manifest(&["base.json", "action.json"], &["tester.json"]);
+    assets.write(
+        "action.json",
+        json!({
+            "events": ["ability.request", "ability.phase", "ability.finish"],
+            "states": [
+                {"id": "action", "parent": "actor.alive", "kind": "compound",
+                 "initial": "action.none"},
+                {"id": "action.none", "parent": "action", "kind": "atomic"},
+                {"id": "action.executing", "parent": "action", "kind": "atomic",
+                 "executes_ability": true,
+                 "on_revoke": {"policy": "fallback", "target": "action.none"}},
+            ],
+            "transitions": [
+                {"id": "ability.start", "source": "action.none",
+                 "event": "ability.request", "target": "action.executing"},
+                {"id": "ability.repeat", "source": "action.executing",
+                 "event": "ability.request"},
+                {"id": "ability.phase", "source": "action.executing",
+                 "event": "ability.phase"},
+                {"id": "ability.finish", "source": "action.executing",
+                 "event": "ability.finish", "target": "action.none"},
+            ],
+            "abilities": [
+                {"id": "cast", "template": "cast", "preparation_ms": 10,
+                 "execution_ms": 20, "recovery_ms": 10},
+            ],
+        }),
+    );
+    assets.write(
+        "tester.json",
+        json!({"id": "tester", "enable_states": ["action.executing"]}),
+    );
+    let runtime = assets.load(&CallbackRegistry::default()).unwrap();
+    let tester = runtime.archetype_id("tester").unwrap();
+    let request = runtime.request_ability("cast").unwrap();
+    let mut app = App::new();
+    app.insert_resource(runtime)
+        .insert_resource(RuntimeSettings {
+            fixed_timestep: Duration::from_millis(10),
+            ..Default::default()
+        })
+        .add_plugins(ActorRuntimePlugin);
+    let entity = spawn_actor(app.world_mut(), tester).unwrap();
+    app.world_mut()
+        .write_message(ActorMessage {
+            target: entity,
+            order: ActorOrder {
+                producer: 0,
+                sequence: 1,
+            },
+            event: request,
+        })
+        .unwrap();
+    let tick = |app: &mut App| app.world_mut().run_schedule(FixedUpdate);
+    let phase = |app: &App| {
+        let actor = app.world().get::<ActorInstance>(entity).unwrap();
+        assert_eq!(actor.fault(), None);
+        actor.action().map(|action| action.phase)
+    };
+
+    tick(&mut app);
+    assert_eq!(phase(&app), Some(AbilityPhase::Preparing));
+    tick(&mut app);
+    assert_eq!(phase(&app), Some(AbilityPhase::Executing));
+    tick(&mut app);
+    assert_eq!(phase(&app), Some(AbilityPhase::Executing));
+    tick(&mut app);
+    assert_eq!(phase(&app), Some(AbilityPhase::Recovering));
+    tick(&mut app);
+    assert_eq!(phase(&app), None);
+    assert!(
+        app.world()
+            .resource::<ActorEffects>()
+            .diagnostics()
+            .is_empty()
+    );
 }

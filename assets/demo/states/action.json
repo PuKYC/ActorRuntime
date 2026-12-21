@@ -1,6 +1,14 @@
 {
-  "capabilities": ["attack", "heavy_attack", "flight"],
-  "events": ["action.finished"],
+  "capabilities": [
+    "attack",
+    "heavy_attack",
+    "flight"
+  ],
+  "events": [
+    "ability.request",
+    "ability.phase",
+    "ability.finish"
+  ],
   "states": [
     {
       "id": "actor.action",
@@ -14,52 +22,40 @@
       "kind": "atomic"
     },
     {
-      "id": "actor.action.attack",
+      "id": "actor.action.executing",
       "parent": "actor.action",
       "kind": "atomic",
-      "requires": ["attack"],
-      "entry": ["action.attack.start"],
-      "exit": ["action.attack.stop"],
-      "on_revoke": {"policy": "fallback", "target": "actor.action.none"}
-    },
-    {
-      "id": "actor.action.heavy",
-      "parent": "actor.action",
-      "kind": "atomic",
-      "requires": ["attack", "heavy_attack"],
-      "blocks": ["flight"],
-      "modifiers": {"movement.speed_multiplier": 0.4},
-      "entry": ["action.heavy.start"],
-      "exit": ["action.heavy.stop"],
-      "on_revoke": {"policy": "fallback", "target": "actor.action.none"}
+      "executes_ability": true,
+      "on_revoke": {
+        "policy": "fallback",
+        "target": "actor.action.none"
+      }
     }
   ],
   "transitions": [
     {
-      "id": "attack.start",
+      "id": "ability.start",
       "source": "actor.action.none",
-      "event": "attack",
-      "target": "actor.action.attack",
+      "event": "ability.request",
+      "target": "actor.action.executing",
       "priority": 0
     },
     {
-      "id": "heavy.start",
-      "source": "actor.action.none",
-      "event": "attack.heavy",
-      "target": "actor.action.heavy",
+      "id": "ability.repeat",
+      "source": "actor.action.executing",
+      "event": "ability.request",
       "priority": 0
     },
     {
-      "id": "attack.finish",
-      "source": "actor.action.attack",
-      "event": "action.finished",
-      "target": "actor.action.none",
+      "id": "ability.phase",
+      "source": "actor.action.executing",
+      "event": "ability.phase",
       "priority": 0
     },
     {
-      "id": "heavy.finish",
-      "source": "actor.action.heavy",
-      "event": "action.finished",
+      "id": "ability.finish",
+      "source": "actor.action.executing",
+      "event": "ability.finish",
       "target": "actor.action.none",
       "priority": 0
     },
@@ -68,7 +64,32 @@
       "source": "actor.alive",
       "event": "demo.timer",
       "priority": 0,
-      "actions": ["demo.timer"]
+      "actions": [
+        "demo.timer"
+      ]
+    }
+  ],
+  "abilities": [
+    {
+      "id": "attack",
+      "template": "channel",
+      "requires": [
+        "attack"
+      ]
+    },
+    {
+      "id": "heavy",
+      "template": "channel",
+      "requires": [
+        "attack",
+        "heavy_attack"
+      ],
+      "blocks": [
+        "flight"
+      ],
+      "modifiers": {
+        "movement.speed_multiplier": 0.4
+      }
     }
   ]
 }

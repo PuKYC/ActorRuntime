@@ -13,9 +13,9 @@ use std::{
 #[cfg(feature = "perf-sections")]
 use actor_runtime::DispatchSections;
 use actor_runtime::{
-    ActorDispatchMode, ActorEffects, ActorEvent, ActorInstance, ActorMessage, ActorOrder,
-    ActorRuntimePlugin, CallbackRegistry, CapabilityMessage, CapabilityUpdate, PermissionSource,
-    RuntimeSettings, SourceToken, load_actor_runtime, spawn_actor,
+    ActorDispatchMode, ActorEffects, ActorEvent, ActorMessage, ActorOrder, ActorRuntimePlugin,
+    CallbackRegistry, CapabilityMessage, CapabilityUpdate, PermissionSource, RuntimeSettings,
+    SourceToken, load_actor_runtime, spawn_actor,
 };
 #[cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
 use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
@@ -76,6 +76,7 @@ struct WorldBench {
     targets: Vec<Entity>,
     block: PermissionSource,
     arm: ActorEvent,
+    attack: ActorEvent,
 }
 
 impl WorldBench {
@@ -151,18 +152,13 @@ impl WorldBench {
                     if index.is_multiple_of(2) {
                         self.event(target, 0, ActorEvent::Move);
                         if matches!(case, Case::Combo) {
-                            self.event(target, 1, ActorEvent::Attack);
+                            self.event(target, 1, self.attack);
                         }
                     } else {
                         self.event(target, 0, ActorEvent::Stop);
                         if matches!(case, Case::Combo) {
-                            let action = self
-                                .app
-                                .world()
-                                .get::<ActorInstance>(target)
-                                .and_then(ActorInstance::action)
-                                .expect("attack active");
-                            self.event(target, 1, ActorEvent::ActionFinished(action.instance));
+                            // Repeating an active Channel ability ends it.
+                            self.event(target, 1, self.attack);
                         }
                     }
                 }
@@ -172,7 +168,7 @@ impl WorldBench {
                     let target = self.targets[i];
                     self.permission(target, CapabilityUpdate::Remove(TOKEN));
                     self.event(target, 0, ActorEvent::Fly);
-                    self.event(target, 1, ActorEvent::Attack);
+                    self.event(target, 1, self.attack);
                 }
                 assert_eq!(self.tick(false).effects, 2 * self.targets.len());
                 for i in 0..self.targets.len() {
@@ -348,6 +344,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bird = runtime
         .archetype_id("bird")
         .ok_or("missing bird archetype")?;
+    let attack = runtime
+        .request_ability("attack")
+        .ok_or("missing attack ability")?;
     let block = PermissionSource {
         block_capabilities: ["flight", "attack"]
             .map(|name| runtime.capability_id(name).expect("demo capability"))
@@ -383,6 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         targets,
         block,
         arm,
+        attack,
     };
     for i in 0..WARMUP {
         bench.sample(case, i, false);

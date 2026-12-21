@@ -14,11 +14,12 @@ use plusthree::{
 };
 use thiserror::Error;
 
+use crate::abilities::{AbilityDef, AbilityRegistry};
 use crate::adapter::{self, ActorContext, Kernel, KernelEvent, KernelEventKind};
 use crate::permissions::{PermissionScratch, PermissionView, StateContribution};
 use crate::{
-    ActorEvent, ArchetypeId, CapabilityId, EventId, GuardFn, MovementModifiers, PermissionSource,
-    RegisteredAction, SourceToken, StateKey,
+    AbilityId, AbilitySpec, ActionIntent, ActorEvent, ArchetypeId, CapabilityId, EventId, GuardFn,
+    MovementModifiers, PermissionSource, RegisteredAction, SourceToken, StateKey,
 };
 
 #[derive(Debug, Error)]
@@ -35,6 +36,7 @@ pub(crate) enum BuildSection {
     State,
     Transition,
     Capability,
+    Ability,
     Event,
     Archetype,
 }
@@ -52,6 +54,7 @@ impl BuildError {
 pub(crate) struct Definition {
     pub(crate) machine_id: String,
     pub(crate) capabilities: Vec<String>,
+    pub(crate) abilities: Vec<(String, AbilityDef)>,
     pub(crate) events: Vec<String>,
     pub(crate) states: Vec<StateDef>,
     pub(crate) transitions: Vec<TransitionDef>,
@@ -68,6 +71,7 @@ pub(crate) struct StateDef {
     pub(crate) entry: Vec<RegisteredAction>,
     pub(crate) exit: Vec<RegisteredAction>,
     pub(crate) fallback: Option<StateKey>,
+    pub(crate) executes_ability: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -110,12 +114,14 @@ impl EventMatch {
             "land" => K::Land,
             "swim" => K::Swim,
             "water.exit" => K::LeaveWater,
-            "attack" => K::Attack,
-            "attack.heavy" => K::HeavyAttack,
-            "action.finished" => K::ActionFinished,
+            "ability.request" => K::RequestAbility,
+            "ability.phase" => K::AbilityPhase,
+            "ability.finish" => K::AbilityFinish,
             "actor.die" => K::Die,
             "actor.revive" => K::Revive,
-            "capabilities.changed" => return None,
+            "attack" | "attack.heavy" | "action.finished" | "capabilities.changed" => {
+                return None;
+            }
             _ => return Some(Self::Custom(id)),
         }))
     }
@@ -127,13 +133,43 @@ impl EventMatch {
         }
     }
 
-    fn matches(self, args: &plusthree::Args<'_, Kernel>) -> bool {
+    fn matches(self, args: &plusthree::Args<'_, Kernel>, abilities: &AbilityRegistry) -> bool {
         match self {
             Self::Custom(expected) => {
                 matches!(args.event, Envelope::Event(KernelEvent::Custom { id, .. }) if *id == expected)
             }
-            Self::Builtin(KernelEventKind::ActionFinished) => {
-                matches!(args.event, Envelope::Event(KernelEvent::ActionFinished(id)) if args.context.intents.action.is_some_and(|action| action.instance == *id))
+            Self::Builtin(KernelEventKind::RequestAbility) => {
+                let Envelope::Event(KernelEvent::RequestAbility(id)) = args.event else {
+                    return false;
+                };
+                let permissions = &args.context.permissions;
+                if !abilities.requirements_satisfied(*id, permissions) {
+                    return false;
+                }
+                match args.context.intents.action {
+                    None => true,
+                    Some(action) => {
+                        action.ability == *id && abilities.repeat_allowed(*id, action.phase)
+                    }
+                }
+            }
+            Self::Builtin(KernelEventKind::AbilityPhase) => {
+                let Envelope::Event(KernelEvent::AbilityPhase { instance, .. }) = args.event else {
+                    return false;
+                };
+                args.context
+                    .intents
+                    .action
+                    .is_some_and(|action| action.instance == *instance)
+            }
+            Self::Builtin(KernelEventKind::AbilityFinish) => {
+                let Envelope::Event(KernelEvent::AbilityFinish(instance)) = args.event else {
+                    return false;
+                };
+                args.context
+                    .intents
+                    .action
+                    .is_some_and(|action| action.instance == *instance)
             }
             Self::Builtin(_) => true, // other builtins are already indexed by kind
         }
@@ -160,6 +196,7 @@ struct StateMetadata {
     blocks: Vec<CapabilityId>,
     modifiers: MovementModifiers,
     fallback: bool,
+    executes_ability: bool,
 }
 
 pub(crate) type StateIds = Arc<OnceLock<Vec<StateId>>>;
@@ -173,6 +210,8 @@ pub struct ActorRuntime {
     pub(crate) machine: Machine<Kernel>,
     names: BTreeMap<String, StateKey>,
     capability_names: BTreeMap<String, CapabilityId>,
+    abilities: Arc<AbilityRegistry>,
+    ability_names: BTreeMap<String, AbilityId>,
     event_names: BTreeMap<String, EventId>,
     archetype_names: BTreeMap<String, ArchetypeId>,
     archetypes: Vec<PermissionSource>,
@@ -196,6 +235,26 @@ impl ActorRuntime {
     pub fn capability_id(&self, name: &str) -> Option<CapabilityId> {
         self.capability_names.get(name).copied()
     }
+    pub fn ability_id(&self, name: &str) -> Option<AbilityId> {
+        self.ability_names.get(name).copied()
+    }
+    pub fn ability_spec(&self, id: AbilityId) -> Option<&AbilitySpec> {
+        self.abilities.get(id).map(|def| &def.spec)
+    }
+
+    /// Resolve an ability name once at an API boundary into a public request.
+    pub fn request_ability(&self, name: &str) -> Option<ActorEvent> {
+        self.ability_id(name).map(ActorEvent::RequestAbility)
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn ability_count(&self) -> usize {
+        self.abilities.len()
+    }
+
     pub fn event_id(&self, name: &str) -> Option<EventId> {
         self.event_names.get(name).copied()
     }
@@ -222,11 +281,27 @@ impl ActorRuntime {
     }
 
     pub(crate) fn needs_fallback(&self, snapshot: &Snapshot<Kernel>) -> bool {
+        let permissions = &snapshot.context().permissions;
+        let action = snapshot.context().intents.action;
         snapshot.config().iter().any(|id| {
             let index = self.keys_by_id[id.index()].index();
             self.metadata[index].fallback
-                && !self.requirements[index].satisfied(&snapshot.context().permissions)
+                && !self.state_requirements_satisfied(index, permissions, action)
         })
+    }
+
+    fn state_requirements_satisfied(
+        &self,
+        index: usize,
+        permissions: &PermissionView,
+        action: Option<ActionIntent>,
+    ) -> bool {
+        self.requirements[index].satisfied(permissions)
+            && (!self.metadata[index].executes_ability
+                || action.is_some_and(|action| {
+                    self.abilities
+                        .requirements_satisfied(action.ability, permissions)
+                }))
     }
 
     pub(crate) fn contributions_changed(&self, before: &StateSet, after: &StateSet) -> bool {
@@ -242,9 +317,10 @@ impl ActorRuntime {
         base: &PermissionSource,
         sources: &BTreeMap<SourceToken, PermissionSource>,
         config: Option<&StateSet>,
+        action: Option<ActionIntent>,
         scratch: &'scratch mut PermissionScratch,
     ) -> (&'scratch PermissionView, MovementModifiers) {
-        let active = config
+        let state_contributions = config
             .into_iter()
             .flat_map(|config| config.intersection(&self.contributing_states))
             .map(|id| {
@@ -254,6 +330,14 @@ impl ActorRuntime {
                     modifiers: state.modifiers,
                 }
             });
+        let ability = action
+            .and_then(|action| self.abilities.get(action.ability))
+            .filter(|def| def.contributes())
+            .map(|def| StateContribution {
+                blocks: &def.blocks,
+                modifiers: def.modifiers,
+            });
+        let active = state_contributions.chain(ability);
         scratch.derive(&self.defaults, base, sources, active)
     }
 
@@ -419,10 +503,20 @@ fn topology(def: &Definition, states: &BTreeMap<String, StateKey>) -> Result<Top
                 "invalid movement speed multiplier; expected finite 0..=8",
             ));
         }
-        if defaults.contains(i) && (!state.requires.is_empty() || state.fallback.is_some()) {
+        if defaults.contains(i)
+            && (!state.requires.is_empty() || state.fallback.is_some() || state.executes_ability)
+        {
             return Err(fail(
                 i,
                 "structural/default states must be unconditionally enterable",
+            ));
+        }
+        if state.executes_ability
+            && (!matches!(state.kind, StateKind::Atomic) || state.fallback.is_none())
+        {
+            return Err(fail(
+                i,
+                "an ExecutingAbility state must be atomic and have a fallback target",
             ));
         }
         if (i == root.index() || i == dead.index())
@@ -631,6 +725,7 @@ struct Lowering<'a> {
     topo: &'a Topology,
     transitions: &'a [Vec<usize>],
     ids: &'a StateIds,
+    abilities: Arc<AbilityRegistry>,
 }
 
 impl Lowering<'_> {
@@ -642,17 +737,27 @@ impl Lowering<'_> {
             StateKind::Compound { initial } => builder = builder.initial(local_key(initial)),
             StateKind::Parallel => builder = builder.parallel(),
         }
-        if !state.entry.is_empty() {
-            let actions = state.entry.clone();
+        if !state.entry.is_empty() || state.executes_ability {
+            let mut actions = state.entry.clone();
+            if state.executes_ability {
+                actions.insert(0, adapter::begin_ability);
+            }
             let ids = self.ids.clone();
-            builder = builder
-                .entry(move |a, enq| adapter::run_actions(a, enq, key, bound_ids(&ids), &actions));
+            let abilities = self.abilities.clone();
+            builder = builder.entry(move |a, enq| {
+                adapter::run_actions(a, enq, key, bound_ids(&ids), &abilities, &actions)
+            });
         }
-        if !state.exit.is_empty() {
-            let actions = state.exit.clone();
+        if !state.exit.is_empty() || state.executes_ability {
+            let mut actions = state.exit.clone();
+            if state.executes_ability {
+                actions.push(adapter::end_ability);
+            }
             let ids = self.ids.clone();
-            builder = builder
-                .exit(move |a, enq| adapter::run_actions(a, enq, key, bound_ids(&ids), &actions));
+            let abilities = self.abilities.clone();
+            builder = builder.exit(move |a, enq| {
+                adapter::run_actions(a, enq, key, bound_ids(&ids), &abilities, &actions)
+            });
         }
         if key == self.topo.root {
             builder = builder
@@ -665,10 +770,18 @@ impl Lowering<'_> {
         }
         if let Some(target) = state.fallback {
             let requirements = self.topo.requirements.clone();
+            let abilities = self.abilities.clone();
+            let executes_ability = state.executes_ability;
             builder = builder.on_with(KernelEventKind::Fallback, |t| {
                 t.to(target_ref(self.def, target)).guard(move |a| {
-                    !requirements[key.index()].satisfied(&a.context.permissions)
-                        && requirements[target.index()].satisfied(&a.context.permissions)
+                    let permissions = &a.context.permissions;
+                    let action = a.context.intents.action;
+                    let source_ok = requirements[key.index()].satisfied(permissions)
+                        && (!executes_ability
+                            || action.is_some_and(|action| {
+                                abilities.requirements_satisfied(action.ability, permissions)
+                            }));
+                    !source_ok && requirements[target.index()].satisfied(permissions)
                 })
             });
         }
@@ -702,26 +815,39 @@ impl Lowering<'_> {
         }
         let ids = self.ids.clone();
         let requirements = self.topo.requirements.clone();
+        let abilities = self.abilities.clone();
         let source = def.source;
         let target = def.target;
         let guard = def.guard;
         let trigger = def.trigger;
         builder = builder.guard(move |a| {
             if let Trigger::Event(event) = trigger
-                && !event.matches(a)
+                && !event.matches(a, &abilities)
             {
                 return false;
             }
             target.is_none_or(|key| requirements[key.index()].satisfied(&a.context.permissions))
                 && guard.is_none_or(|(guard, data)| {
-                    guard(&adapter::action_args(a, source, bound_ids(&ids)), data)
+                    guard(
+                        &adapter::action_args(a, source, bound_ids(&ids), &abilities),
+                        data,
+                    )
                 })
         });
-        if !def.actions.is_empty() {
-            let actions = def.actions.clone();
+        let mut actions = def.actions.clone();
+        if let Trigger::Event(EventMatch::Builtin(
+            KernelEventKind::RequestAbility
+            | KernelEventKind::AbilityPhase
+            | KernelEventKind::AbilityFinish,
+        )) = trigger
+        {
+            actions.insert(0, adapter::ability_transition);
+        }
+        if !actions.is_empty() {
             let ids = self.ids.clone();
+            let abilities = self.abilities.clone();
             builder = builder.action(move |a, enq| {
-                adapter::run_actions(a, enq, source, bound_ids(&ids), &actions)
+                adapter::run_actions(a, enq, source, bound_ids(&ids), &abilities, &actions)
             });
         }
         builder
@@ -739,6 +865,39 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         CapabilityId,
         BuildSection::Capability,
     )?;
+    let ability_names = index_names(
+        def.abilities.iter().map(|(name, _)| name.as_str()),
+        AbilityId,
+        BuildSection::Ability,
+    )?;
+    for (name, ability) in &def.abilities {
+        let invalid = |reason: &str| BuildError::new(BuildSection::Ability, name, reason);
+        if ability
+            .requires
+            .iter()
+            .chain(&ability.blocks)
+            .any(|id| id.index() >= def.capabilities.len())
+        {
+            return Err(invalid("unknown capability"));
+        }
+        if !ability.modifiers.valid() {
+            return Err(invalid(
+                "invalid movement speed multiplier; expected finite 0..=8",
+            ));
+        }
+        if ability
+            .blocks
+            .iter()
+            .any(|id| ability.requires.contains(id))
+        {
+            return Err(invalid(
+                "ability blocks one of its own required capabilities",
+            ));
+        }
+    }
+    let abilities = Arc::new(AbilityRegistry::new(
+        def.abilities.iter().map(|(_, def)| def.clone()).collect(),
+    ));
     let event_names = index_names(
         def.events.iter().map(String::as_str),
         EventId,
@@ -762,6 +921,7 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         topo: &topo,
         transitions: &grouped,
         ids: &state_ids,
+        abilities: abilities.clone(),
     };
     let root =
         Machine::<Kernel>::builder_with(&def.machine_id, |view| ActorContext::new(view.clone()));
@@ -790,7 +950,11 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         .states
         .iter()
         .zip(&mapping)
-        .filter(|(s, _)| !s.blocks.is_empty() || s.modifiers != MovementModifiers::default())
+        .filter(|(s, _)| {
+            s.executes_ability
+                || !s.blocks.is_empty()
+                || s.modifiers != MovementModifiers::default()
+        })
         .map(|(_, &id)| id)
         .collect();
     let defaults = topo.defaults.ones().map(|i| StateId(i as u32)).collect();
@@ -799,6 +963,8 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         machine,
         names,
         capability_names,
+        abilities,
+        ability_names,
         event_names,
         archetype_names,
         state_ids,
@@ -816,10 +982,54 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
                 blocks: s.blocks,
                 modifiers: s.modifiers,
                 fallback: s.fallback.is_some(),
+                executes_ability: s.executes_ability,
             })
             .collect(),
         contributing_states,
         defaults,
         requirements: topo.requirements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_names_classify_public_internal_and_custom_events() {
+        use KernelEventKind as K;
+        for (name, kind) in [
+            ("move", K::Move),
+            ("stop", K::Stop),
+            ("fly", K::Fly),
+            ("land", K::Land),
+            ("swim", K::Swim),
+            ("water.exit", K::LeaveWater),
+            ("ability.request", K::RequestAbility),
+            ("ability.phase", K::AbilityPhase),
+            ("ability.finish", K::AbilityFinish),
+            ("actor.die", K::Die),
+            ("actor.revive", K::Revive),
+        ] {
+            assert!(
+                matches!(
+                    EventMatch::named(EventId(0), name),
+                    Some(EventMatch::Builtin(found)) if found == kind
+                ),
+                "{name} should map to {kind:?}"
+            );
+        }
+        for name in [
+            "attack",
+            "attack.heavy",
+            "action.finished",
+            "capabilities.changed",
+        ] {
+            assert!(EventMatch::named(EventId(0), name).is_none(), "{name}");
+        }
+        assert!(matches!(
+            EventMatch::named(EventId(7), "custom.event"),
+            Some(EventMatch::Custom(EventId(7)))
+        ));
+    }
 }

@@ -17,6 +17,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let crouch = runtime
         .custom_event("crouch", 0)
         .ok_or("demo manifest must declare crouch")?;
+    let attack = runtime
+        .request_ability("attack")
+        .ok_or("demo manifest must declare attack")?;
+    let heavy = runtime
+        .request_ability("heavy")
+        .ok_or("demo manifest must declare heavy")?;
 
     let mut app = App::new();
     app.insert_resource(runtime).add_plugins(ActorRuntimePlugin);
@@ -29,11 +35,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut sequence = 1;
     for (target, event) in [
         (bird, ActorEvent::Fly),
-        (bird, ActorEvent::HeavyAttack), // Only the player is allowed a heavy attack.
-        (bird, ActorEvent::Attack),
+        (bird, heavy), // Only the player is allowed a heavy ability.
+        (bird, attack),
         (player, ActorEvent::Move),
         (player, crouch),
-        (player, ActorEvent::HeavyAttack),
+        (player, heavy),
         (fish, ActorEvent::Swim),
     ] {
         send(&mut app, sequence, target, event);
@@ -45,17 +51,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("After directed movement and action inputs:");
     print_snapshot(&app, &actors);
 
-    let heavy = actor(&app, player)
+    let action = actor(&app, player)
         .action()
         .ok_or("player did not start an action")?;
     send(
         &mut app,
         sequence,
         player,
-        ActorEvent::ActionFinished(heavy.instance),
+        ActorEvent::RequestAbility(action.ability),
     );
     app.world_mut().run_schedule(FixedUpdate);
-    println!("After the player finishes its action:");
+    println!("After the player finishes its ability:");
     print_snapshot(&app, &actors);
     Ok(())
 }
@@ -95,7 +101,7 @@ fn print_snapshot(app: &App, actors: &[(&str, Entity)]) {
         println!(
             "{name}: movement={:?}, action={:?}, speed={:.2}",
             actor.movement(),
-            actor.action().map(|action| action.kind),
+            actor.action().map(|action| (action.ability, action.phase)),
             actor.modifiers().speed_multiplier,
         );
     }

@@ -360,7 +360,7 @@ fn spawn_actor_with(
     // buffer instead. No World resource is temporarily removed during spawn.
     let mut scratch = Reconciler::default();
     let (permission, mut modifiers) =
-        runtime.derive_permissions(base, &sources, None, &mut scratch.permissions);
+        runtime.derive_permissions(base, &sources, None, None, &mut scratch.permissions);
     let mut snapshot = runtime
         .machine
         .initial(permission.clone(), &mut scratch.kernel)
@@ -794,10 +794,14 @@ fn dispatch_actor(
             }
             _ => unreachable!("only timers and ordinary messages in this phase"),
         };
-        if config_changed || runtime.dead(snapshot) {
+        let after_action = snapshot.context().intents.action;
+        let ability_changed =
+            before.action.map(|action| action.ability) != after_action.map(|action| action.ability);
+        if config_changed || ability_changed || runtime.dead(snapshot) {
             // A new active state can need fallback even when it contributes
             // nothing. Check legality, but keep the cached view in that case.
-            let dirty = config_changed && stable.contributions_changed(snapshot, scratch);
+            let dirty = ability_changed
+                || (config_changed && stable.contributions_changed(snapshot, scratch));
             stable.reconcile(snapshot, modifiers, dirty, scratch)?;
         }
         scratch.perf.add_kernel(mark);
@@ -875,10 +879,12 @@ impl Stabilizer<'_> {
                 // Active contributions are implicit (entity, state) sources.
                 // Each active state contributes once and only while active.
                 let mark = perf::mark();
+                let action = snapshot.context().intents.action;
                 let (view, movement) = self.runtime.derive_permissions(
                     self.base,
                     self.sources,
                     Some(snapshot.config()),
+                    action,
                     &mut scratch.permissions,
                 );
                 *modifiers = movement;
@@ -1102,11 +1108,13 @@ fn deadline(now: u64, step: Duration, delay: Duration) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::{
-        ActionArgs, ActionKind, ActionWriter, EventId,
+        AbilityId, AbilitySpec, AbilityTemplate, ActionArgs, ActionWriter, EventId,
+        abilities::AbilityDef,
         graph::{Definition, EventMatch, StateDef, StateKind, TransitionDef, Trigger, compile},
         prototype,
     };
 
+    mod ability_templates;
     mod lifecycle;
 
     fn app(runtime: ActorRuntime) -> App {
@@ -1299,9 +1307,14 @@ mod tests {
             0
         );
         let other = spawn(app.world_mut(), "player");
+        let attack = app
+            .world()
+            .resource::<ActorRuntime>()
+            .request_ability("attack")
+            .unwrap();
         event(&mut app, removed, 1, ActorEvent::Die);
         event(&mut app, overloaded, 1, ActorEvent::Move);
-        event(&mut app, overloaded, 2, ActorEvent::Attack);
+        event(&mut app, overloaded, 2, attack);
         event(&mut app, other, 1, ActorEvent::Move);
         fixed(&mut app);
 
@@ -1345,6 +1358,7 @@ mod tests {
                 entry: vec![],
                 exit: vec![],
                 fallback: None,
+                executes_ability: false,
             }
         }
         fn transition(
@@ -1382,7 +1396,7 @@ mod tests {
             writer: &mut ActionWriter<'_, '_>,
         ) -> Result<(), &'static str> {
             writer.movement(MovementIntent::Run);
-            writer.start_action(ActionKind::Attack)?;
+            writer.start_ability(AbilityId(0))?;
             writer.signal(2);
             Ok(())
         }
@@ -1398,6 +1412,20 @@ mod tests {
         compile(Definition {
             machine_id: "probe".into(),
             capabilities: ["left", "right"].map(str::to_owned).to_vec(),
+            abilities: vec![(
+                "attack".into(),
+                AbilityDef {
+                    spec: AbilitySpec {
+                        template: AbilityTemplate::Channel,
+                        preparation: Duration::ZERO,
+                        execution: Duration::ZERO,
+                        recovery: Duration::ZERO,
+                    },
+                    requires: vec![],
+                    blocks: vec![],
+                    modifiers: MovementModifiers::default(),
+                },
+            )],
             events: ["actor.die", "actor.revive", "pulse"]
                 .map(str::to_owned)
                 .to_vec(),

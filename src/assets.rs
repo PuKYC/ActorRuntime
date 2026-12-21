@@ -12,12 +12,13 @@ use std::{
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 
+use crate::abilities::AbilityDef;
 use crate::graph::{
     BuildSection, Definition, EventMatch, StateDef, StateKind, TransitionDef, Trigger, compile,
 };
 use crate::{
-    ActorRuntime, CapabilityId, EventId, GuardFn, MovementModifiers, PermissionSource,
-    RegisteredAction, StateKey,
+    AbilitySpec, AbilityTemplate, ActorRuntime, CapabilityId, EventId, GuardFn, MovementModifiers,
+    PermissionSource, RegisteredAction, StateKey,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -187,6 +188,7 @@ struct Manifest {
 #[serde(default, deny_unknown_fields)]
 struct Fragment {
     capabilities: Vec<String>,
+    abilities: Vec<RawAbility>,
     events: Vec<String>,
     states: Vec<RawState>,
     transitions: Vec<RawTransition>,
@@ -210,6 +212,8 @@ struct RawState {
     #[serde(default)]
     exit: Vec<String>,
     on_revoke: Option<RawRevoke>,
+    #[serde(default)]
+    executes_ability: bool,
 }
 
 #[derive(Deserialize)]
@@ -241,6 +245,49 @@ impl RawModifiers {
                 .error("expected a finite multiplier in 0..=8"));
         }
         Ok(modifiers)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAbility {
+    id: String,
+    #[serde(default)]
+    template: RawAbilityTemplate,
+    #[serde(default)]
+    preparation_ms: u64,
+    #[serde(default)]
+    execution_ms: u64,
+    #[serde(default)]
+    recovery_ms: u64,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    blocks: Vec<String>,
+    #[serde(default)]
+    modifiers: RawModifiers,
+}
+
+#[derive(Default, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum RawAbilityTemplate {
+    Instant,
+    #[default]
+    Cast,
+    Charge,
+    Channel,
+    Toggle,
+}
+
+impl From<RawAbilityTemplate> for AbilityTemplate {
+    fn from(value: RawAbilityTemplate) -> Self {
+        match value {
+            RawAbilityTemplate::Instant => Self::Instant,
+            RawAbilityTemplate::Cast => Self::Cast,
+            RawAbilityTemplate::Charge => Self::Charge,
+            RawAbilityTemplate::Channel => Self::Channel,
+            RawAbilityTemplate::Toggle => Self::Toggle,
+        }
     }
 }
 
@@ -415,10 +462,12 @@ impl Names {
 #[derive(Default)]
 struct Merge {
     capabilities: Names,
+    abilities: Names,
     events: Names,
     states: Names,
     transitions: Names,
     archetypes: Names,
+    ability_defs: Vec<(Site, RawAbility)>,
     state_defs: Vec<(Site, RawState)>,
     transition_defs: Vec<(Site, RawTransition)>,
     archetype_defs: Vec<(Site, RawArchetype)>,
@@ -429,6 +478,11 @@ impl Merge {
         for (i, name) in fragment.capabilities.iter().enumerate() {
             self.capabilities
                 .declare(name, at.field("capabilities").index(i), true)?;
+        }
+        for (i, ability) in fragment.abilities.into_iter().enumerate() {
+            let at = at.field("abilities").index(i);
+            self.abilities.declare(&ability.id, at.field("id"), false)?;
+            self.ability_defs.push((at, ability));
         }
         for (i, name) in fragment.events.iter().enumerate() {
             self.events
@@ -467,6 +521,11 @@ impl Merge {
             events: &self.events,
             registry,
         };
+        let abilities = self
+            .ability_defs
+            .into_iter()
+            .map(|(at, raw)| resolve.ability(&at, raw))
+            .collect::<Result<_, _>>()?;
         let states = self
             .state_defs
             .into_iter()
@@ -488,6 +547,7 @@ impl Merge {
             transitions,
             archetypes,
             capabilities: self.capabilities.ordered,
+            abilities,
             events: self.events.ordered,
         })
         .map_err(|error| {
@@ -495,6 +555,7 @@ impl Merge {
                 BuildSection::Machine => None,
                 BuildSection::State => self.states.site(&error.item),
                 BuildSection::Transition => self.transitions.site(&error.item),
+                BuildSection::Ability => self.abilities.site(&error.item),
                 BuildSection::Archetype => self.archetypes.site(&error.item),
                 BuildSection::Capability => self
                     .capabilities
@@ -590,7 +651,35 @@ impl Resolve<'_> {
             modifiers: raw.modifiers.bind(&at.field("modifiers"))?,
             entry: self.actions(&raw.entry, &at.field("entry"))?,
             exit: self.actions(&raw.exit, &at.field("exit"))?,
+            executes_ability: raw.executes_ability,
         })
+    }
+
+    fn ability(&self, at: &Site, raw: RawAbility) -> Result<(String, AbilityDef), LoadError> {
+        Ok((
+            raw.id,
+            AbilityDef {
+                spec: AbilitySpec {
+                    template: raw.template.into(),
+                    preparation: Duration::from_millis(raw.preparation_ms),
+                    execution: Duration::from_millis(raw.execution_ms),
+                    recovery: Duration::from_millis(raw.recovery_ms),
+                },
+                requires: self.capabilities.list(
+                    &raw.requires,
+                    &at.field("requires"),
+                    "capability",
+                    CapabilityId,
+                )?,
+                blocks: self.capabilities.list(
+                    &raw.blocks,
+                    &at.field("blocks"),
+                    "capability",
+                    CapabilityId,
+                )?,
+                modifiers: raw.modifiers.bind(&at.field("modifiers"))?,
+            },
+        ))
     }
 
     fn transition(&self, at: &Site, raw: RawTransition) -> Result<TransitionDef, LoadError> {

@@ -3,7 +3,7 @@
 use std::{collections::HashMap, path::Path, time::Duration};
 
 use actor_runtime::{
-    ActionIntent, ActionKind, ActorDispatchMode, ActorEffect, ActorEffects, ActorEvent,
+    AbilityPhase, ActionIntent, ActorDispatchMode, ActorEffect, ActorEffects, ActorEvent,
     ActorInstance, ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, CallbackRegistry,
     CapabilityMessage, CapabilityUpdate, MovementIntent, MovementModifiers, PermissionSource,
     RuntimeSettings, SourceToken, load_actor_runtime, prototype, spawn_actor,
@@ -20,7 +20,7 @@ const EVENT_LIMIT: usize = 8;
 const EQUIPMENT: SourceToken = SourceToken(1);
 const DEAD_THEN_REVIVED: usize = 1;
 const OVERLOAD: &str = "per-actor event limit exceeded";
-const STATES: [&str; 15] = [
+const STATES: [&str; 14] = [
     "actor",
     "actor.alive",
     "actor.dead",
@@ -34,8 +34,7 @@ const STATES: [&str; 15] = [
     "actor.posture.crouch",
     "actor.action",
     "actor.action.none",
-    "actor.action.attack",
-    "actor.action.heavy",
+    "actor.action.executing",
 ];
 const CAPABILITIES: [&str; 5] = ["walk", "flight", "swim", "attack", "heavy_attack"];
 
@@ -231,6 +230,8 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
     let mut h = Harness::new(runtime, mode);
     let mut sorted: Vec<_> = (0..ACTORS).collect();
     sorted.sort_unstable_by_key(|&i| h.actors[i]);
+    let attack = h.runtime().request_ability("attack").unwrap();
+    let attack_id = h.runtime().ability_id("attack").unwrap();
     let grant_flight = PermissionSource {
         grant_states: vec![h.runtime().state_key("actor.movement.fly").unwrap()],
         grant_capabilities: vec![h.runtime().capability_id("flight").unwrap()],
@@ -257,7 +258,7 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
             order(2, 0),
             h.timer_event(if i.is_multiple_of(2) { 0 } else { 4 }),
         );
-        h.event(i, order(1, 30), ActorEvent::Attack);
+        h.event(i, order(1, 30), attack);
         h.event(i, order(1, 20), ActorEvent::Fly);
         h.event(i, order(0, 100), ActorEvent::Move);
         if i.is_multiple_of(7) {
@@ -287,9 +288,10 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
         let actor = &armed.actors[i];
         let even = i.is_multiple_of(2);
         let action = actor.action.expect("the attack started");
-        assert_eq!(action.kind, ActionKind::Attack);
+        assert_eq!(action.ability, attack_id);
+        assert_eq!(action.phase, AbilityPhase::Executing);
         assert_eq!(actor.fault, None);
-        assert!(actor.states.contains(&"actor.action.attack"));
+        assert!(actor.states.contains(&"actor.action.executing"));
         assert_eq!(actor.movement, if even { Fly } else { Run });
         assert_eq!(actor.capabilities.contains(&"flight"), even);
         assert_eq!(
@@ -386,12 +388,7 @@ fn exercise(runtime: ActorRuntime, mode: Option<ActorDispatchMode>, parallel: bo
     assert_eq!(due.effects, effects);
     due.assert_diagnostics(&diagnostics);
 
-    h.event(
-        revived,
-        order(0, 2),
-        ActorEvent::ActionFinished(old.instance),
-    );
-    h.event(revived, order(0, 1), ActorEvent::Attack);
+    h.event(revived, order(0, 1), attack);
     h.event(revived, order(0, 0), ActorEvent::Revive);
     let reborn = h.tick(false);
     let new = reborn.actors[revived].action.unwrap();
