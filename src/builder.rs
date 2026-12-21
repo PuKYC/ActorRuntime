@@ -30,6 +30,10 @@ pub struct ActorBuilder {
     states: Vec<StateBuilder>,
     transitions: Vec<TransitionBuilder>,
     archetypes: Vec<ArchetypeBuilder>,
+    #[cfg(feature = "attributes")]
+    attributes: crate::attributes::AttributeRegistry,
+    #[cfg(feature = "tags")]
+    tags: crate::tags::TagRegistry,
 }
 
 impl ActorBuilder {
@@ -42,7 +46,25 @@ impl ActorBuilder {
             states: Vec::new(),
             transitions: Vec::new(),
             archetypes: Vec::new(),
+            #[cfg(feature = "attributes")]
+            attributes: crate::attributes::AttributeRegistry::default(),
+            #[cfg(feature = "tags")]
+            tags: crate::tags::TagRegistry::default(),
         }
+    }
+
+    /// Attach shared attribute definitions to this runtime.
+    #[cfg(feature = "attributes")]
+    pub fn attributes(mut self, attributes: crate::attributes::AttributeRegistry) -> Self {
+        self.attributes = attributes;
+        self
+    }
+
+    /// Attach shared gameplay tag definitions to this runtime.
+    #[cfg(feature = "tags")]
+    pub fn tags(mut self, tags: crate::tags::TagRegistry) -> Self {
+        self.tags = tags;
+        self
     }
 
     pub fn capability(mut self, name: impl Into<String>) -> Self {
@@ -301,6 +323,10 @@ impl ActorBuilder {
             states,
             transitions,
             archetypes,
+            #[cfg(feature = "attributes")]
+            attributes: self.attributes,
+            #[cfg(feature = "tags")]
+            tags: self.tags,
         })
     }
 }

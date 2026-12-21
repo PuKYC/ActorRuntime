@@ -1,0 +1,10 @@
+{
+  "tags": [
+    "State.Frozen",
+    "State.Stunned",
+    "State.Dead",
+    "Damage.Magic.Fire",
+    "Damage.Magic.Ice",
+    "Faction.Enemy"
+  ]
+}

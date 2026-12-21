@@ -6,13 +6,17 @@ rust-version = "1.95"
 publish = false
 
 [features]
-default = ["assets-json"]
+default = ["assets-json", "attributes", "tags"]
 # JSON manifest and fragment loading. Turn this off for a Rust-only runtime.
 assets-json = [
     "dep:serde",
     "dep:serde_json",
     "dep:serde_path_to_error",
 ]
+# Optional Attribute data foundation module.
+attributes = []
+# Optional Gameplay Tags data foundation module.
+tags = []
 # Instrument only the perf example; use an uninstrumented build for latency.
 perf-alloc = []
 # Opt in to internal cross-Actor dispatch using Bevy's compute task pool.
@@ -20,7 +24,7 @@ parallel-dispatch = ["bevy/multi_threaded", "dep:bumpalo"]
 # Attribute dispatch time to prepare/query/kernel/commit for measurement.
 perf-sections = []
 # Convenience feature for hosts that use the default JSON loader and parallel dispatch.
-full = ["assets-json", "parallel-dispatch"]
+full = ["assets-json", "parallel-dispatch", "attributes", "tags"]
 
 [dependencies]
 bevy = { version = "=0.19.0", default-features = false }
@@ -41,6 +45,10 @@ required-features = ["assets-json"]
 [[example]]
 name = "perf"
 required-features = ["assets-json"]
+
+[[example]]
+name = "gameplay_data"
+required-features = ["assets-json", "attributes", "tags"]
 
 # plusthree 0.1.9 compiles on Rust 1.95, but its published manifests declare
 # MSRV 1.98. These local copies change only that metadata (and drop examples,

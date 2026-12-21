@@ -352,3 +352,11 @@ CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`�
 - 启用 `parallel-dispatch` 时，自定义 Action / Guard 和并行路径不得依赖跨 Actor 的执行顺序、线程身份或可变全局状态。扩展系统应使用 Bevy 的资源/消息协调，而不是在工作线程中写共享状态。
 - 未安装扩展时，插件不会为扩展创建任何 Actor 实例存储；核心只维护 Snapshot、权限来源和定时器。
 - Action / Guard 的 `panic` 不在隔离保证内。核心隔离的是返回 `Err`、协调超限或内核错误。
+
+## Gameplay Data Foundation
+
+`attributes` 和 `tags` feature 提供两个独立数据层，默认启用。两者都采用“构建期解析名称、运行期只用强类型 ID”的方式：
+
+- `TagRegistry` / `TagSet`：点分名称自动注册父级；`TagSet::has` 包含祖先，`has_exact` 只检查显式标签。`grant(SourceToken, TagId)` 按来源计数，重复授予幂等，`remove_source` 撤销该来源全部标签，其他来源仍可保持标签存在。`TagQuery` 用于 `has_any` / `has_all` / `has_none`。
+- `AttributeRegistry` / `AttributeSet`：修改基值、修饰器或资源消耗只标记 dirty；在 `PostEffects`（或手动 `recalculate()`）按 `Base → Add → AddPercent → Multiply → Override → Clamp` 结算。修饰器按 `(priority, SourceToken)` 升序稳定累加，最后一个 Override 胜出。`AttributeChanged` 对一次结算中每个发生变化的属性只发送一次。资源引用 `max_attribute`（必须为 Stat）作为动态上限；上限降低时当前值被截断，之后提高上限不会自动补回。
+- `ActorRuntime` 暴露 `attribute_registry()`、`attribute_id()`、`tag_registry()`、`tag_id()`；`ActorBuilder::attributes(..)` / `tags(..)` 与 JSON manifest 的 `attribute_files` / `tag_files` 走同一构建校验。`AttributePlugin` 安装结算系统，`TagPlugin` 仅暴露注册表 Resource（标签操作本身是即时的，不需要系统调度）。

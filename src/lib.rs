@@ -3,6 +3,8 @@
 mod abilities;
 #[cfg(feature = "assets-json")]
 mod assets;
+#[cfg(feature = "attributes")]
+pub mod attributes;
 mod builder;
 mod core;
 mod dispatcher;
@@ -10,11 +12,24 @@ mod perf;
 mod permissions;
 pub mod prelude;
 mod prototype;
+#[cfg(feature = "tags")]
+pub mod tags;
 
 pub(crate) use core::{adapter, graph, model, timers};
 
+#[cfg(all(feature = "assets-json", feature = "attributes"))]
+pub use assets::load_attribute_registry;
+#[cfg(all(feature = "assets-json", feature = "tags"))]
+pub use assets::load_tag_registry;
 #[cfg(feature = "assets-json")]
 pub use assets::{CallbackRegistry, LoadError, RegistryError, load_actor_runtime};
+#[cfg(feature = "attributes")]
+pub use attributes::{
+    AttributeBuildError, AttributeBuilder, AttributeChange, AttributeChanged, AttributeDefinition,
+    AttributeError, AttributeId, AttributeKind, AttributeModifier, AttributePlugin,
+    AttributeRegistry, AttributeRegistryBuilder, AttributeSet, AttributeValue, AttributesPlugin,
+    ModifierOp, calculate_attribute, settle_attributes,
+};
 pub use builder::{
     AbilityBuilder, ActorBuilder, ArchetypeBuilder, StateBuilder, StateKindBuilder,
     TransitionBuilder, TriggerBuilder,
@@ -33,6 +48,11 @@ pub use dispatcher::{
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};
 pub use prototype::prototype;
+#[cfg(feature = "tags")]
+pub use tags::{
+    TagBuildError, TagBuilder, TagContribution, TagDefinition, TagId, TagPlugin, TagQuery,
+    TagRegistry, TagRegistryBuilder, TagSet, TagsPlugin,
+};
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

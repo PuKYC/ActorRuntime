@@ -176,6 +176,28 @@ impl Site {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum PathList {
+    One(PathBuf),
+    Many(Vec<PathBuf>),
+}
+
+impl Default for PathList {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+impl PathList {
+    fn iter(&self) -> Box<dyn Iterator<Item = &PathBuf> + '_> {
+        match self {
+            Self::One(path) => Box::new(std::iter::once(path)),
+            Self::Many(paths) => Box::new(paths.iter()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     schema_version: u32,
@@ -183,6 +205,69 @@ struct Manifest {
     state_files: Vec<PathBuf>,
     #[serde(default)]
     archetype_files: Vec<PathBuf>,
+    #[serde(default, alias = "attributes_file", alias = "attributes")]
+    #[cfg_attr(not(feature = "attributes"), allow(dead_code))]
+    attribute_files: PathList,
+    #[serde(default, alias = "tags_file", alias = "tags")]
+    #[cfg_attr(not(feature = "tags"), allow(dead_code))]
+    tag_files: PathList,
+}
+
+#[cfg(feature = "attributes")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAttributeFile {
+    attributes: Vec<RawAttribute>,
+}
+
+#[cfg(feature = "attributes")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAttribute {
+    name: String,
+    kind: RawAttributeKind,
+    #[serde(rename = "default")]
+    default_value: f32,
+    min: Option<f32>,
+    max: Option<f32>,
+    max_attribute: Option<String>,
+}
+
+#[cfg(feature = "attributes")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawAttributeKind {
+    Stat,
+    Resource,
+}
+
+#[cfg(feature = "attributes")]
+impl RawAttribute {
+    fn bind(self) -> crate::attributes::AttributeBuilder {
+        let kind = match self.kind {
+            RawAttributeKind::Stat => crate::attributes::AttributeKind::Stat,
+            RawAttributeKind::Resource => crate::attributes::AttributeKind::Resource,
+        };
+        let mut builder =
+            crate::attributes::AttributeBuilder::new(self.name, kind, self.default_value);
+        if let Some(min) = self.min {
+            builder = builder.min(min);
+        }
+        if let Some(max) = self.max {
+            builder = builder.max(max);
+        }
+        if let Some(max_attribute) = self.max_attribute {
+            builder = builder.max_attribute(max_attribute);
+        }
+        builder
+    }
+}
+
+#[cfg(feature = "tags")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTagFile {
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -472,6 +557,10 @@ struct Merge {
     state_defs: Vec<(Site, RawState)>,
     transition_defs: Vec<(Site, RawTransition)>,
     archetype_defs: Vec<(Site, RawArchetype)>,
+    #[cfg(feature = "attributes")]
+    attributes: crate::attributes::AttributeRegistry,
+    #[cfg(feature = "tags")]
+    tags: crate::tags::TagRegistry,
 }
 
 impl Merge {
@@ -554,6 +643,10 @@ impl Merge {
             capabilities: self.capabilities.ordered,
             abilities,
             events: self.events.ordered,
+            #[cfg(feature = "attributes")]
+            attributes: self.attributes,
+            #[cfg(feature = "tags")]
+            tags: self.tags,
         })
         .map_err(|error| {
             let at = match error.section {
@@ -836,5 +929,80 @@ pub fn load_actor_runtime(
         let value = read_json(&at)?;
         merge.add_archetype(at, value)?;
     }
+    #[cfg(feature = "attributes")]
+    {
+        let files = manifest.field("attribute_files");
+        let mut sites = BTreeMap::new();
+        let mut builder = crate::attributes::AttributeRegistryBuilder::new();
+        for (i, path) in raw.attribute_files.iter().enumerate() {
+            let at = asset_site(&root, path, &files.index(i))?;
+            let value: RawAttributeFile = read_json(&at)?;
+            for (index, attribute) in value.attributes.into_iter().enumerate() {
+                let item = at.field("attributes").index(index);
+                if attribute.name.is_empty() || attribute.name.trim() != attribute.name {
+                    return Err(item
+                        .error("attribute name must not be empty or have surrounding whitespace"));
+                }
+                sites.insert(attribute.name.clone(), item);
+                builder = builder.attribute(attribute.bind());
+            }
+        }
+        merge.attributes = builder.build().map_err(|error| {
+            sites
+                .get(error.item())
+                .unwrap_or(&manifest)
+                .error(error.to_string())
+        })?;
+    }
+    #[cfg(feature = "tags")]
+    {
+        let files = manifest.field("tag_files");
+        let mut sites = BTreeMap::new();
+        let mut builder = crate::tags::TagRegistryBuilder::new();
+        for (i, path) in raw.tag_files.iter().enumerate() {
+            let at = asset_site(&root, path, &files.index(i))?;
+            let value: RawTagFile = read_json(&at)?;
+            for (index, tag) in value.tags.into_iter().enumerate() {
+                sites.insert(tag.clone(), at.field("tags").index(index));
+                builder = builder.tag(tag);
+            }
+        }
+        merge.tags = builder.build().map_err(|error| {
+            sites
+                .get(error.item())
+                .unwrap_or(&manifest)
+                .error(error.to_string())
+        })?;
+    }
     merge.compile(&machine, raw.machine_id, registry)
+}
+
+#[cfg(feature = "attributes")]
+fn read_attribute_source(at: &Site) -> Result<Vec<RawAttribute>, LoadError> {
+    Ok(read_json::<RawAttributeFile>(at)?.attributes)
+}
+
+/// Load a standalone `attributes.json` file into a shared registry.
+#[cfg(feature = "attributes")]
+pub fn load_attribute_registry(
+    path: impl AsRef<Path>,
+) -> Result<crate::attributes::AttributeRegistry, LoadError> {
+    let at = Site::root(path);
+    let mut builder = crate::attributes::AttributeRegistryBuilder::new();
+    for attribute in read_attribute_source(&at)? {
+        builder = builder.attribute(attribute.bind());
+    }
+    builder.build().map_err(|error| at.error(error.to_string()))
+}
+
+/// Load a standalone `tags.json` file into a shared hierarchical registry.
+#[cfg(feature = "tags")]
+pub fn load_tag_registry(path: impl AsRef<Path>) -> Result<crate::tags::TagRegistry, LoadError> {
+    let at = Site::root(path);
+    let value: RawTagFile = read_json(&at)?;
+    let mut builder = crate::tags::TagRegistryBuilder::new();
+    for tag in value.tags {
+        builder = builder.tag(tag);
+    }
+    builder.build().map_err(|error| at.error(error.to_string()))
 }

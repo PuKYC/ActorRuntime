@@ -138,6 +138,10 @@ fn ability_runtime(abilities: Vec<(&str, AbilityDef)>) -> ActorRuntime {
                 ..Default::default()
             },
         )],
+        #[cfg(feature = "attributes")]
+        attributes: Default::default(),
+        #[cfg(feature = "tags")]
+        tags: Default::default(),
     })
     .unwrap()
 }
@@ -586,6 +590,10 @@ fn revoking_ability_requirements_falls_back_and_releases_contributions() {
                 ..Default::default()
             },
         )],
+        #[cfg(feature = "attributes")]
+        attributes: Default::default(),
+        #[cfg(feature = "tags")]
+        tags: Default::default(),
     })
     .unwrap();
     let mut app = app(runtime);

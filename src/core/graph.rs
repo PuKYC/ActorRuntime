@@ -63,6 +63,10 @@ pub(crate) struct Definition {
     pub(crate) states: Vec<StateDef>,
     pub(crate) transitions: Vec<TransitionDef>,
     pub(crate) archetypes: Vec<(String, PermissionSource)>,
+    #[cfg(feature = "attributes")]
+    pub(crate) attributes: crate::attributes::AttributeRegistry,
+    #[cfg(feature = "tags")]
+    pub(crate) tags: crate::tags::TagRegistry,
 }
 
 pub(crate) struct StateDef {
@@ -219,6 +223,10 @@ pub struct ActorRuntime {
     event_names: BTreeMap<String, EventId>,
     archetype_names: BTreeMap<String, ArchetypeId>,
     archetypes: Vec<PermissionSource>,
+    #[cfg(feature = "attributes")]
+    attributes: crate::attributes::AttributeRegistry,
+    #[cfg(feature = "tags")]
+    tags: crate::tags::TagRegistry,
     pub(crate) state_ids: StateIds,
     keys_by_id: Vec<StateKey>,
     metadata: Vec<StateMetadata>,
@@ -264,6 +272,26 @@ impl ActorRuntime {
     }
     pub fn archetype_id(&self, name: &str) -> Option<ArchetypeId> {
         self.archetype_names.get(name).copied()
+    }
+
+    #[cfg(feature = "attributes")]
+    pub fn attribute_registry(&self) -> &crate::attributes::AttributeRegistry {
+        &self.attributes
+    }
+
+    #[cfg(feature = "attributes")]
+    pub fn attribute_id(&self, name: &str) -> Option<crate::attributes::AttributeId> {
+        self.attributes.id(name)
+    }
+
+    #[cfg(feature = "tags")]
+    pub fn tag_registry(&self) -> &crate::tags::TagRegistry {
+        &self.tags
+    }
+
+    #[cfg(feature = "tags")]
+    pub fn tag_id(&self, name: &str) -> Option<crate::tags::TagId> {
+        self.tags.id(name)
     }
 
     /// Resolve a custom event once at an API boundary; builtins use their own
@@ -1001,6 +1029,10 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
             .into_iter()
             .map(|(_, source)| source)
             .collect(),
+        #[cfg(feature = "attributes")]
+        attributes: def.attributes,
+        #[cfg(feature = "tags")]
+        tags: def.tags,
         metadata: def
             .states
             .into_iter()

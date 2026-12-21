@@ -27,5 +27,23 @@ pub use crate::builder::{
     TransitionBuilder, TriggerBuilder,
 };
 
+#[cfg(feature = "attributes")]
+pub use crate::{
+    AttributeBuildError, AttributeBuilder, AttributeChange, AttributeChanged, AttributeDefinition,
+    AttributeError, AttributeId, AttributeKind, AttributeModifier, AttributePlugin,
+    AttributeRegistry, AttributeRegistryBuilder, AttributeSet, AttributeValue, AttributesPlugin,
+    ModifierOp, calculate_attribute, settle_attributes,
+};
+
+#[cfg(feature = "tags")]
+pub use crate::{
+    TagBuildError, TagBuilder, TagContribution, TagDefinition, TagId, TagPlugin, TagQuery,
+    TagRegistry, TagRegistryBuilder, TagSet, TagsPlugin,
+};
+
+#[cfg(all(feature = "assets-json", feature = "attributes"))]
+pub use crate::load_attribute_registry;
+#[cfg(all(feature = "assets-json", feature = "tags"))]
+pub use crate::load_tag_registry;
 #[cfg(feature = "assets-json")]
 pub use crate::{CallbackRegistry, LoadError, RegistryError, load_actor_runtime};

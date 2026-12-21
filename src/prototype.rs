@@ -40,6 +40,14 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
     for &event in EVENTS {
         builder = builder.event(event);
     }
+    #[cfg(feature = "attributes")]
+    {
+        builder = builder.attributes(demo_attributes());
+    }
+    #[cfg(feature = "tags")]
+    {
+        builder = builder.tags(demo_tags());
+    }
     builder
         .ability(AbilityBuilder::new("attack", channel_spec()).requires(["attack"]))
         .ability(
@@ -193,6 +201,42 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
                 .grant_states(["actor.movement.swim"]),
         )
         .build()
+}
+
+#[cfg(feature = "attributes")]
+fn demo_attributes() -> crate::attributes::AttributeRegistry {
+    use crate::attributes::{AttributeBuilder, AttributeRegistry};
+
+    AttributeRegistry::builder()
+        .attribute(AttributeBuilder::stat("MaxHealth", 100.0).min(1.0))
+        .attribute(
+            AttributeBuilder::resource("Health", 100.0)
+                .min(0.0)
+                .max_attribute("MaxHealth"),
+        )
+        .attribute(AttributeBuilder::stat("MaxMana", 50.0).min(0.0))
+        .attribute(
+            AttributeBuilder::resource("Mana", 50.0)
+                .min(0.0)
+                .max_attribute("MaxMana"),
+        )
+        .attribute(AttributeBuilder::stat("Attack", 10.0).min(0.0))
+        .attribute(AttributeBuilder::stat("MoveSpeed", 5.0).min(0.0))
+        .build()
+        .expect("demo attributes are valid")
+}
+
+#[cfg(feature = "tags")]
+fn demo_tags() -> crate::tags::TagRegistry {
+    crate::tags::TagRegistry::builder()
+        .tag("State.Frozen")
+        .tag("State.Stunned")
+        .tag("State.Dead")
+        .tag("Damage.Magic.Fire")
+        .tag("Damage.Magic.Ice")
+        .tag("Faction.Enemy")
+        .build()
+        .expect("demo tags are valid")
 }
 
 fn channel_spec() -> AbilitySpec {

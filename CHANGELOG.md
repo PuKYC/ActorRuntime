@@ -2,6 +2,15 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.3 — Gameplay Data Foundation (crate `0.1.0`)
+
+- 新增可选 `tags` 模块：强类型 `TagId`、构建期自动补全父级并校验层级的只读 `TagRegistry`、支持多来源与继承的 `TagSet`、编译期 `TagQuery`，以及 `TagPlugin`。提供 `tags.json` 加载器并接入 manifest 的 `tag_files`（同样接受单路径）。
+- 新增可选 `attributes` 模块：强类型 `AttributeId`、`AttributeKind::{Stat, Resource}`、只读 `AttributeRegistry`、Rust `AttributeRegistryBuilder`、`AttributeSet`、确定性修饰器管线（Base → Add → AddPercent → Multiply → Override → Clamp）、脏标记与合并后的 `AttributeChanged` 消息。
+- 属性计算按 `(priority, SourceToken)` 稳定排序；同优先级 Override 由较大的来源 token 胜出；NaN/Infinity 在 API 边界拒绝，溢出饱和到有限 `f32`。资源支持消耗/恢复、动态 `max_attribute` 上限及上限降低后的当前值截断。
+- `ActorBuilder` 可通过 `.attributes(..)` / `.tags(..)` 挂载注册表；`ActorRuntime` 暴露 `attribute_registry()` / `attribute_id()` / `tag_registry()` / `tag_id()`。JSON manifest 支持 `attribute_files` / `tag_files`，并新增独立加载器 `load_attribute_registry` / `load_tag_registry`。
+- 新增 `AttributePlugin`（在 `ActorSet::PostEffects` 结算脏属性并合并通知）与 `TagPlugin`；`assets/demo` 加入 `attributes.json` / `tags.json`，并新增综合验收示例 `examples/gameplay_data.rs`。
+- `default` 与 `full` feature 包含 `attributes`、`tags`；关闭任一 feature 时核心与另一模块仍可独立编译。
+
 ## v2.2.1 — Extension API Stabilization (crate `0.1.0`)
 
 - Builder 文档示例补齐 `actor.die` / `actor.revive` 生命周期转换，并纳入文档测试。

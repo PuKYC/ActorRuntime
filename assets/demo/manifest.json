@@ -12,5 +12,11 @@
     "archetypes/bird.json",
     "archetypes/player.json",
     "archetypes/fish.json"
+  ],
+  "attribute_files": [
+    "attributes.json"
+  ],
+  "tag_files": [
+    "tags.json"
   ]
 }
