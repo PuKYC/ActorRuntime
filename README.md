@@ -11,8 +11,10 @@ cargo run --locked --example demo
 cargo test --locked
 cargo test --locked --no-default-features
 cargo test --locked --features parallel-dispatch
+cargo test --locked --no-default-features --features parallel-dispatch
 cargo test --locked --all-features
-cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
 [demo.rs](<examples/demo.rs>) 从 [manifest.json](<assets/demo/manifest.json>) 加载一张图，在两个固定 Tick 中驱动三种 Actor：鸟飞行并攻击，玩家奔跑并重击，鱼游泳。`attack` 和 `heavy` 都是零时长 `Channel`：首次请求开始并保持，再次请求同一技能进入 `Recovering` 并完成；重击结束后，玩家的速度恢复到仍保持蹲伏时的倍率。typed Builder 原型和 JSON 版本运行[同一套行为测试](<tests/runtime.rs>)，其中包含 1,024 个 Actor 的权限隔离测试；这不是性能基准。实测延迟、内存、分配次数和复现命令见[本机 Release 压测](<PERFORMANCE.md>)。
@@ -30,10 +32,10 @@ Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorS
 ## 接入 Bevy
 
 1. 注册 Rust Action / Guard，然后用 `load_actor_runtime` 读取 JSON（或用 `prototype()` 直接创建演示图）。把返回的 `ActorRuntime` 插入 World，安装 `ActorRuntimePlugin`，用 `spawn_actor` 创建实例。
-2. 在 `ActorSet::Collect` 中发送定向的 `CapabilityMessage` 和 `ActorMessage`。每个 Tick 内，同一实体、同一消息类型按 `(producer, sequence)` 升序处理；撞键的一组消息全部拒绝，不取先到的一条。为各生产者分配固定的 `producer`，生产者自己维护 `sequence`。
+2. 在 `ActorSet::Collect` 中发送定向的 `CapabilityMessage` 和 `ActorMessage`。每个 Tick 内，同一实体、同一消息类型按 `(producer, sequence)` 升序处理；撞键的一组消息全部拒绝，不取先到的一条。宿主在构建 App 时从 `ExtensionIdAllocator` 为每个生产者分配固定的 `producer`，生产者自己维护单调 `sequence`。
 3. 每个 Actor 先合并当 Tick 的权限更新，再处理到期定时器，最后处理普通事件。定时器同截止 Tick 按调度顺序处理，触发前复核代次。持续行为在 `ActorSet::Simulate` 读取 `ActorInstance` 的最终意图；一次性通知和诊断可在 `ActorSet::ApplyEffects` 读取 `ActorEffects`。从后两阶段发出的消息留到下一 Tick。动作生命周期通知明确区分四种语义：`ActionStarted` 表示新实例创建，`ActionPhaseChanged` 表示同一实例切换阶段，`ActionExecuted` 表示技能到达执行阶段且每个实例只报告一次，`ActionStopped` 表示实例终止并携带终止时的阶段。`Instant` 会在请求的同一 Tick 内依次发出开始、执行和终止通知，不再因为前后意图相同而丢失执行通知。实例 ID 在同一 Actor 上永不复用，过期的内部阶段或完成事件不会推进或结束新的动作实例。
 
-装备或 Buff 各用自己的 `SourceToken`。移除一个来源不会撤销其他来源的禁止；活动状态与当前技能定义也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算；技能所需能力被撤销时，`executes_ability` 状态回退并释放该技能的阻断与修饰。若协调超限、内核报错或 Action 返回 `Err`，隔离该实例并取消其定时器，不影响其他 Actor。Action / Guard 的 `panic` 不在隔离保证内；库不捕获它，也不保证捕获后能安全继续分发。
+装备或 Buff 各用自己的 `SourceToken`（由 `ExtensionIdAllocator::allocate_source_token()` 集中分配，或由宿主划分不相交范围）。移除一个来源不会撤销其他来源的禁止；活动状态与当前技能定义也只贡献自己的限制。可回退状态失去权限时，先更新 Snapshot 中的权限，再执行回退并重新计算；技能所需能力被撤销时，`executes_ability` 状态回退并释放该技能的阻断与修饰。若协调超限、内核报错或 Action 返回 `Err`，隔离该实例并取消其定时器，不影响其他 Actor。Action / Guard 的 `panic` 不在隔离保证内；库不捕获它，也不保证捕获后能安全继续分发。
 
 `ActorRuntime` 是只读资源。移除（包括 `World::resource_scope` 临时移出）或替换它，会立即隔离其现有实例，清理 Snapshot、定时器及未发布的初始通知。即使插回同一个 Runtime，旧实例仍保持 `fault()`，不再处理消息；需要重新调用 `spawn_actor` 创建实例。`take::<ActorInstance>()` 视为卸载，取出的实例即使插回原实体也不能恢复运行。不要用可变组件借用直接交换实例；`ActorEffects` 由插件维护，宿主应只读，不应移除或替换。
 

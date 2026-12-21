@@ -9,6 +9,7 @@ use super::{
     dispatch::dispatch,
     inbox::{Inbox, begin_tick, collect, prepare_work},
 };
+use crate::SourceToken;
 
 /// Deterministic fixed-tick phases. Producer systems run in `Collect`;
 /// extension modules can attach work around dispatch and simulation using the
@@ -17,7 +18,12 @@ use super::{
 /// The fixed-tick order is:
 /// `PreCollect` → `Collect` → `UpdateCapabilities` → `Dispatch` →
 /// `ApplyEffects` → `PostEffects` → `Simulate` → `PostSimulate`.
+///
+/// The enum is non-exhaustive: new extension phases may be added without a
+/// breaking release. Use variants as ordering anchors rather than matching on
+/// every set exhaustively.
 #[derive(SystemSet, Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
 pub enum ActorSet {
     /// Expire effects, advance cooldowns, and update host-side state before
     /// producers emit this tick's messages.
@@ -74,6 +80,53 @@ pub enum ActorDispatchMode {
     Parallel { min_actors: usize },
 }
 
+/// Host-owned allocator for extension identifiers.
+///
+/// `ActorOrder::producer` identifies a stable producer, while `SourceToken`
+/// identifies one permission source on an actor. Reusing a producer ID for
+/// unrelated producers can make their ordering keys collide, and sharing a
+/// source token between two live sources makes `CapabilityUpdate::Set` replace
+/// the earlier source. Allocate both from this resource while the app is being
+/// built, keep the returned IDs for the extension's lifetime, and let each
+/// producer maintain its own monotonic `sequence` counter.
+///
+/// The allocator is monotonic and never reuses an ID. Manually chosen IDs may
+/// be mixed with it only when the host reserves disjoint ranges. Allocation
+/// should happen during setup rather than inside a scheduled system, because
+/// Bevy does not order unrelated systems that contend for this resource.
+#[derive(Resource, Debug, Default)]
+pub struct ExtensionIdAllocator {
+    next_producer: u32,
+    next_source_token: u64,
+}
+
+impl ExtensionIdAllocator {
+    /// Allocate a stable producer ID for one logical message producer.
+    ///
+    /// Panics if the producer ID space is exhausted.
+    pub fn allocate_producer(&mut self) -> u32 {
+        let id = self.next_producer;
+        self.next_producer = self
+            .next_producer
+            .checked_add(1)
+            .expect("extension producer ID space exhausted");
+        id
+    }
+
+    /// Allocate a token for one live permission source instance (buff,
+    /// equipment item, skill restriction, and so on).
+    ///
+    /// Panics if the source token space is exhausted.
+    pub fn allocate_source_token(&mut self) -> SourceToken {
+        let id = self.next_source_token;
+        self.next_source_token = self
+            .next_source_token
+            .checked_add(1)
+            .expect("extension source token space exhausted");
+        SourceToken(id)
+    }
+}
+
 #[derive(Default)]
 pub struct ActorRuntimePlugin;
 
@@ -81,6 +134,7 @@ impl Plugin for ActorRuntimePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RuntimeSettings>()
             .init_resource::<ActorDispatchMode>()
+            .init_resource::<ExtensionIdAllocator>()
             .init_resource::<Inbox>()
             .init_resource::<ActorEffects>()
             .add_message::<super::ActorMessage>()

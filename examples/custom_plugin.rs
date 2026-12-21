@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use actor_runtime::prelude::*;
 use actor_runtime::prototype;
+use bevy::prelude::*;
 
 #[derive(Component, Default)]
 struct ActionCounter {
@@ -12,20 +13,24 @@ struct ActionCounter {
     restricted: bool,
 }
 
+#[derive(Resource, Clone, Copy)]
+struct ActionCounterIds {
+    producer: u32,
+    source: SourceToken,
+}
+
 struct ActionCounterPlugin;
 
 impl Plugin for ActionCounterPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            FixedUpdate,
-            count_actions.in_set(ActorSet::ApplyEffects),
-        );
+        app.add_systems(FixedUpdate, count_actions.in_set(ActorSet::ApplyEffects));
     }
 }
 
 fn count_actions(
     runtime: Res<ActorRuntime>,
     effects: Res<ActorEffects>,
+    ids: Res<ActionCounterIds>,
     mut counters: Query<&mut ActionCounter>,
     mut capabilities: MessageWriter<CapabilityMessage>,
 ) {
@@ -45,11 +50,11 @@ fn count_actions(
             capabilities.write(CapabilityMessage {
                 target: entity,
                 order: ActorOrder {
-                    producer: 7,
+                    producer: ids.producer,
                     sequence: 1,
                 },
                 update: CapabilityUpdate::Set(
-                    SourceToken(42),
+                    ids.source,
                     PermissionSource {
                         block_capabilities: vec![attack],
                         ..Default::default()
@@ -67,7 +72,22 @@ fn main() {
             fixed_timestep: Duration::from_millis(10),
             ..Default::default()
         })
-        .add_plugins((ActorRuntimePlugin, ActionCounterPlugin));
+        .add_plugins(ActorRuntimePlugin);
+
+    // The host allocates identifier ranges centrally while building the app.
+    let (command_producer, plugin_producer, plugin_source) = {
+        let mut ids = app.world_mut().resource_mut::<ExtensionIdAllocator>();
+        (
+            ids.allocate_producer(),
+            ids.allocate_producer(),
+            ids.allocate_source_token(),
+        )
+    };
+    app.insert_resource(ActionCounterIds {
+        producer: plugin_producer,
+        source: plugin_source,
+    })
+    .add_plugins(ActionCounterPlugin);
 
     let archetype = app
         .world()
@@ -88,7 +108,7 @@ fn main() {
         .write_message(ActorMessage {
             target: player,
             order: ActorOrder {
-                producer: 1,
+                producer: command_producer,
                 sequence: 1,
             },
             event: attack,
@@ -100,7 +120,7 @@ fn main() {
         .write_message(ActorMessage {
             target: player,
             order: ActorOrder {
-                producer: 1,
+                producer: command_producer,
                 sequence: 2,
             },
             event: attack,
@@ -112,7 +132,7 @@ fn main() {
         .write_message(ActorMessage {
             target: player,
             order: ActorOrder {
-                producer: 1,
+                producer: command_producer,
                 sequence: 3,
             },
             event: attack,

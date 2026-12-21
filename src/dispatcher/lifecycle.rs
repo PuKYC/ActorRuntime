@@ -12,10 +12,7 @@ use thiserror::Error;
 
 use crate::{
     ActionIntent, ActorRuntime, ArchetypeId, MovementIntent, MovementModifiers, PermissionSource,
-    SourceToken, StateKey,
-    adapter::Kernel,
-    graph::StateIds,
-    model::Intents,
+    SourceToken, StateKey, adapter::Kernel, graph::StateIds, model::Intents,
 };
 
 use super::{

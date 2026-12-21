@@ -6,9 +6,7 @@ use crate::{
     AbilitySpec, AbilityTemplate, ActorEvent, ActorRuntime, BuildError, MovementIntent,
     MovementModifiers,
     adapter::{ActionArgs, ActionWriter},
-    builder::{
-        AbilityBuilder, ActorBuilder, ArchetypeBuilder, StateBuilder, TransitionBuilder,
-    },
+    builder::{AbilityBuilder, ActorBuilder, ArchetypeBuilder, StateBuilder, TransitionBuilder},
 };
 
 #[cfg(feature = "assets-json")]
@@ -43,9 +41,7 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
         builder = builder.event(event);
     }
     builder
-        .ability(
-            AbilityBuilder::new("attack", channel_spec()).requires(["attack"]),
-        )
+        .ability(AbilityBuilder::new("attack", channel_spec()).requires(["attack"]))
         .ability(
             AbilityBuilder::new("heavy", channel_spec())
                 .requires(["attack", "heavy_attack"])
@@ -62,8 +58,7 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
         )
         // Movement region.
         .state(
-            StateBuilder::compound("actor.movement", "actor.movement.idle")
-                .parent("actor.alive"),
+            StateBuilder::compound("actor.movement", "actor.movement.idle").parent("actor.alive"),
         )
         .state(
             StateBuilder::atomic("actor.movement.idle")
@@ -94,8 +89,7 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
         )
         // Posture region.
         .state(
-            StateBuilder::compound("actor.posture", "actor.posture.standing")
-                .parent("actor.alive"),
+            StateBuilder::compound("actor.posture", "actor.posture.standing").parent("actor.alive"),
         )
         .state(StateBuilder::atomic("actor.posture.standing").parent("actor.posture"))
         .state(
@@ -105,9 +99,7 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
                 .modifiers(speed(0.8)),
         )
         // Shared executing-ability region.
-        .state(
-            StateBuilder::compound("actor.action", "actor.action.none").parent("actor.alive"),
-        )
+        .state(StateBuilder::compound("actor.action", "actor.action.none").parent("actor.alive"))
         .state(StateBuilder::atomic("actor.action.none").parent("actor.action"))
         .state(
             StateBuilder::atomic("actor.action.executing")
@@ -116,72 +108,49 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
                 .executes_ability(true),
         )
         // Transitions.
-        .transition(TransitionBuilder::event(
-            "move.start",
-            "actor.movement.idle",
-            "move",
+        .transition(
+            TransitionBuilder::event("move.start", "actor.movement.idle", "move")
+                .target("actor.movement.run"),
         )
-        .target("actor.movement.run"))
-        .transition(TransitionBuilder::event(
-            "move.stop",
-            "actor.movement.run",
-            "stop",
+        .transition(
+            TransitionBuilder::event("move.stop", "actor.movement.run", "stop")
+                .target("actor.movement.idle"),
         )
-        .target("actor.movement.idle"))
-        .transition(TransitionBuilder::event(
-            "actor.die",
-            "actor.alive",
-            "actor.die",
+        .transition(
+            TransitionBuilder::event("actor.die", "actor.alive", "actor.die").target("actor.dead"),
         )
-        .target("actor.dead"))
-        .transition(TransitionBuilder::event(
-            "actor.revive",
-            "actor.dead",
-            "actor.revive",
+        .transition(
+            TransitionBuilder::event("actor.revive", "actor.dead", "actor.revive")
+                .target("actor.alive"),
         )
-        .target("actor.alive"))
-        .transition(TransitionBuilder::event(
-            "flight.start",
-            "actor.movement",
-            "fly",
+        .transition(
+            TransitionBuilder::event("flight.start", "actor.movement", "fly")
+                .target("actor.movement.fly"),
         )
-        .target("actor.movement.fly"))
-        .transition(TransitionBuilder::event(
-            "flight.land",
-            "actor.movement.fly",
-            "land",
+        .transition(
+            TransitionBuilder::event("flight.land", "actor.movement.fly", "land")
+                .target("actor.movement.idle"),
         )
-        .target("actor.movement.idle"))
-        .transition(TransitionBuilder::event(
-            "swim.start",
-            "actor.movement",
-            "swim",
+        .transition(
+            TransitionBuilder::event("swim.start", "actor.movement", "swim")
+                .target("actor.movement.swim"),
         )
-        .target("actor.movement.swim"))
-        .transition(TransitionBuilder::event(
-            "swim.stop",
-            "actor.movement.swim",
-            "water.exit",
+        .transition(
+            TransitionBuilder::event("swim.stop", "actor.movement.swim", "water.exit")
+                .target("actor.movement.idle"),
         )
-        .target("actor.movement.idle"))
-        .transition(TransitionBuilder::event(
-            "posture.crouch",
-            "actor.posture.standing",
-            "crouch",
+        .transition(
+            TransitionBuilder::event("posture.crouch", "actor.posture.standing", "crouch")
+                .target("actor.posture.crouch"),
         )
-        .target("actor.posture.crouch"))
-        .transition(TransitionBuilder::event(
-            "posture.stand",
-            "actor.posture.crouch",
-            "stand",
+        .transition(
+            TransitionBuilder::event("posture.stand", "actor.posture.crouch", "stand")
+                .target("actor.posture.standing"),
         )
-        .target("actor.posture.standing"))
-        .transition(TransitionBuilder::event(
-            "ability.start",
-            "actor.action.none",
-            "ability.request",
+        .transition(
+            TransitionBuilder::event("ability.start", "actor.action.none", "ability.request")
+                .target("actor.action.executing"),
         )
-        .target("actor.action.executing"))
         .transition(TransitionBuilder::event(
             "ability.repeat",
             "actor.action.executing",
@@ -192,21 +161,22 @@ pub fn prototype() -> Result<ActorRuntime, BuildError> {
             "actor.action.executing",
             "ability.phase",
         ))
-        .transition(TransitionBuilder::event(
-            "ability.finish",
-            "actor.action.executing",
-            "ability.finish",
-        )
-        .target("actor.action.none"))
         .transition(
-            TransitionBuilder::event("demo.timer", "actor.alive", TIMER_EVENT)
-                .action(demo_timer),
+            TransitionBuilder::event("ability.finish", "actor.action.executing", "ability.finish")
+                .target("actor.action.none"),
+        )
+        .transition(
+            TransitionBuilder::event("demo.timer", "actor.alive", TIMER_EVENT).action(demo_timer),
         )
         // Initial permission sources.
         .archetype(
             ArchetypeBuilder::new("bird")
                 .grant_capabilities(["walk", "flight", "attack"])
-                .grant_states(["actor.movement.run", "actor.movement.fly", "actor.action.executing"]),
+                .grant_states([
+                    "actor.movement.run",
+                    "actor.movement.fly",
+                    "actor.action.executing",
+                ]),
         )
         .archetype(
             ArchetypeBuilder::new("player")

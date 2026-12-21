@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use actor_runtime::prelude::*;
+use bevy::prelude::*;
 
 fn order(sequence: u64) -> ActorOrder {
     ActorOrder {
@@ -82,7 +83,10 @@ fn public_builder_reports_invalid_names() {
     else {
         panic!("duplicate event name must be rejected");
     };
-    assert!(duplicate.to_string().contains("duplicate ID"), "{duplicate}");
+    assert!(
+        duplicate.to_string().contains("duplicate ID"),
+        "{duplicate}"
+    );
 
     let Err(unknown) = ActorBuilder::new("demo")
         .state(StateBuilder::compound("demo", "demo.alive"))
@@ -98,7 +102,9 @@ fn public_builder_reports_invalid_names() {
         panic!("unknown capability must be rejected");
     };
     assert!(
-        unknown.to_string().contains("unknown capability \"missing\""),
+        unknown
+            .to_string()
+            .contains("unknown capability \"missing\""),
         "{unknown}"
     );
 }

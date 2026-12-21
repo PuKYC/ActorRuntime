@@ -8,6 +8,11 @@ use crate::{CapabilityId, StateKey};
 
 pub const MAX_SPEED_MULTIPLIER: f32 = 8.0;
 
+/// Key for one permission source on an actor. Distinct live sources on the
+/// same actor (buff, equipment item, skill restriction, and so on) must use
+/// distinct tokens: `CapabilityUpdate::Set` replaces an existing source with
+/// the same token, and `Remove` deletes it. Allocate tokens from the host-owned
+/// [`ExtensionIdAllocator`](crate::ExtensionIdAllocator).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceToken(pub u64);
 

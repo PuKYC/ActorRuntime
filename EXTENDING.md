@@ -20,17 +20,35 @@
 
 `Collect` 是推荐的生产者阶段。`ApplyEffects`、`PostEffects`、`Simulate` 和 `PostSimulate` 都在本 Tick 的 `Dispatch` 之后，消息游标已经读过本 Tick 的批次，因此从这些阶段写出的消息不会回头影响当前 Tick，而是在下一 Tick 生效。这个延迟是有意的：扩展模块读取结果时，不会在同一个 Actor 上制造未定义的分派顺序。
 
+`ActorSet` 标记为 `#[non_exhaustive]`；后续版本可能增加扩展阶段，因此请把集合当作排序锚点，不要对枚举做穷举匹配。本 crate 的 `prelude` 只重导出运行时类型，不重导出 Bevy；使用方应显式同时引入 `bevy::prelude::*` 和 `actor_runtime::prelude::*`。
+
+## 标识符分配规范
+
+扩展消息使用两类标识符：
+
+- `ActorOrder::producer` 按**逻辑生产者**分配，一经分配应保持稳定；每个生产者自己维护单调递增的 `sequence`，并保证同一 Tick 内每个目标、每种消息类型的 `sequence` 不重复。相同 `(producer, sequence)` 的消息组会被整体拒绝。
+- `SourceToken` 按**活跃权限来源实例**分配（一个 Buff 实例、一件装备、一条技能限制等）。同一 Actor 上两个独立来源共用 token 时，后写的 `CapabilityUpdate::Set` 会覆盖前者；`Remove` 也只会移除该 token。
+
+`ActorRuntimePlugin` 会初始化 `ExtensionIdAllocator` 资源。宿主在构建 App 时集中调用 `allocate_producer()` / `allocate_source_token()`，把结果存入自己的资源或插件配置；不要在调度系统中临时分配，因为 Bevy 不保证竞争同一资源的无关系统顺序。分配器单调递增且不复用 ID。手工指定 ID 与分配器混用时，宿主必须保证编号范围互不相交。当前阶段使用这个宿主集中分配方案；需要按名称查找或跨插件发布时，再考虑引入注册表。
+
 ## 最小扩展插件
 
 下面的插件只使用公开 API。它在 `ApplyEffects` 中读取本 Tick 的动作通知，并在第二次执行时通过 `CapabilityMessage` 请求撤权。撤权消息在下一 Tick 生效。
 
 ```rust
+use bevy::prelude::*;
 use actor_runtime::prelude::*;
 
 #[derive(Component, Default)]
 struct ActionCounter {
     executed: u64,
     restricted: bool,
+}
+
+#[derive(Resource, Clone, Copy)]
+struct ActionCounterIds {
+    producer: u32,
+    source: SourceToken,
 }
 
 struct ActionCounterPlugin;
@@ -44,6 +62,7 @@ impl Plugin for ActionCounterPlugin {
 fn count_actions(
     runtime: Res<ActorRuntime>,
     effects: Res<ActorEffects>,
+    ids: Res<ActionCounterIds>,
     mut counters: Query<&mut ActionCounter>,
     mut capabilities: MessageWriter<CapabilityMessage>,
 ) {
@@ -60,9 +79,9 @@ fn count_actions(
             let attack = runtime.capability_id("attack").unwrap();
             capabilities.write(CapabilityMessage {
                 target: entity,
-                order: ActorOrder { producer: 7, sequence: 1 },
+                order: ActorOrder { producer: ids.producer, sequence: 1 },
                 update: CapabilityUpdate::Set(
-                    SourceToken(42),
+                    ids.source,
                     PermissionSource {
                         block_capabilities: vec![attack],
                         ..Default::default()
@@ -77,10 +96,20 @@ fn count_actions(
 安装方式：
 
 ```rust
-app.add_plugins((ActorRuntimePlugin, ActionCounterPlugin));
+app.add_plugins(ActorRuntimePlugin);
+
+let ids = {
+    let mut allocator = app.world_mut().resource_mut::<ExtensionIdAllocator>();
+    ActionCounterIds {
+        producer: allocator.allocate_producer(),
+        source: allocator.allocate_source_token(),
+    }
+};
+app.insert_resource(ids);
+app.add_plugins(ActionCounterPlugin);
 ```
 
-完整可运行版本见 [`examples/custom_plugin.rs`](examples/custom_plugin.rs)，时序断言见 [`tests/extensions.rs`](tests/extensions.rs)。该测试验证八个公开阶段按文档顺序运行、`begin_tick` 在 `PreCollect` 前完成，并验证 `ApplyEffects` 写出的反馈消息确实延迟到下一 Tick。
+完整可运行版本见 [`examples/custom_plugin.rs`](examples/custom_plugin.rs)，时序断言见 [`tests/extensions.rs`](tests/extensions.rs)。测试覆盖八个公开阶段按文档顺序运行、`begin_tick` 在 `PreCollect` 前完成、跨 Tick 清除 `ActorEffects`、`PreCollect` 权限更新同 Tick 生效、`ApplyEffects` / `PostEffects` / `PostSimulate` 反馈延迟到下一 Tick、多个插件按 `(producer, sequence)` 确定排序、Actor 销毁后的残留反馈清理，以及串行与并行分发下扩展行为一致。
 
 ## 三个可选模块的接入方式
 
@@ -120,6 +149,7 @@ Tags 可以只是 ECS 标记组件，例如 `Poisoned`、`Burning`、`Silenced`�
 关闭 `assets-json` 后，`load_actor_runtime`、`CallbackRegistry` 和 JSON 资源模块不会编译，但公开 Builder 仍然可用。Builder 与 JSON 加载器最终都调用同一套 `compile` 校验和 lowering，因此名称解析、重复 ID、未知引用、状态层级、转换和原型校验的行为一致。
 
 ```rust
+use bevy::prelude::*;
 use actor_runtime::prelude::*;
 
 fn build() -> Result<ActorRuntime, BuildError> {
@@ -190,8 +220,11 @@ cargo test --locked --no-default-features --features parallel-dispatch
 # 全部可选功能
 cargo test --locked --all-features
 
-cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
+
+CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`、`parallel-dispatch`、`--no-default-features --features parallel-dispatch` 和 `--all-features` 五组组合，并在每组上运行测试与 Clippy。
 
 `demo` 和 `perf` 示例依赖 `assets-json`，因此分别声明了 `required-features = ["assets-json"]`。`custom_plugin` 和 `tests/builder.rs` 不依赖 JSON，可在 `--no-default-features` 下运行。
 

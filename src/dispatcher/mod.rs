@@ -20,7 +20,9 @@ use crate::{ActorEffect, perf::Sections, timers::TimerQueue};
 
 pub use inbox::{ActorMessage, ActorOrder, CapabilityMessage, CapabilityUpdate};
 pub use lifecycle::{ActorInstance, SpawnError, spawn_actor};
-pub use plugin::{ActorDispatchMode, ActorRuntimePlugin, ActorSet, RuntimeSettings};
+pub use plugin::{
+    ActorDispatchMode, ActorRuntimePlugin, ActorSet, ExtensionIdAllocator, RuntimeSettings,
+};
 
 pub(crate) use lifecycle::runtime_discarded;
 
@@ -89,11 +91,7 @@ pub(super) struct Tick {
 }
 
 impl Tick {
-    pub(super) fn new(
-        now: u64,
-        fixed: Option<&Time<Fixed>>,
-        settings: &RuntimeSettings,
-    ) -> Self {
+    pub(super) fn new(now: u64, fixed: Option<&Time<Fixed>>, settings: &RuntimeSettings) -> Self {
         Self {
             now,
             step: timestep(fixed, settings),

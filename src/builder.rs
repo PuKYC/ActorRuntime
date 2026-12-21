@@ -7,8 +7,8 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use crate::{
-    AbilitySpec, ActorRuntime, CapabilityId, EventId, GuardFn, MovementModifiers,
-    PermissionSource, RegisteredAction, StateKey,
+    AbilitySpec, ActorRuntime, CapabilityId, EventId, GuardFn, MovementModifiers, PermissionSource,
+    RegisteredAction, StateKey,
     abilities::AbilityDef,
     graph::{
         BuildError, BuildSection, Definition, EventMatch, StateDef, StateKind, TransitionDef,
@@ -227,7 +227,8 @@ impl ActorBuilder {
                     .transpose()?;
                 let trigger = match trigger {
                     TriggerBuilder::Event(event) => {
-                        let id = lookup(&event_ids, &event, BuildSection::Transition, &name, "event")?;
+                        let id =
+                            lookup(&event_ids, &event, BuildSection::Transition, &name, "event")?;
                         let event = EventMatch::named(id, &event).ok_or_else(|| {
                             BuildError::new(
                                 BuildSection::Transition,
@@ -378,7 +379,8 @@ impl StateBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.requires.extend(capabilities.into_iter().map(Into::into));
+        self.requires
+            .extend(capabilities.into_iter().map(Into::into));
         self
     }
 
@@ -461,11 +463,7 @@ impl TransitionBuilder {
         Self::new(name, source, TriggerBuilder::Always)
     }
 
-    pub fn after(
-        name: impl Into<String>,
-        source: impl Into<String>,
-        delay: Duration,
-    ) -> Self {
+    pub fn after(name: impl Into<String>, source: impl Into<String>, delay: Duration) -> Self {
         Self::new(name, source, TriggerBuilder::After(delay))
     }
 
@@ -516,7 +514,8 @@ impl AbilityBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.requires.extend(capabilities.into_iter().map(Into::into));
+        self.requires
+            .extend(capabilities.into_iter().map(Into::into));
         self
     }
 
@@ -583,8 +582,7 @@ impl ArchetypeBuilder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.grant_states
-            .extend(states.into_iter().map(Into::into));
+        self.grant_states.extend(states.into_iter().map(Into::into));
         self
     }
 

@@ -1,16 +1,16 @@
 //! Serial dispatch loop and per-actor statechart stepping.
 
-use bevy::{
-    ecs::{entity_disabling::Disabled, query::Allow},
-    prelude::*,
-};
 use crate::{
     ActorRuntime,
     perf::{self, Sections},
 };
+use bevy::{
+    ecs::{entity_disabling::Disabled, query::Allow},
+    prelude::*,
+};
 
 use super::{
-    ActorEffects, ActorInstance, ActorDispatchMode, RuntimeSettings, Tick,
+    ActorDispatchMode, ActorEffects, ActorInstance, RuntimeSettings, Tick,
     inbox::{CapabilityUpdate, Inbox, Order, Work},
     lifecycle::RUNTIME_DISCARDED,
     reconcile::{BatchOutput, Reconciler, Stabilizer, TimerSink},

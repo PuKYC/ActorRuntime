@@ -13,12 +13,12 @@ mod prototype;
 
 pub(crate) use core::{adapter, graph, model, timers};
 
+#[cfg(feature = "assets-json")]
+pub use assets::{CallbackRegistry, LoadError, RegistryError, load_actor_runtime};
 pub use builder::{
     AbilityBuilder, ActorBuilder, ArchetypeBuilder, StateBuilder, StateKindBuilder,
     TransitionBuilder, TriggerBuilder,
 };
-#[cfg(feature = "assets-json")]
-pub use assets::{CallbackRegistry, LoadError, RegistryError, load_actor_runtime};
 pub use core::adapter::{ActionArgs, ActionWriter, GuardFn, RegisteredAction};
 pub use core::graph::{ActorRuntime, BuildError};
 pub use core::model::{
@@ -27,7 +27,8 @@ pub use core::model::{
 };
 pub use dispatcher::{
     ActorDispatchMode, ActorEffects, ActorInstance, ActorMessage, ActorOrder, ActorRuntimePlugin,
-    ActorSet, CapabilityMessage, CapabilityUpdate, RuntimeSettings, SpawnError, spawn_actor,
+    ActorSet, CapabilityMessage, CapabilityUpdate, ExtensionIdAllocator, RuntimeSettings,
+    SpawnError, spawn_actor,
 };
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken};

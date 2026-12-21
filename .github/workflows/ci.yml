@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            flags: ""
+          - name: no-default-features
+            flags: "--no-default-features"
+          - name: parallel-dispatch
+            flags: "--features parallel-dispatch"
+          - name: no-default-features + parallel-dispatch
+            flags: "--no-default-features --features parallel-dispatch"
+          - name: all-features
+            flags: "--all-features"
+    name: test (${{ matrix.name }})
+    steps:
+      - name: Check out candidate
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          rustc -Vv
+          cargo -V
+
+      - name: Run tests
+        run: cargo test --locked ${{ matrix.flags }}
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets ${{ matrix.flags }} -- -D warnings
