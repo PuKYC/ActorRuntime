@@ -19,10 +19,13 @@ pub struct AttributeChanged {
 /// Settles dirty attribute sets after effects have been applied and publishes
 /// one merged change notification per attribute.
 pub fn settle_attributes(
-    mut query: Query<(Entity, &mut AttributeSet)>,
+    mut query: Query<(Entity, &mut AttributeSet), Changed<AttributeSet>>,
     mut changed: MessageWriter<AttributeChanged>,
 ) {
     for (entity, mut attributes) in &mut query {
+        if !attributes.is_dirty() {
+            continue;
+        }
         for change in attributes.recalculate() {
             changed.write(AttributeChanged {
                 entity,

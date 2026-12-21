@@ -266,6 +266,7 @@ fn bevy_plugin_settles_in_post_effects_and_emits_merged_change_messages() {
 }
 
 #[test]
+#[cfg(feature = "assets-json")]
 fn json_manifest_loads_attributes_and_tags_into_shared_runtime_resources() {
     let manifest =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/manifest.json");
@@ -297,7 +298,9 @@ fn json_manifest_loads_attributes_and_tags_into_shared_runtime_resources() {
 
     let mut app = App::new();
     app.insert_resource(runtime)
-        .add_plugins((ActorRuntimePlugin, AttributePlugin, TagPlugin));
+        .add_plugins((ActorRuntimePlugin, AttributePlugin));
+    #[cfg(feature = "tags")]
+    app.add_plugins(TagPlugin);
     assert!(app.world().contains_resource::<AttributeRegistry>());
     #[cfg(feature = "tags")]
     assert!(app.world().contains_resource::<TagRegistry>());
@@ -305,4 +308,338 @@ fn json_manifest_loads_attributes_and_tags_into_shared_runtime_resources() {
         app.world().resource::<AttributeRegistry>().id("Attack"),
         Some(attack)
     );
+}
+
+#[test]
+fn resource_modifiers_are_rejected_and_pool_clamping_is_idempotent() {
+    let registry = demo_registry();
+    let (max_health, health, _, _) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+
+    // Resources are pools: modifiers target Stats instead (for example
+    // MaxHealth) and must not silently corrupt the pool's base.
+    for operation in [
+        ModifierOp::Multiply(2.0),
+        ModifierOp::AddPercent(0.5),
+        ModifierOp::Override(100.0),
+        ModifierOp::Add(10.0),
+    ] {
+        assert_eq!(
+            set.apply_modifier(AttributeModifier::new(SourceToken(1), health, operation)),
+            Err(AttributeError::NotStat(health))
+        );
+    }
+    assert!(set.modifiers_for(health).next().is_none());
+    assert!(set.recalculate().is_empty());
+
+    // Lower MaxHealth, settle once, then force repeated settlements. Health
+    // and its stored base must not drift.
+    set.apply_modifier(AttributeModifier::new(
+        SourceToken(2),
+        max_health,
+        ModifierOp::Add(-40.0),
+    ))
+    .unwrap();
+    let first = set.recalculate();
+    assert_eq!(set.get(health), 60.0);
+    assert_eq!(set.base(health), 60.0);
+    assert!(first.iter().any(|change| change.attribute == health));
+    assert!(set.recalculate().is_empty());
+    assert_eq!(set.get(health), 60.0);
+
+    // Re-marking the same value is a no-op for notifications and values.
+    set.set_base(health, 60.0).unwrap();
+    assert!(set.recalculate().is_empty());
+    assert_eq!(set.get(health), 60.0);
+    assert_eq!(set.base(health), 60.0);
+
+    // Setting the pool above its current cap clamps both base and current.
+    set.set_base(health, 999.0).unwrap();
+    let changes = set.recalculate();
+    assert_eq!(set.get(health), 60.0);
+    assert_eq!(set.base(health), 60.0);
+    assert!(changes.is_empty());
+
+    // Raising the cap again does not heal the already-clamped pool.
+    set.remove_source(SourceToken(2));
+    set.recalculate();
+    assert_eq!(set.get(max_health), 100.0);
+    assert_eq!(set.get(health), 60.0);
+    assert_eq!(set.base(health), 60.0);
+    assert!(set.recalculate().is_empty());
+}
+
+#[test]
+fn stat_settlement_is_idempotent_and_repeated_source_operations_are_clean() {
+    let registry = demo_registry();
+    let (_, _, attack, _) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+    let source = SourceToken(7);
+    for _ in 0..8 {
+        set.apply_modifier(AttributeModifier::new(
+            source,
+            attack,
+            ModifierOp::AddPercent(0.5),
+        ))
+        .unwrap();
+        set.recalculate();
+        assert_eq!(set.get(attack), 15.0);
+        assert_eq!(set.modifiers_for(attack).count(), 1);
+        assert!(set.remove_source(source));
+        assert!(!set.remove_source(source));
+        set.recalculate();
+        assert_eq!(set.get(attack), 10.0);
+    }
+}
+
+#[test]
+fn randomized_attribute_operations_match_reference_model() {
+    let registry = demo_registry();
+    let (max_health, health, attack, move_speed) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+    let mut model = Model::new(&registry);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let attrs = [max_health, health, attack, move_speed];
+    let stats = [max_health, attack, move_speed];
+    for _ in 0..400 {
+        let source = SourceToken(next() % 6 + 1);
+        match next() % 7 {
+            0 => {
+                let attr = attrs[(next() % attrs.len() as u64) as usize];
+                let value = ((next() % 200) as f32) - 20.0;
+                model.set_base(attr, value);
+                set.set_base(attr, value).unwrap();
+            }
+            1 => {
+                let attr = stats[(next() % stats.len() as u64) as usize];
+                let op = match next() % 4 {
+                    0 => ModifierOp::Add(((next() % 40) as f32) - 10.0),
+                    1 => ModifierOp::AddPercent(((next() % 100) as f32 - 30.0) / 100.0),
+                    2 => ModifierOp::Multiply(((next() % 20) as f32) / 10.0),
+                    _ => ModifierOp::Override(((next() % 150) as f32) - 10.0),
+                };
+                let priority = ((next() % 5) as i16) - 2;
+                let modifier = AttributeModifier::new(source, attr, op).priority(priority);
+                model.apply_modifier(modifier);
+                set.apply_modifier(modifier).unwrap();
+            }
+            2 if model.remove_source(source) != set.remove_source(source) => {
+                panic!("remove_source disagreed");
+            }
+            2 => {}
+            3 => {
+                let amount = (next() % 30) as f32;
+                model.consume(health, amount);
+                set.consume(health, amount).unwrap();
+            }
+            4 => {
+                let amount = (next() % 30) as f32;
+                model.restore(health, amount);
+                set.restore(health, amount).unwrap();
+            }
+            5 => {
+                let attr = stats[(next() % stats.len() as u64) as usize];
+                let _ = model.remove_modifier(source, attr);
+                set.remove_modifier(source, attr);
+            }
+            _ => {}
+        }
+        model.settle();
+        set.recalculate();
+        for attr in attrs {
+            let got = set.get(attr);
+            let want = model.current(attr);
+            assert!(
+                (got - want).abs() <= 1e-3_f32.max(want.abs() * 1e-5),
+                "attribute {attr:?}: got {got}, want {want}"
+            );
+        }
+    }
+}
+
+struct ModelAttribute {
+    base: f32,
+    current: f32,
+}
+
+struct Model {
+    defs: std::collections::BTreeMap<AttributeId, AttributeDefinition>,
+    values: std::collections::BTreeMap<AttributeId, ModelAttribute>,
+    modifiers: Vec<AttributeModifier>,
+}
+
+impl Model {
+    fn new(registry: &AttributeRegistry) -> Self {
+        Self {
+            defs: registry
+                .definitions()
+                .iter()
+                .map(|definition| (definition.id, *definition))
+                .collect(),
+            values: registry
+                .definitions()
+                .iter()
+                .map(|definition| {
+                    (
+                        definition.id,
+                        ModelAttribute {
+                            base: definition.default_value,
+                            current: definition.default_value,
+                        },
+                    )
+                })
+                .collect(),
+            modifiers: Vec::new(),
+        }
+    }
+
+    fn current(&self, attr: AttributeId) -> f32 {
+        self.values[&attr].current
+    }
+
+    fn set_base(&mut self, attr: AttributeId, value: f32) {
+        self.values.get_mut(&attr).unwrap().base = value;
+    }
+
+    fn apply_modifier(&mut self, modifier: AttributeModifier) {
+        self.modifiers.retain(|candidate| {
+            !(candidate.source == modifier.source && candidate.attribute == modifier.attribute)
+        });
+        self.modifiers.push(modifier);
+    }
+
+    fn remove_source(&mut self, source: SourceToken) -> bool {
+        let before = self.modifiers.len();
+        self.modifiers.retain(|modifier| modifier.source != source);
+        self.modifiers.len() != before
+    }
+
+    fn remove_modifier(&mut self, source: SourceToken, attr: AttributeId) -> bool {
+        let before = self.modifiers.len();
+        self.modifiers
+            .retain(|modifier| !(modifier.source == source && modifier.attribute == attr));
+        self.modifiers.len() != before
+    }
+
+    fn consume(&mut self, attr: AttributeId, amount: f32) {
+        self.values.get_mut(&attr).unwrap().base -= amount;
+    }
+
+    fn restore(&mut self, attr: AttributeId, amount: f32) {
+        self.values.get_mut(&attr).unwrap().base += amount;
+    }
+
+    fn settle(&mut self) {
+        // Settle stats first, then resources (their dynamic cap may change).
+        for (attr, definition) in &self.defs {
+            if definition.kind == AttributeKind::Stat {
+                let base = self.values[attr].base;
+                let mut applicable: Vec<&AttributeModifier> = self
+                    .modifiers
+                    .iter()
+                    .filter(|modifier| modifier.attribute == *attr)
+                    .collect();
+                applicable.sort_by_key(|modifier| (modifier.priority, modifier.source));
+                let mut add = 0.0_f64;
+                let mut pct = 0.0_f64;
+                let mut mul = 1.0_f64;
+                let mut over = None;
+                for modifier in applicable {
+                    match modifier.operation {
+                        ModifierOp::Add(v) => add += f64::from(v),
+                        ModifierOp::AddPercent(v) => pct += f64::from(v),
+                        ModifierOp::Multiply(v) => mul *= f64::from(v),
+                        ModifierOp::Override(v) => over = Some(f64::from(v)),
+                    }
+                }
+                let value =
+                    over.unwrap_or_else(|| (f64::from(base) + add) * (1.0 + pct) * mul) as f32;
+                let value = definition.min.map_or(value, |min| value.max(min));
+                let value = definition.max.map_or(value, |max| value.min(max));
+                self.values.get_mut(attr).unwrap().current = value;
+            }
+        }
+        for (attr, definition) in &self.defs {
+            if definition.kind == AttributeKind::Resource {
+                let max = definition
+                    .max_attribute
+                    .map(|max_attr| self.values[&max_attr].current);
+                let mut value = self.values[attr].base;
+                if let Some(min) = definition.min {
+                    value = value.max(min);
+                }
+                if let Some(max) = definition.max {
+                    value = value.min(max);
+                }
+                if let Some(max) = max {
+                    value = value.min(max);
+                }
+                let entry = self.values.get_mut(attr).unwrap();
+                entry.base = value;
+                entry.current = value;
+            }
+        }
+    }
+}
+
+#[test]
+fn settlement_visits_only_dirty_attributes_and_supports_clean_fast_path() {
+    let registry = demo_registry();
+    let (max_health, health, _, move_speed) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+    assert!(!set.is_dirty());
+    assert!(set.recalculate().is_empty());
+
+    set.set_base(move_speed, 7.0).unwrap();
+    assert_eq!(
+        set.dirty().ones().collect::<Vec<_>>(),
+        vec![move_speed.index()]
+    );
+    let changes = set.recalculate();
+    assert_eq!(
+        changes,
+        vec![AttributeChange {
+            attribute: move_speed,
+            previous: 5.0,
+            current: 7.0,
+        }]
+    );
+    assert!(!set.is_dirty());
+    assert!(set.recalculate().is_empty());
+
+    // A dirty cap settles first and its resource dependency is handled in the
+    // same call without leaving the dependent dirty.
+    set.apply_modifier(AttributeModifier::new(
+        SourceToken(9),
+        max_health,
+        ModifierOp::Add(-50.0),
+    ))
+    .unwrap();
+    assert_eq!(
+        set.dirty().ones().collect::<Vec<_>>(),
+        vec![max_health.index(), health.index()]
+    );
+    let changes = set.recalculate();
+    assert_eq!(
+        changes,
+        vec![
+            AttributeChange {
+                attribute: max_health,
+                previous: 100.0,
+                current: 50.0,
+            },
+            AttributeChange {
+                attribute: health,
+                previous: 100.0,
+                current: 50.0,
+            },
+        ]
+    );
+    assert!(!set.is_dirty());
 }

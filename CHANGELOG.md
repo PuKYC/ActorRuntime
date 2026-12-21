@@ -2,6 +2,14 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.3.1 — Resource Semantics & Sparse Settlement (crate `0.1.0`)
+
+- 明确资源语义：`Resource` 只作为资源池，通过 `base`、`consume` / `restore` 与上下限（含动态 `max_attribute`）结算；百分比、乘法、覆盖等修饰器只能作用于 `Stat`（例如用 `MaxHealth` 控制生命上限）。对 `Resource` 调用 `apply_modifier` 或传入资源的 `calculate_attribute` 会返回 `AttributeError::NotStat`，避免截断后回写 `base` 造成数值漂移。
+- 资源池截断始终把截断后的值写回 `base` 与 `current`，重复结算和重复设置不会累积误差；上限降低后再提高不会自动恢复已消耗的生命。
+- 稀疏结算优化：`AttributeSet::recalculate()` 在无脏位时立即返回；有更新时只遍历实际置位的 dirty 属性，并在同一次结算中处理依赖动态上限的资源，不扫描全部属性。`AttributePlugin` 通过变更检测只对发生修改的组件调用结算，避免每 Tick 对全部空闲实体做可变访问。
+- 属性计算运行时直接消费 `AttributeSet` 中已按 `(attribute, priority, source)` 排序的连续修饰器切片，不再分配临时 `Vec` 或重复排序；仅公开的无序 `calculate_attribute` 保留排序逻辑。
+- 新增资源拒绝修饰器/截断幂等、重复来源操作、随机属性与标签参考模型差分测试；补齐 `attributes` / `tags` / `assets-json` 独立 feature 组合的测试门控。
+
 ## v2.3 — Gameplay Data Foundation (crate `0.1.0`)
 
 - 新增可选 `tags` 模块：强类型 `TagId`、构建期自动补全父级并校验层级的只读 `TagRegistry`、支持多来源与继承的 `TagSet`、编译期 `TagQuery`，以及 `TagPlugin`。提供 `tags.json` 加载器并接入 manifest 的 `tag_files`（同样接受单路径）。

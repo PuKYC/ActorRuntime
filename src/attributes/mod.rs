@@ -25,6 +25,8 @@ pub enum AttributeError {
     UnknownAttribute(AttributeId),
     #[error("attribute {0:?} is not a resource")]
     NotResource(AttributeId),
+    #[error("attribute {0:?} is not a stat; modifiers may only target stats")]
+    NotStat(AttributeId),
     #[error("attribute values and modifier operands must be finite")]
     NonFinite,
     #[error("resource amount must be finite and non-negative")]

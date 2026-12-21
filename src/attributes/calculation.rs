@@ -6,6 +6,10 @@
 //! `Override` in that order wins: highest priority, ties broken by the larger
 //! [`SourceToken`](crate::SourceToken). NaN and infinities are rejected at the
 //! API boundary; overflow saturates to finite `f32` bounds.
+//!
+//! Only `Stat` attributes accept modifiers. `Resource` attributes are pools
+//! whose values come from their base plus `consume`/`restore`, clamped by
+//! their bounds and optional `max_attribute`.
 
 use super::{AttributeDefinition, AttributeError, AttributeModifier, ModifierOp};
 
@@ -32,31 +36,22 @@ fn to_f32(value: f64) -> f32 {
     }
 }
 
-/// Validate and combine base + modifiers without applying bounds.
-pub(crate) fn combine_unclamped(
-    definition: &AttributeDefinition,
+fn combine_ordered<'a>(
     base: f32,
-    modifiers: &[AttributeModifier],
+    modifiers: impl IntoIterator<Item = &'a AttributeModifier>,
 ) -> Result<f32, AttributeError> {
     if !base.is_finite() {
         return Err(AttributeError::NonFinite);
     }
-    let mut applicable: Vec<&AttributeModifier> = modifiers
-        .iter()
-        .filter(|modifier| modifier.attribute == definition.id)
-        .collect();
-    for modifier in &applicable {
-        if !modifier.operation.valid() {
-            return Err(AttributeError::NonFinite);
-        }
-    }
-    applicable.sort_by_key(|modifier| (modifier.priority, modifier.source));
 
     let mut add = 0.0_f64;
     let mut add_percent = 0.0_f64;
     let mut multiply = 1.0_f64;
     let mut overridden: Option<f64> = None;
-    for modifier in applicable {
+    for modifier in modifiers {
+        if !modifier.operation.valid() {
+            return Err(AttributeError::NonFinite);
+        }
         match modifier.operation {
             ModifierOp::Add(value) => add = saturate_f64(add + f64::from(value)),
             ModifierOp::AddPercent(value) => {
@@ -79,6 +74,32 @@ pub(crate) fn combine_unclamped(
         value
     };
     Ok(to_f32(value))
+}
+
+/// Combine base + modifiers without applying bounds, assuming `modifiers` is
+/// already filtered to `definition.id` and sorted by `(priority, source)`.
+/// Runtime settlement uses this path with zero temporary allocations.
+pub(crate) fn combine_unclamped_sorted(
+    base: f32,
+    modifiers: &[AttributeModifier],
+) -> Result<f32, AttributeError> {
+    combine_ordered(base, modifiers.iter())
+}
+
+/// Validate and combine base + modifiers without applying bounds. This public
+/// path accepts modifiers in any order and in any attribute mix; the runtime
+/// uses [`combine_unclamped_sorted`] directly on its already sorted storage.
+pub(crate) fn combine_unclamped(
+    definition: &AttributeDefinition,
+    base: f32,
+    modifiers: &[AttributeModifier],
+) -> Result<f32, AttributeError> {
+    let mut applicable: Vec<&AttributeModifier> = modifiers
+        .iter()
+        .filter(|modifier| modifier.attribute == definition.id)
+        .collect();
+    applicable.sort_by_key(|modifier| (modifier.priority, modifier.source));
+    combine_ordered(base, applicable)
 }
 
 pub(crate) fn effective_bounds(
@@ -134,6 +155,19 @@ pub fn calculate_attribute(
     modifiers: &[AttributeModifier],
     dynamic_max: Option<f32>,
 ) -> Result<f32, AttributeError> {
-    let value = combine_unclamped(definition, base, modifiers)?;
+    let value = if definition.kind == super::AttributeKind::Resource {
+        if modifiers
+            .iter()
+            .any(|modifier| modifier.attribute == definition.id)
+        {
+            return Err(AttributeError::NotStat(definition.id));
+        }
+        if !base.is_finite() {
+            return Err(AttributeError::NonFinite);
+        }
+        base
+    } else {
+        combine_unclamped(definition, base, modifiers)?
+    };
     clamp_value(definition, value, dynamic_max)
 }

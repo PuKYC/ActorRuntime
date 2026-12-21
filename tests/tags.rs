@@ -133,6 +133,7 @@ fn overlapping_sources_keep_tags_until_last_source_is_removed() {
 }
 
 #[test]
+#[cfg(feature = "assets-json")]
 fn json_loader_matches_builder() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/tags.json");
     let from_json = load_tag_registry(path).unwrap();
@@ -155,4 +156,70 @@ fn tag_set_is_a_bevy_component() {
     let mut app = App::new();
     let entity = app.world_mut().spawn(TagSet::new(&registry)).id();
     assert!(app.world().get::<TagSet>(entity).is_some());
+}
+
+#[test]
+fn randomized_tag_operations_match_reference_model() {
+    let registry = registry();
+    let mut set = TagSet::new(&registry);
+    let mut model: std::collections::BTreeMap<SourceToken, Vec<TagId>> =
+        std::collections::BTreeMap::new();
+    let mut seed = 0x1234_5678_9abc_def1_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let tag_count = registry.len() as u64;
+    for _ in 0..1000 {
+        let source = SourceToken(next() % 8);
+        let tag = registry.definitions()[(next() % tag_count) as usize].id;
+        match next() % 5 {
+            0 | 1 => {
+                let added = set.grant(source, tag);
+                let tags = model.entry(source).or_default();
+                let expected = !tags.contains(&tag);
+                if expected {
+                    tags.push(tag);
+                }
+                assert_eq!(added, expected);
+            }
+            2 => {
+                let removed = set.remove_source(source);
+                let expected = model.remove(&source).is_some();
+                assert_eq!(removed, expected);
+            }
+            3 => {
+                let removed = set.remove_tag(source, tag);
+                let expected = model.get_mut(&source).is_some_and(|tags| {
+                    tags.iter()
+                        .position(|&candidate| candidate == tag)
+                        .is_some_and(|position| {
+                            tags.remove(position);
+                            true
+                        })
+                });
+                if model.get(&source).is_some_and(Vec::is_empty) {
+                    model.remove(&source);
+                }
+                assert_eq!(removed, expected);
+            }
+            _ => {}
+        }
+        for definition in registry.definitions() {
+            let id = definition.id;
+            let direct = model.values().any(|tags| tags.contains(&id));
+            let inherited = model
+                .values()
+                .flatten()
+                .any(|&explicit| explicit == id || registry.has_ancestor(explicit, id));
+            assert_eq!(set.has_exact(id), direct, "exact {id:?}");
+            assert_eq!(set.has(id), direct || inherited, "has {id:?}");
+            let query = TagQuery::new().with(id);
+            assert_eq!(set.has_any(&query), direct || inherited, "any {id:?}");
+            assert_eq!(set.has_all(&query), direct || inherited, "all {id:?}");
+            assert_eq!(set.has_none(&query), !(direct || inherited), "none {id:?}");
+        }
+    }
 }
