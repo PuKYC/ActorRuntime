@@ -19,7 +19,7 @@ use crate::persist::{PersistCx, PersistError};
 ///
 /// A JSON machine in a JSON universe converts nothing; a typed machine maps
 /// its own types into the universe's enums.
-pub trait Bridge<T: Types, U: Universe> {
+pub trait Bridge<T: Types, U: Universe>: Send + Sync {
     /// A universe event as one of the machine's events; `None` when it is
     /// not in the machine's alphabet (the event is then ignored).
     fn event_in(&self, event: U::Event) -> Option<T::Event>;
@@ -90,7 +90,7 @@ pub struct MacrostepInfo<'a, 'c, T: Types, U: Universe> {
 /// tests, traces and debugging. The microsteps of the initial transition
 /// arrive when the actor is created, its macrostep when it starts; an
 /// actor stopped before it starts gets [`discarded`](Probe::discarded).
-pub trait Probe<T: Types, U: Universe> {
+pub trait Probe<T: Types, U: Universe>: Send {
     /// A microstep.
     fn microstep(&mut self, step: &Microstep<'_, T>, cx: &Cx<'_, U>);
     /// The macrostep was aborted: drop its microsteps.
@@ -135,7 +135,7 @@ impl<T: Types, U: Universe> Observer<T> for Obs<'_, '_, T, U> {
 
 /// What a [`MachineActor`] runs: a [`Machine`], or something that holds one
 /// (a JSON machine with its lowering tables).
-pub trait MachineSource<T: Types> {
+pub trait MachineSource<T: Types>: Send + Sync {
     /// The machine.
     fn machine(&self) -> &Machine<T>;
 }
@@ -344,6 +344,7 @@ where
 impl<T: Types, U: Universe> Logic<U> for MachineActor<T, U>
 where
     T::Error: Clone,
+    Self: Send,
 {
     fn kind(&self) -> LogicKind {
         LogicKind::Machine

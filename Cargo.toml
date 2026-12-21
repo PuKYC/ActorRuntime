@@ -16,7 +16,7 @@ perf-sections = []
 [dependencies]
 bevy = { version = "=0.19.0", default-features = false }
 fixedbitset = "0.5"
-plusthree = "=0.1.7"
+plusthree = "=0.1.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
@@ -25,13 +25,13 @@ thiserror = "2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bumpalo = { version = "3.20", optional = true }
 
-# plusthree 0.1.7 compiles on Rust 1.95, but its published manifests declare
+# plusthree 0.1.9 compiles on Rust 1.95, but its published manifests declare
 # MSRV 1.98. These local copies change only that metadata (and drop examples,
 # tests, and dev-dependencies that are not built downstream); kernel source is
 # byte-for-byte unchanged.
 [patch.crates-io]
-plusthree = { path = "vendor/plusthree-0.1.7" }
-plusthree-core = { path = "vendor/plusthree-core-0.1.7" }
-plusthree-derive = { path = "vendor/plusthree-derive-0.1.7" }
-plusthree-ir = { path = "vendor/plusthree-ir-0.1.7" }
-plusthree-system = { path = "vendor/plusthree-system-0.1.7" }
+plusthree = { path = "vendor/plusthree-0.1.9" }
+plusthree-core = { path = "vendor/plusthree-core-0.1.9" }
+plusthree-derive = { path = "vendor/plusthree-derive-0.1.9" }
+plusthree-ir = { path = "vendor/plusthree-ir-0.1.9" }
+plusthree-system = { path = "vendor/plusthree-system-0.1.9" }

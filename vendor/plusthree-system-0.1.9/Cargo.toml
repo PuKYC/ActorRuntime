@@ -12,34 +12,36 @@
 [package]
 edition = "2024"
 rust-version = "1.95"
-name = "plusthree-core"
-version = "0.1.7"
+name = "plusthree-system"
+version = "0.1.9"
 build = false
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Statechart kernel: snapshot, step, microstep"
+description = "Pure actor-system reducer for plusthree (port of XState v6 systemTransition)"
 readme = "README.md"
 keywords = [
     "statechart",
     "state-machine",
     "xstate",
-    "fsm",
+    "actor",
     "no-std",
 ]
 categories = [
-    "data-structures",
+    "concurrency",
     "no-std",
+    "simulation",
 ]
 license = "MIT"
 repository = "https://tangled.org/did:plc:x6uodia46cnmzpy6ruvrrzgm"
 
 [lib]
-name = "plusthree_core"
+name = "plusthree_system"
 path = "src/lib.rs"
+[dependencies.plusthree-core]
+version = "=0.1.9"
 
 [dependencies.plusthree-ir]
-version = "=0.1.7"
-
+version = "=0.1.9"

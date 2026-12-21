@@ -61,10 +61,10 @@ pub struct AsyncActor<U: Universe> {
 }
 
 /// How an [`AsyncActor`] persists its state.
-pub type AsyncPersist<U> = Box<dyn Fn(AsyncSnapshot<'_, U>) -> <U as Universe>::Persisted>;
+pub type AsyncPersist<U> = Box<dyn Fn(AsyncSnapshot<'_, U>) -> <U as Universe>::Persisted + Send>;
 
 /// How a [`CallbackActor`] persists its state.
-pub type CallbackPersist<U> = Box<dyn Fn(Status) -> <U as Universe>::Persisted>;
+pub type CallbackPersist<U> = Box<dyn Fn(Status) -> <U as Universe>::Persisted + Send>;
 
 impl<U: Universe> AsyncActor<U> {
     /// A pending async actor. `snapshot` presents its state as a universe
@@ -194,7 +194,7 @@ impl<U: Universe> Logic<U> for AsyncActor<U> {
 }
 
 /// The body of a [`CallbackActor`] (v6 `fromCallback`).
-pub trait Callback<U: Universe> {
+pub trait Callback<U: Universe>: Send {
     /// The actor started; push events for the parent to `send_back`.
     fn start(&mut self, send_back: &mut Vec<U::Event>);
     /// The actor received `event`.

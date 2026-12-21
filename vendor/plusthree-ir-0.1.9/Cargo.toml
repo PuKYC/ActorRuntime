@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "plusthree-ir"
-version = "0.1.7"
+version = "0.1.9"
 build = false
 autolib = false
 autobins = false
@@ -38,6 +38,4 @@ repository = "https://tangled.org/did:plc:x6uodia46cnmzpy6ruvrrzgm"
 [lib]
 name = "plusthree_ir"
 path = "src/lib.rs"
-
 [dependencies]
-

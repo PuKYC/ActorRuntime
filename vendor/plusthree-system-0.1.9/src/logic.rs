@@ -17,20 +17,20 @@ use crate::persist::{PersistCx, PersistError};
 /// [`Types`](plusthree_core::Types) with a [`Bridge`](crate::Bridge).
 pub trait Universe: 'static {
     /// Events sent between actors.
-    type Event: Clone;
+    type Event: Clone + Send;
     /// Actor outputs (`xstate.done.actor`).
-    type Output: Clone;
+    type Output: Clone + Send;
     /// Actor errors (`xstate.error.actor`).
-    type Error: Clone;
+    type Error: Clone + Send;
     /// Published actor snapshots (`xstate.snapshot.actor`, inspection).
-    type Snapshot: Clone;
+    type Snapshot: Clone + Send;
     /// Actions the host executes.
-    type Effect: Clone;
+    type Effect: Clone + Send;
     /// Emitted events.
-    type Emitted: Clone;
+    type Emitted: Clone + Send;
     /// An actor's persisted snapshot (design §7), such as v6's persisted
     /// JSON. A machine's embeds its children's.
-    type Persisted;
+    type Persisted: Send;
 }
 
 /// The address of an actor: the root's id, then each child id down the
@@ -332,7 +332,7 @@ pub enum Command<U: Universe> {
 
 /// An actor's behavior. The system owns one boxed `Logic` per actor and calls
 /// it for each macrostep, one at a time (run to completion).
-pub trait Logic<U: Universe> {
+pub trait Logic<U: Universe>: Send {
     /// The kind of logic.
     fn kind(&self) -> LogicKind;
 

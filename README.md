@@ -1,10 +1,10 @@
 # Actor Runtime v2
 
-基于 Bevy 0.19 和 plusthree 0.1.7 的 Actor 状态机。一个 World 中的 Actor 共享同一份只读 Machine，各自持有 Snapshot；Alive 内的移动、动作、姿态是三个状态机并行区域。ECS 默认串行分发，可选择在不同 Actor 之间并行。
+基于 Bevy 0.19 和 plusthree 0.1.9 的 Actor 状态机。一个 World 中的 Actor 共享同一份只读 Machine，各自持有 Snapshot；Alive 内的移动、动作、姿态是三个状态机并行区域。ECS 默认串行分发，可选择在不同 Actor 之间并行。
 
 ## 运行
 
-使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.7 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
+使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
 ```sh
 cargo run --locked --example demo

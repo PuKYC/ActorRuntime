@@ -587,7 +587,7 @@ impl<T: Types> Selector<'_, T> {
                         td.source,
                         taken.targets.as_slice(),
                         taken.reenter,
-                        &Hist::<T> {
+                        &Hist {
                             old: &self.snap.history,
                             recorded: &[],
                             initials: None,
@@ -665,12 +665,20 @@ impl<T: Types> Selector<'_, T> {
 }
 
 /// History values for [`MachineDef::resolve`] and [`MachineDef::enter_set`],
-/// and function initials for the latter.
-struct Hist<'a, T: Types> {
+/// and function initials for the latter. Not generic: the IR's plan walks
+/// are instantiated with it once for every machine type, and reach the
+/// typed function initials through a `dyn` call (only when a function
+/// initial is entered).
+struct Hist<'a> {
     old: &'a [(StateId, StateSet)],
     recorded: &'a [(StateId, StateSet)],
     /// `None` where no entry set is computed (domains only).
-    initials: Option<Initials<'a, T>>,
+    initials: Option<&'a mut dyn RunInitial>,
+}
+
+/// Runs a function initial for [`Hist`].
+trait RunInitial {
+    fn initial_targets(&mut self, state: StateId, out: &mut Vec<StateId>);
 }
 
 /// What function initials need: they see the snapshot from before the
@@ -693,7 +701,7 @@ fn lookup(list: &[(StateId, StateSet)], h: StateId) -> Option<&StateSet> {
     list.iter().find(|e| e.0 == h).map(|e| &e.1)
 }
 
-impl<T: Types> Resolver for Hist<'_, T> {
+impl Resolver for Hist<'_> {
     fn history(&self, h: StateId) -> Option<&StateSet> {
         lookup(self.old, h)
     }
@@ -702,12 +710,18 @@ impl<T: Types> Resolver for Hist<'_, T> {
         lookup(self.recorded, h).or_else(|| lookup(self.old, h))
     }
 
+    fn initial_targets(&mut self, state: StateId, out: &mut Vec<StateId>) {
+        if let Some(i) = self.initials.as_mut() {
+            i.initial_targets(state, out);
+        }
+    }
+}
+
+impl<T: Types> RunInitial for Initials<'_, T> {
     /// Run the function initial of `state` once per microstep (D2) and
     /// record its content for when `state` is entered.
     fn initial_targets(&mut self, state: StateId, out: &mut Vec<StateId>) {
-        let Some(i) = self.initials.as_mut() else {
-            return;
-        };
+        let i = self;
         if i.err.is_some() {
             return;
         }
@@ -776,18 +790,19 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
     }
 
     /// Roll back to the journal and drop this macrostep's effects.
+    #[cold]
+    #[inline(never)]
     fn abort(&mut self) {
         let j = &mut self.s.journal;
         while let Some(inv) = j.context.pop() {
             self.snap.context.apply(inv);
         }
-        while let Some(u) = j.history.pop() {
-            match u {
-                Undo::History(h, old) => restore(&mut self.snap.history, h, old),
-                Undo::Input(st, old) => restore(&mut self.snap.state_inputs, st, old),
-            }
-        }
-        clear_cold(&mut self.s.inputs);
+        rollback_history(
+            &mut j.history,
+            &mut self.snap.history,
+            &mut self.snap.state_inputs,
+            &mut self.s.inputs,
+        );
         while let Some(u) = j.timers.pop() {
             match u {
                 TimerUndo::Inserted => {
@@ -1154,17 +1169,14 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         }
     }
 
+    #[inline(always)]
     fn set_history(&mut self, h: StateId, value: StateSet) {
-        match self.snap.history.binary_search_by_key(&h, |e| e.0) {
-            Ok(i) => {
-                let old = core::mem::replace(&mut self.snap.history[i].1, value);
-                self.s.journal.history.push(Undo::History(h, Some(old)));
-            }
-            Err(i) => {
-                self.snap.history.insert(i, (h, value));
-                self.s.journal.history.push(Undo::History(h, None));
-            }
-        }
+        set_history(
+            &mut self.snap.history,
+            &mut self.s.journal.history,
+            h,
+            value,
+        );
     }
 
     /// A default-entered state's static initial input, for its targets.
@@ -1186,51 +1198,28 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         Ok(())
     }
 
+    #[inline(always)]
     fn set_input(&mut self, st: StateId, input: StateInput) {
-        match self.snap.state_inputs.binary_search_by_key(&st, |e| e.0) {
-            Ok(i) => {
-                let old = core::mem::replace(&mut self.snap.state_inputs[i].1, input);
-                self.s.journal.history.push(Undo::Input(st, Some(old)));
-            }
-            Err(i) => {
-                self.snap.state_inputs.insert(i, (st, input));
-                self.s.journal.history.push(Undo::Input(st, None));
-            }
-        }
+        set_input(
+            &mut self.snap.state_inputs,
+            &mut self.s.journal.history,
+            st,
+            input,
+        );
         self.changed = true;
     }
 
-    /// After the exits: drop the inputs of states that are no longer active
-    /// (v6 keeps only the inputs of states still active), then give the
-    /// targets each selected transition entered its input. The initial
-    /// microstep selects no transitions.
-    #[inline(never)]
+    #[inline(always)]
     fn update_inputs(&mut self) {
-        let mut i = 0;
-        while i < self.snap.state_inputs.len() {
-            let st = self.snap.state_inputs[i].0;
-            if self.snap.config.contains(st) {
-                i += 1;
-            } else {
-                let (_, old) = self.snap.state_inputs.remove(i);
-                self.s.journal.history.push(Undo::Input(st, Some(old)));
-                self.changed = true;
-            }
-        }
-        for i in 0..self.s.inputs.len() {
-            let (t, input) = self.s.inputs[i].clone();
-            // Inputs of transitions that lost a conflict are left out.
-            let Some(k) = self.s.taken.iter().position(|e| e.transition == t) else {
-                continue;
-            };
-            for j in 0..self.s.taken[k].targets.as_slice().len() {
-                let st = self.s.taken[k].targets.as_slice()[j];
-                if self.s.enter.contains(st) {
-                    self.set_input(st, input.clone());
-                }
-            }
-        }
-        self.s.inputs.clear();
+        let s = &mut *self.s;
+        self.changed |= update_inputs(
+            &mut self.snap.state_inputs,
+            &mut s.journal.history,
+            &self.snap.config,
+            &mut s.inputs,
+            &s.taken,
+            &s.enter,
+        );
     }
 
     /// The microstep of static transitions whose exits and entries only
@@ -1467,27 +1456,14 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         Ok(self.changed)
     }
 
-    /// Record the history of every history state whose parent is exited.
+    #[inline(always)]
     fn record_history(&mut self) {
-        let def = &self.m.def;
-        for &h in def.history_states() {
-            let p = def.parent(h).expect("history states have a parent");
-            if !self.s.exit.contains(p) {
-                continue;
-            }
-            let mut v = StateSet::new();
-            let deep = def.history_kind(h) == Some(plusthree_ir::HistoryKind::Deep);
-            for st in self.snap.config.iter() {
-                if if deep {
-                    def.is_atomic(st) && def.is_descendant(st, p)
-                } else {
-                    def.parent(st) == Some(p) && st != StateId::ROOT
-                } {
-                    v.insert(st);
-                }
-            }
-            self.s.recorded.push((h, v));
-        }
+        record_history(
+            &self.m.def,
+            &self.s.exit,
+            &self.snap.config,
+            &mut self.s.recorded,
+        );
     }
 
     /// Compute the entry set into `Scratch::enter`, running function
@@ -1518,21 +1494,22 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
             }
             return Ok(());
         }
+        let mut initials = Initials {
+            m: self.m,
+            context: &self.snap.context,
+            config: &self.snap.config,
+            children: &self.snap.children,
+            env: self.env,
+            ev,
+            ops: &mut s.ops,
+            runs: &mut s.initials,
+            inputs: &self.snap.state_inputs,
+            err: None,
+        };
         let mut hist = Hist {
             old: &self.snap.history,
             recorded: &s.recorded,
-            initials: Some(Initials {
-                m: self.m,
-                context: &self.snap.context,
-                config: &self.snap.config,
-                children: &self.snap.children,
-                env: self.env,
-                ev,
-                ops: &mut s.ops,
-                runs: &mut s.initials,
-                inputs: &self.snap.state_inputs,
-                err: None,
-            }),
+            initials: Some(&mut initials),
         };
         s.default_entry.clear();
         if init {
@@ -1566,7 +1543,7 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
                 }
             }
         }
-        match hist.initials.and_then(|i| i.err) {
+        match initials.err {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -1621,17 +1598,9 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         (self.m.output_fn(f))(&Self::args(self.m, self.snap, ev, s)).map_err(ExecError::User)
     }
 
-    /// Whether `s` is in a final configuration (v6 `isInFinalState`).
+    #[inline(always)]
     fn in_final(&self, s: StateId) -> bool {
-        let def = &self.m.def;
-        match def.kind(s) {
-            Kind::Compound => def
-                .children(s)
-                .iter()
-                .any(|&c| def.kind(c) == Kind::Final && self.snap.config.contains(c)),
-            Kind::Parallel => def.children(s).iter().all(|&c| self.in_final(c)),
-            k => k == Kind::Final,
-        }
+        in_final(&self.m.def, &self.snap.config, s)
     }
 
     fn queued_done(&self, s: StateId) -> Option<DoneData<T::Output>> {
@@ -1726,4 +1695,141 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         self.snap.output = output;
         Ok(())
     }
+}
+
+// Type-independent pieces of the microstep. They touch only the parts of
+// the snapshot and scratch that do not depend on `T`, so they compile once
+// instead of once per machine type.
+
+fn set_history(
+    history: &mut Vec<(StateId, StateSet)>,
+    undo: &mut Vec<Undo>,
+    h: StateId,
+    value: StateSet,
+) {
+    match history.binary_search_by_key(&h, |e| e.0) {
+        Ok(i) => {
+            let old = core::mem::replace(&mut history[i].1, value);
+            undo.push(Undo::History(h, Some(old)));
+        }
+        Err(i) => {
+            history.insert(i, (h, value));
+            undo.push(Undo::History(h, None));
+        }
+    }
+}
+
+fn set_input(
+    inputs: &mut Vec<(StateId, StateInput)>,
+    undo: &mut Vec<Undo>,
+    st: StateId,
+    input: StateInput,
+) {
+    match inputs.binary_search_by_key(&st, |e| e.0) {
+        Ok(i) => {
+            let old = core::mem::replace(&mut inputs[i].1, input);
+            undo.push(Undo::Input(st, Some(old)));
+        }
+        Err(i) => {
+            inputs.insert(i, (st, input));
+            undo.push(Undo::Input(st, None));
+        }
+    }
+}
+
+/// After the exits: drop the inputs of states that are no longer active
+/// (v6 keeps only the inputs of states still active), then give the
+/// targets each selected transition entered its input. The initial
+/// microstep selects no transitions. Returns whether an input changed.
+#[inline(never)]
+fn update_inputs(
+    inputs: &mut Vec<(StateId, StateInput)>,
+    undo: &mut Vec<Undo>,
+    config: &StateSet,
+    selected: &mut Vec<(TransitionId, StateInput)>,
+    taken: &[Taken],
+    enter: &StateSet,
+) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < inputs.len() {
+        let st = inputs[i].0;
+        if config.contains(st) {
+            i += 1;
+        } else {
+            let (_, old) = inputs.remove(i);
+            undo.push(Undo::Input(st, Some(old)));
+            changed = true;
+        }
+    }
+    for (t, input) in selected.drain(..) {
+        // Inputs of transitions that lost a conflict are left out.
+        let Some(k) = taken.iter().position(|e| e.transition == t) else {
+            continue;
+        };
+        for &st in taken[k].targets.as_slice() {
+            if enter.contains(st) {
+                set_input(inputs, undo, st, input.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Record the history of every history state whose parent is exited.
+#[inline(never)]
+fn record_history(
+    def: &plusthree_ir::MachineDef,
+    exit: &StateSet,
+    config: &StateSet,
+    recorded: &mut Vec<(StateId, StateSet)>,
+) {
+    for &h in def.history_states() {
+        let p = def.parent(h).expect("history states have a parent");
+        if !exit.contains(p) {
+            continue;
+        }
+        let mut v = StateSet::new();
+        let deep = def.history_kind(h) == Some(plusthree_ir::HistoryKind::Deep);
+        for st in config.iter() {
+            if if deep {
+                def.is_atomic(st) && def.is_descendant(st, p)
+            } else {
+                def.parent(st) == Some(p) && st != StateId::ROOT
+            } {
+                v.insert(st);
+            }
+        }
+        recorded.push((h, v));
+    }
+}
+
+/// Whether `s` is in a final configuration (v6 `isInFinalState`).
+fn in_final(def: &plusthree_ir::MachineDef, config: &StateSet, s: StateId) -> bool {
+    match def.kind(s) {
+        Kind::Compound => def
+            .children(s)
+            .iter()
+            .any(|&c| def.kind(c) == Kind::Final && config.contains(c)),
+        Kind::Parallel => def.children(s).iter().all(|&c| in_final(def, config, c)),
+        k => k == Kind::Final,
+    }
+}
+
+/// Undo this macrostep's history values and state inputs.
+#[inline(never)]
+fn rollback_history(
+    undo: &mut Vec<Undo>,
+    history: &mut Vec<(StateId, StateSet)>,
+    inputs: &mut Vec<(StateId, StateInput)>,
+    selected: &mut Vec<(TransitionId, StateInput)>,
+) {
+    while let Some(u) = undo.pop() {
+        match u {
+            Undo::History(h, old) => restore(history, h, old),
+            Undo::Input(st, old) => restore(inputs, st, old),
+        }
+    }
+    clear_cold(selected);
 }

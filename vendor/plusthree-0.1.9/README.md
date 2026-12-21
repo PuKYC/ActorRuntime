@@ -111,6 +111,7 @@ patterns real apps need (async I/O, debouncing, back-off, per-entity actors).
 | `plusthree::system` | a pure actor system: one FIFO queue, system time, async and callback actors, persistence |
 | `plusthree::json` (feature `json`) | MachineJSON import with a registry of named actions, guards, delays and actors; MachineJSON export; XState persisted snapshots |
 | `plusthree::runtime` (feature `runtime`) | a tokio driver: mailbox, real or simulated clock, futures for async actors |
+| `plusthree::sim` (feature `sim`) | `no_std` deterministic simulation testing: seeded PRNG, virtual time, task fault injection, crash and restore, invariant traces |
 | `plusthree::inspect` (feature `inspect`) | watch machines live in the Stately Inspector, stepped by your host or in a system: actors, events, diagrams with active states and the transitions taken |
 | Inspection | an `Observer` hook per microstep, `microsteps()`, `next_transitions()`, XState inspection events in the system |
 
@@ -136,6 +137,7 @@ Each example asserts what it shows. Run one with
 | [`json_persist`](crates/plusthree/examples/json_persist.rs) | XState JSON with a `Registry`, persist and restore with timers (feature `json`) |
 | [`actor_system`](crates/plusthree/examples/actor_system.rs) | one actor per account, invoked async jobs, `plusthree::system` |
 | [`tokio_runtime`](crates/plusthree/examples/tokio_runtime.rs) | the same actors on tokio (feature `runtime`) |
+| [`sim`](crates/plusthree/examples/sim.rs) | the same actors under 50 seeds of flaky latencies, timeouts and invariant checks (feature `sim`) |
 | [`inspect`](crates/plusthree/examples/inspect.rs) | the same actors in the Stately Inspector (features `inspect`, `runtime`) |
 | [`inspect_host`](crates/plusthree/examples/inspect_host.rs) | machines a host steps itself, with `host::Driven`, in the Stately Inspector (feature `inspect`) |
 
@@ -150,6 +152,7 @@ Depend on `plusthree`; the others are its parts.
 | `plusthree-core` | `no_std`. The kernel: snapshots, `step`, effects, the typed builder |
 | `plusthree-derive` | `#[derive(Context, Event, Children)]` and `machine!` |
 | `plusthree-system` | `no_std`. The pure actor-system reducer |
+| `plusthree-sim` | `no_std`. Deterministic simulation testing driver for actor systems |
 | `plusthree-json` | MachineJSON and persisted snapshots |
 | `plusthree-runtime` | the tokio runtime |
 | `plusthree-inspect` | the Stately Inspector bridge |

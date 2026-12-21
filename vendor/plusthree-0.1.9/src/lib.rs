@@ -150,6 +150,8 @@
 //!   and tokio).
 //! - `inspect`: re-export `plusthree-inspect` as [`inspect`]: watch
 //!   machines live in the Stately Inspector (needs `std`; implies `json`).
+//! - `sim`: re-export `plusthree-sim` as [`sim`]: deterministic simulation
+//!   testing for actor systems (`no_std` + `alloc`).
 //!
 //! Without features the crate is `no_std` + `alloc`.
 //!
@@ -183,6 +185,9 @@ pub use plusthree_json as json;
 #[cfg(feature = "runtime")]
 #[doc(inline)]
 pub use plusthree_runtime as runtime;
+#[cfg(feature = "sim")]
+#[doc(inline)]
+pub use plusthree_sim as sim;
 #[doc(inline)]
 pub use plusthree_system as system;
 

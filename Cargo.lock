@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "plusthree"
-version = "0.1.7"
+version = "0.1.9"
 dependencies = [
  "once_cell",
  "plusthree-core",
@@ -2093,14 +2093,14 @@ dependencies = [
 
 [[package]]
 name = "plusthree-core"
-version = "0.1.7"
+version = "0.1.9"
 dependencies = [
  "plusthree-ir",
 ]
 
 [[package]]
 name = "plusthree-derive"
-version = "0.1.7"
+version = "0.1.9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2109,11 +2109,11 @@ dependencies = [
 
 [[package]]
 name = "plusthree-ir"
-version = "0.1.7"
+version = "0.1.9"
 
 [[package]]
 name = "plusthree-system"
-version = "0.1.7"
+version = "0.1.9"
 dependencies = [
  "plusthree-core",
  "plusthree-ir",

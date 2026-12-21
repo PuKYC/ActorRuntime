@@ -4,6 +4,7 @@
 
 use alloc::format;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use plusthree_ir::{EventId, InvokeId, StateId, TriggerKey};
 
@@ -186,15 +187,13 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         options: SpawnOptions,
         invoke: Option<InvokeId>,
     ) -> Res<T, ()> {
-        let id = match options.id {
-            Some(id) => {
-                if invoke.is_none() {
-                    self.reserve_id(&id);
-                }
-                id
-            }
-            None => self.generate_id(src.src()),
-        };
+        let id = child_id(
+            &mut self.snap.actor_ids,
+            &mut self.s.journal.actor_ids,
+            options.id,
+            invoke.is_some(),
+            src.src(),
+        );
         if self.snap.has_child(&id) {
             return Err(ExecError::DuplicateChild(id));
         }
@@ -211,50 +210,6 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
         self.s.starts.push(id);
         self.changed = true;
         Ok(())
-    }
-
-    fn save_actor_ids(&mut self) {
-        if self.s.journal.actor_ids.is_none() {
-            self.s.journal.actor_ids = Some(self.snap.actor_ids.clone());
-        }
-    }
-
-    /// `"{prefix}:{n}"` with the next number for `prefix` (v6
-    /// `allocateChildId`).
-    fn generate_id(&mut self, prefix: &str) -> ActorId {
-        self.save_actor_ids();
-        let ids = &mut self.snap.actor_ids;
-        let n = match ids.iter_mut().find(|e| &*e.0 == prefix) {
-            Some(e) => {
-                e.1 += 1;
-                e.1 - 1
-            }
-            None => {
-                ids.push((Arc::from(prefix), 1));
-                0
-            }
-        };
-        ActorId::from(format!("{prefix}:{n}"))
-    }
-
-    /// An explicit id shaped like a generated one keeps the numbering past
-    /// it (v6 `reserveChildId`).
-    fn reserve_id(&mut self, id: &ActorId) {
-        let Some((prefix, n)) = id.as_str().rsplit_once(':') else {
-            return;
-        };
-        if prefix.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-            return;
-        }
-        let Ok(n) = n.parse::<u32>() else {
-            return;
-        };
-        self.save_actor_ids();
-        let ids = &mut self.snap.actor_ids;
-        match ids.iter_mut().find(|e| &*e.0 == prefix) {
-            Some(e) => e.1 = e.1.max(n + 1),
-            None => ids.push((Arc::from(prefix), n + 1)),
-        }
     }
 
     /// Stop child `id`: an [`Effect::Stop`], and no start if it was spawned
@@ -341,5 +296,71 @@ impl<T: Types, O: Observer<T>> Run<'_, T, O> {
             self.snap.actor_ids = ids;
         }
         self.s.starts.clear();
+    }
+}
+
+type ActorIds = Vec<(Arc<str>, u32)>;
+
+/// The id of a new child: `id` if given (reserving its number when it is
+/// shaped like a generated one and the child is spawned), otherwise the
+/// next generated one for `src`. Not generic, so it compiles once.
+#[inline(never)]
+fn child_id(
+    ids: &mut ActorIds,
+    saved: &mut Option<ActorIds>,
+    id: Option<ActorId>,
+    invoked: bool,
+    src: &str,
+) -> ActorId {
+    match id {
+        Some(id) => {
+            if !invoked {
+                reserve_id(ids, saved, &id);
+            }
+            id
+        }
+        None => generate_id(ids, saved, src),
+    }
+}
+
+fn save_actor_ids(ids: &ActorIds, saved: &mut Option<ActorIds>) {
+    if saved.is_none() {
+        *saved = Some(ids.clone());
+    }
+}
+
+/// `"{prefix}:{n}"` with the next number for `prefix` (v6
+/// `allocateChildId`).
+fn generate_id(ids: &mut ActorIds, saved: &mut Option<ActorIds>, prefix: &str) -> ActorId {
+    save_actor_ids(ids, saved);
+    let n = match ids.iter_mut().find(|e| &*e.0 == prefix) {
+        Some(e) => {
+            e.1 += 1;
+            e.1 - 1
+        }
+        None => {
+            ids.push((Arc::from(prefix), 1));
+            0
+        }
+    };
+    ActorId::from(format!("{prefix}:{n}"))
+}
+
+/// An explicit id shaped like a generated one keeps the numbering past
+/// it (v6 `reserveChildId`).
+fn reserve_id(ids: &mut ActorIds, saved: &mut Option<ActorIds>, id: &ActorId) {
+    let Some((prefix, n)) = id.as_str().rsplit_once(':') else {
+        return;
+    };
+    if prefix.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let Ok(n) = n.parse::<u32>() else {
+        return;
+    };
+    save_actor_ids(ids, saved);
+    match ids.iter_mut().find(|e| &*e.0 == prefix) {
+        Some(e) => e.1 = e.1.max(n + 1),
+        None => ids.push((Arc::from(prefix), n + 1)),
     }
 }

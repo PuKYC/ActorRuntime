@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "plusthree"
-version = "0.1.7"
+version = "0.1.9"
 build = false
 autolib = false
 autobins = false
@@ -51,11 +51,11 @@ inspect = [
 ]
 json = ["dep:plusthree-json"]
 runtime = ["dep:plusthree-runtime"]
+sim = ["dep:plusthree-sim"]
 
 [lib]
 name = "plusthree"
 path = "src/lib.rs"
-
 [dependencies.once_cell]
 version = "1"
 features = [
@@ -65,26 +65,29 @@ features = [
 default-features = false
 
 [dependencies.plusthree-core]
-version = "=0.1.7"
+version = "=0.1.9"
 
 [dependencies.plusthree-derive]
-version = "=0.1.7"
+version = "=0.1.9"
 
 [dependencies.plusthree-inspect]
-version = "=0.1.7"
+version = "=0.1.9"
 optional = true
 
 [dependencies.plusthree-ir]
-version = "=0.1.7"
+version = "=0.1.9"
 
 [dependencies.plusthree-json]
-version = "=0.1.7"
+version = "=0.1.9"
 optional = true
 
 [dependencies.plusthree-runtime]
-version = "=0.1.7"
+version = "=0.1.9"
+optional = true
+
+[dependencies.plusthree-sim]
+version = "=0.1.9"
 optional = true
 
 [dependencies.plusthree-system]
-version = "=0.1.7"
-
+version = "=0.1.9"

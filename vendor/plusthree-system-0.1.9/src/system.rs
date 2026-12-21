@@ -121,6 +121,12 @@ pub enum Notice<U: Universe> {
         /// The work.
         task: Task<U>,
     },
+    /// An actor incarnation that started a [`Notice::Task`] has stopped or
+    /// terminated while its task was still pending: drop the task.
+    CancelTask {
+        /// The actor incarnation whose task is no longer needed.
+        id: TaskId,
+    },
 }
 
 universe_debug! {
@@ -184,12 +190,13 @@ universe_debug! {
             .field("event", event)
             .finish(),
         Notice::Task { id, .. } => f.debug_struct("Task").field("id", id).finish_non_exhaustive(),
+        Notice::CancelTask { id } => f.debug_struct("CancelTask").field("id", id).finish(),
     };
 }
 
 /// Names one incarnation of an actor, so a late result does not settle an
 /// actor started later at the same address.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId {
     /// The actor.
     pub actor: Address,
@@ -225,6 +232,7 @@ pub(crate) struct Cell<U: Universe> {
     sync_snapshot: bool,
     started: bool,
     terminated: bool,
+    pending_tasks: u32,
     pub(crate) logic: Box<dyn Logic<U>>,
     held: Option<(Vec<Command<U>>, Report<U>)>,
     /// A remote child: its address as the other runtime knows it, and that
@@ -392,9 +400,13 @@ impl<U: Universe> System<U> {
     /// task's result. Nothing happens when that incarnation is no longer
     /// pending.
     pub fn settle_task(&mut self, id: &TaskId, result: Settlement<U>) -> Result<(), SystemError> {
-        if self.cells.get(&id.actor).map(|c| c.incarnation) != Some(id.incarnation) {
+        let Some(cell) = self.cells.get_mut(&id.actor) else {
+            return Ok(());
+        };
+        if cell.incarnation != id.incarnation {
             return Ok(());
         }
+        cell.pending_tasks = cell.pending_tasks.saturating_sub(1);
         self.deliver(Some(id.actor.clone()), &id.actor, Delivery::Settle(result))
     }
 
@@ -542,6 +554,7 @@ impl<U: Universe> System<U> {
                             sync_snapshot: c.sync_snapshot,
                             started: true,
                             terminated: false,
+                            pending_tasks: 0,
                             logic: Box::new(RemoteActor {
                                 snapshot,
                                 status: Status::Active,
@@ -694,6 +707,19 @@ impl<U: Universe> System<U> {
                 .retain(|t| !(&t.actor == addr && t.incarnation == inc));
             self.registry.retain(|(_, a)| a != addr);
         }
+        if let Some(cell) = self.cells.get_mut(addr)
+            && !cell.active()
+            && cell.pending_tasks > 0
+        {
+            let inc = cell.incarnation;
+            cell.pending_tasks = 0;
+            self.notices.push(Notice::CancelTask {
+                id: TaskId {
+                    actor: addr.clone(),
+                    incarnation: inc,
+                },
+            });
+        }
         if let (Some(n), Some(p)) = (note, parent)
             && let Some(pinc) = self.cells.get(&p).map(|c| c.incarnation)
         {
@@ -805,9 +831,11 @@ impl<U: Universe> System<U> {
                     event,
                 }),
                 Command::Task(task) => {
+                    let cell = self.cells.get_mut(addr).expect("a live actor");
+                    cell.pending_tasks += 1;
                     let id = TaskId {
                         actor: addr.clone(),
-                        incarnation: self.cells[addr].incarnation,
+                        incarnation: cell.incarnation,
                     };
                     self.notices.push(Notice::Task { id, task });
                 }
@@ -861,7 +889,7 @@ impl<U: Universe> System<U> {
             self.registry.retain(|(k, _)| k != key);
             self.registry.push((key.clone(), addr.clone()));
         }
-        self.cells.insert(
+        if let Some(old) = self.cells.insert(
             addr.clone(),
             Cell {
                 id: id.clone(),
@@ -870,11 +898,20 @@ impl<U: Universe> System<U> {
                 sync_snapshot,
                 started: false,
                 terminated: false,
+                pending_tasks: 0,
                 logic,
                 held: None,
                 remote: None,
             },
-        );
+        ) && old.pending_tasks > 0
+        {
+            self.notices.push(Notice::CancelTask {
+                id: TaskId {
+                    actor: addr.clone(),
+                    incarnation: old.incarnation,
+                },
+            });
+        }
         let (commands, report) = self.run_logic(&addr, |l, cx| l.init(cx));
         let cell = self.cells.get_mut(&addr).unwrap();
         cell.held = Some((commands, report));
@@ -928,6 +965,18 @@ impl<U: Universe> System<U> {
             let cell = self.cells.get_mut(addr).unwrap();
             cell.logic.discard();
             cell.held = None;
+        }
+        if let Some(cell) = self.cells.get_mut(addr)
+            && cell.incarnation == inc
+            && cell.pending_tasks > 0
+        {
+            cell.pending_tasks = 0;
+            self.notices.push(Notice::CancelTask {
+                id: TaskId {
+                    actor: addr.clone(),
+                    incarnation: inc,
+                },
+            });
         }
         self.timers
             .retain(|t| !(&t.actor == addr && t.incarnation == inc));
