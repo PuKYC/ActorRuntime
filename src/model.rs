@@ -151,9 +151,10 @@ pub struct ActionIntent {
 /// Action lifecycle is reported per instance: `ActionStarted` on creation,
 /// `ActionPhaseChanged` when the same instance enters another phase,
 /// `ActionExecuted` exactly once when the ability reaches its execution stage,
-/// and `ActionStopped` when the instance ends. An `Instant` ability emits all
-/// four relevant notifications in the tick it is requested; its
-/// `ActionExecuted` intent carries the `Executing` phase.
+/// and `ActionStopped` when the instance ends. An `Instant` ability emits
+/// `ActionStarted`, `ActionExecuted`, and `ActionStopped` in that order within
+/// the same tick. It starts directly in `Executing`, so no phase change is
+/// emitted. Its `ActionExecuted` intent carries the `Executing` phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorEffect {
     Movement(MovementIntent),

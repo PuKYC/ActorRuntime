@@ -64,7 +64,7 @@ impl Case {
         match self {
             Self::Idle => (0, 0, 0, 0),
             Self::Move => (0, 1, 0, 1),
-            Self::Combo => (0, 2, 0, 2),
+            Self::Combo => (0, 2, 0, 3),
             Self::Revoke => (1, 0, 0, 2),
             Self::Timers => (0, 0, 2, 2),
         }
@@ -170,7 +170,8 @@ impl WorldBench {
                     self.event(target, 0, ActorEvent::Fly);
                     self.event(target, 1, self.attack);
                 }
-                assert_eq!(self.tick(false).effects, 2 * self.targets.len());
+                // Fly + attack emits Movement, ActionStarted and ActionExecuted.
+                assert_eq!(self.tick(false).effects, 3 * self.targets.len());
                 for i in 0..self.targets.len() {
                     self.permission(
                         self.targets[i],

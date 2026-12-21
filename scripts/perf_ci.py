@@ -22,7 +22,7 @@ MANIFEST = Path(__file__).resolve().parents[1] / "assets/demo/manifest.json"
 COUNTS = {
     "idle": (0, 0, 0, 0),
     "move": (0, 1, 0, 1),
-    "combo": (0, 2, 0, 2),
+    "combo": (0, 2, 0, 3),
     "revoke": (1, 0, 0, 2),
     "timers": (0, 0, 2, 2),
 }
