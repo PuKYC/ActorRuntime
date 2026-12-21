@@ -9,10 +9,19 @@
 ```sh
 cargo run --locked --example demo
 cargo test --locked
+cargo test --locked --no-default-features
 cargo test --locked --features parallel-dispatch
+cargo test --locked --all-features
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 [demo.rs](<examples/demo.rs>) 从 [manifest.json](<assets/demo/manifest.json>) 加载一张图，在两个固定 Tick 中驱动三种 Actor：鸟飞行并攻击，玩家奔跑并重击，鱼游泳。`attack` 和 `heavy` 都是零时长 `Channel`：首次请求开始并保持，再次请求同一技能进入 `Recovering` 并完成；重击结束后，玩家的速度恢复到仍保持蹲伏时的倍率。typed Builder 原型和 JSON 版本运行[同一套行为测试](<tests/runtime.rs>)，其中包含 1,024 个 Actor 的权限隔离测试；这不是性能基准。实测延迟、内存、分配次数和复现命令见[本机 Release 压测](<PERFORMANCE.md>)。
+
+## 扩展与无 JSON 构建
+
+Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorSet`](<src/dispatcher/plugin.rs>) 阶段接入，不需要修改核心调度器。固定 Tick 的完整时序、各阶段可见的数据、消息延迟规则，以及无 JSON 时的公开 Rust Builder 用法，见[扩展运行时](<EXTENDING.md>)。可直接运行的扩展示例是 [custom_plugin.rs](<examples/custom_plugin.rs>)，阶段顺序与反馈延迟由 [extensions.rs](<tests/extensions.rs>) 回归。
+
+默认启用 `assets-json`。关闭默认 feature 后，JSON 加载器及其依赖不会编译，但 `ActorBuilder`、typed 图、`spawn_actor` 和 `ActorRuntimePlugin` 仍可用；[tests/builder.rs](<tests/builder.rs>) 覆盖这条路径。
 
 ## 持续性能基准
 

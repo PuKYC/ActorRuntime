@@ -1,12 +1,12 @@
 #![cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
 
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use actor_runtime::{
     AbilityPhase, ActionIntent, ActorDispatchMode, ActorEffect, ActorEffects, ActorEvent,
-    ActorInstance, ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, CallbackRegistry,
-    CapabilityMessage, CapabilityUpdate, MovementIntent, MovementModifiers, PermissionSource,
-    RuntimeSettings, SourceToken, load_actor_runtime, prototype, spawn_actor,
+    ActorInstance, ActorMessage, ActorOrder, ActorRuntime, ActorRuntimePlugin, CapabilityMessage,
+    CapabilityUpdate, MovementIntent, MovementModifiers, PermissionSource, RuntimeSettings,
+    SourceToken, prototype, spawn_actor,
 };
 use bevy::{
     app::FixedUpdate,
@@ -443,8 +443,13 @@ fn typed_parallel_dispatch_matches_serial() {
     assert_dispatch_parity(|| prototype().unwrap());
 }
 
+#[cfg(feature = "assets-json")]
 #[test]
 fn json_parallel_dispatch_matches_serial() {
+    use std::path::Path;
+
+    use actor_runtime::{CallbackRegistry, load_actor_runtime};
+
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/manifest.json");
     assert_dispatch_parity(|| load_actor_runtime(&manifest, &CallbackRegistry::demo()).unwrap());
 }

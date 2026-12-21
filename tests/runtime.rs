@@ -727,6 +727,7 @@ fn typed_runtime() -> ActorRuntime {
     prototype().expect("the typed Actor chart compiles")
 }
 
+#[cfg(feature = "assets-json")]
 fn json_runtime() -> ActorRuntime {
     let manifest =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/manifest.json");
@@ -735,6 +736,7 @@ fn json_runtime() -> ActorRuntime {
 }
 
 runtime_suite!(typed, typed_runtime);
+#[cfg(feature = "assets-json")]
 runtime_suite!(json, json_runtime);
 
 #[cfg(feature = "perf-sections")]

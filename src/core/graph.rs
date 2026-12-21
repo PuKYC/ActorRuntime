@@ -42,7 +42,11 @@ pub(crate) enum BuildSection {
 }
 
 impl BuildError {
-    fn new(section: BuildSection, item: impl Into<String>, reason: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        section: BuildSection,
+        item: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
         Self {
             section,
             item: item.into(),
@@ -349,7 +353,7 @@ impl ActorRuntime {
 const MAX_HIERARCHY_DEPTH: usize = 64;
 const MAX_MICROSTEPS: u32 = 128;
 
-fn index_names<'a, I: Copy>(
+pub(crate) fn index_names<'a, I: Copy>(
     names: impl IntoIterator<Item = &'a str>,
     id: impl Fn(u32) -> I,
     section: BuildSection,

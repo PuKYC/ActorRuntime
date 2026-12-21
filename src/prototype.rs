@@ -2,38 +2,17 @@
 
 use std::time::Duration;
 
-use crate::abilities::AbilityDef;
-use crate::adapter::{ActionArgs, ActionWriter, RegisteredAction};
-use crate::graph::{
-    ActorRuntime, BuildError, Definition, EventMatch, StateDef, StateKind, TransitionDef, Trigger,
-    compile,
+use crate::{
+    AbilitySpec, AbilityTemplate, ActorEvent, ActorRuntime, BuildError, MovementIntent,
+    MovementModifiers,
+    adapter::{ActionArgs, ActionWriter},
+    builder::{
+        AbilityBuilder, ActorBuilder, ArchetypeBuilder, StateBuilder, TransitionBuilder,
+    },
 };
-use crate::model::{
-    AbilitySpec, AbilityTemplate, ActorEvent, CapabilityId, EventId, MovementIntent, StateKey,
-};
-use crate::permissions::{MovementModifiers, PermissionSource};
 
-// State and capability keys are indices into their respective declarations below.
-const ACTOR: StateKey = StateKey(0);
-const ALIVE: StateKey = StateKey(1);
-const DEAD: StateKey = StateKey(2);
-const MOVEMENT: StateKey = StateKey(3);
-const IDLE: StateKey = StateKey(4);
-const RUN: StateKey = StateKey(5);
-const FLY: StateKey = StateKey(6);
-const SWIM: StateKey = StateKey(7);
-const POSTURE: StateKey = StateKey(8);
-const STANDING: StateKey = StateKey(9);
-const CROUCH: StateKey = StateKey(10);
-const ACTION: StateKey = StateKey(11);
-const NONE: StateKey = StateKey(12);
-const EXECUTING: StateKey = StateKey(13);
-
-const WALK: CapabilityId = CapabilityId(0);
-const FLIGHT: CapabilityId = CapabilityId(1);
-const SWIMMING: CapabilityId = CapabilityId(2);
-const CAN_ATTACK: CapabilityId = CapabilityId(3);
-const HEAVY_ATTACK: CapabilityId = CapabilityId(4);
+#[cfg(feature = "assets-json")]
+use crate::adapter::RegisteredAction;
 
 const CAPABILITIES: &[&str] = &["walk", "flight", "swim", "attack", "heavy_attack"];
 const TIMER_EVENT: &str = "demo.timer";
@@ -56,101 +35,194 @@ const EVENTS: &[&str] = &[
 
 /// Build the shared Actor chart and its bird, player, and fish archetypes.
 pub fn prototype() -> Result<ActorRuntime, BuildError> {
-    use StateKind::{Atomic, Compound, Parallel};
-
-    compile(Definition {
-        machine_id: "actor".into(),
-        capabilities: CAPABILITIES.iter().map(|name| (*name).into()).collect(),
-        abilities: vec![
-            (
-                "attack".into(),
-                AbilityDef {
-                    spec: channel_spec(),
-                    requires: vec![CAN_ATTACK],
-                    blocks: Vec::new(),
-                    modifiers: MovementModifiers::default(),
-                },
-            ),
-            (
-                "heavy".into(),
-                AbilityDef {
-                    spec: channel_spec(),
-                    requires: vec![CAN_ATTACK, HEAVY_ATTACK],
-                    blocks: vec![FLIGHT],
-                    modifiers: speed(0.4),
-                },
-            ),
-        ],
-        events: EVENTS.iter().map(|name| (*name).into()).collect(),
-        states: vec![
-            state("actor", None, Compound { initial: ALIVE }),
-            state("actor.alive", Some(ACTOR), Parallel),
-            StateDef {
-                entry: vec![movement_idle],
-                ..state("actor.dead", Some(ACTOR), Atomic)
-            },
-            state("actor.movement", Some(ALIVE), Compound { initial: IDLE }),
-            StateDef {
-                entry: vec![movement_idle],
-                ..state("actor.movement.idle", Some(MOVEMENT), Atomic)
-            },
-            StateDef {
-                entry: vec![movement_run],
-                ..optional("actor.movement.run", MOVEMENT, &[WALK], IDLE)
-            },
-            StateDef {
-                entry: vec![movement_flight_start],
-                exit: vec![movement_idle],
-                ..optional("actor.movement.fly", MOVEMENT, &[FLIGHT], IDLE)
-            },
-            StateDef {
-                entry: vec![movement_swim],
-                ..optional("actor.movement.swim", MOVEMENT, &[SWIMMING], IDLE)
-            },
-            state("actor.posture", Some(ALIVE), Compound { initial: STANDING }),
-            state("actor.posture.standing", Some(POSTURE), Atomic),
-            StateDef {
-                modifiers: speed(0.8),
-                ..optional("actor.posture.crouch", POSTURE, &[], STANDING)
-            },
-            state("actor.action", Some(ALIVE), Compound { initial: NONE }),
-            state("actor.action.none", Some(ACTION), Atomic),
-            StateDef {
-                fallback: Some(NONE),
-                executes_ability: true,
-                ..state("actor.action.executing", Some(ACTION), Atomic)
-            },
-        ],
-        transitions: vec![
-            on("move.start", IDLE, "move", Some(RUN)),
-            on("move.stop", RUN, "stop", Some(IDLE)),
-            on("actor.die", ALIVE, "actor.die", Some(DEAD)),
-            on("actor.revive", DEAD, "actor.revive", Some(ALIVE)),
-            on("flight.start", MOVEMENT, "fly", Some(FLY)),
-            on("flight.land", FLY, "land", Some(IDLE)),
-            on("swim.start", MOVEMENT, "swim", Some(SWIM)),
-            on("swim.stop", SWIM, "water.exit", Some(IDLE)),
-            on("posture.crouch", STANDING, "crouch", Some(CROUCH)),
-            on("posture.stand", CROUCH, "stand", Some(STANDING)),
-            on("ability.start", NONE, "ability.request", Some(EXECUTING)),
-            on("ability.repeat", EXECUTING, "ability.request", None),
-            on("ability.phase", EXECUTING, "ability.phase", None),
-            on("ability.finish", EXECUTING, "ability.finish", Some(NONE)),
-            TransitionDef {
-                actions: vec![demo_timer],
-                ..on("demo.timer", ALIVE, TIMER_EVENT, None)
-            },
-        ],
-        archetypes: vec![
-            archetype("bird", &[WALK, FLIGHT, CAN_ATTACK], &[RUN, FLY, EXECUTING]),
-            archetype(
-                "player",
-                &[WALK, CAN_ATTACK, HEAVY_ATTACK],
-                &[RUN, CROUCH, EXECUTING],
-            ),
-            archetype("fish", &[SWIMMING], &[SWIM]),
-        ],
-    })
+    let mut builder = ActorBuilder::new("actor");
+    for &capability in CAPABILITIES {
+        builder = builder.capability(capability);
+    }
+    for &event in EVENTS {
+        builder = builder.event(event);
+    }
+    builder
+        .ability(
+            AbilityBuilder::new("attack", channel_spec()).requires(["attack"]),
+        )
+        .ability(
+            AbilityBuilder::new("heavy", channel_spec())
+                .requires(["attack", "heavy_attack"])
+                .blocks(["flight"])
+                .modifiers(speed(0.4)),
+        )
+        // Structural states.
+        .state(StateBuilder::compound("actor", "actor.alive"))
+        .state(StateBuilder::parallel("actor.alive").parent("actor"))
+        .state(
+            StateBuilder::atomic("actor.dead")
+                .parent("actor")
+                .entry(movement_idle),
+        )
+        // Movement region.
+        .state(
+            StateBuilder::compound("actor.movement", "actor.movement.idle")
+                .parent("actor.alive"),
+        )
+        .state(
+            StateBuilder::atomic("actor.movement.idle")
+                .parent("actor.movement")
+                .entry(movement_idle),
+        )
+        .state(
+            StateBuilder::atomic("actor.movement.run")
+                .parent("actor.movement")
+                .requires(["walk"])
+                .fallback("actor.movement.idle")
+                .entry(movement_run),
+        )
+        .state(
+            StateBuilder::atomic("actor.movement.fly")
+                .parent("actor.movement")
+                .requires(["flight"])
+                .fallback("actor.movement.idle")
+                .entry(movement_flight_start)
+                .exit(movement_idle),
+        )
+        .state(
+            StateBuilder::atomic("actor.movement.swim")
+                .parent("actor.movement")
+                .requires(["swim"])
+                .fallback("actor.movement.idle")
+                .entry(movement_swim),
+        )
+        // Posture region.
+        .state(
+            StateBuilder::compound("actor.posture", "actor.posture.standing")
+                .parent("actor.alive"),
+        )
+        .state(StateBuilder::atomic("actor.posture.standing").parent("actor.posture"))
+        .state(
+            StateBuilder::atomic("actor.posture.crouch")
+                .parent("actor.posture")
+                .fallback("actor.posture.standing")
+                .modifiers(speed(0.8)),
+        )
+        // Shared executing-ability region.
+        .state(
+            StateBuilder::compound("actor.action", "actor.action.none").parent("actor.alive"),
+        )
+        .state(StateBuilder::atomic("actor.action.none").parent("actor.action"))
+        .state(
+            StateBuilder::atomic("actor.action.executing")
+                .parent("actor.action")
+                .fallback("actor.action.none")
+                .executes_ability(true),
+        )
+        // Transitions.
+        .transition(TransitionBuilder::event(
+            "move.start",
+            "actor.movement.idle",
+            "move",
+        )
+        .target("actor.movement.run"))
+        .transition(TransitionBuilder::event(
+            "move.stop",
+            "actor.movement.run",
+            "stop",
+        )
+        .target("actor.movement.idle"))
+        .transition(TransitionBuilder::event(
+            "actor.die",
+            "actor.alive",
+            "actor.die",
+        )
+        .target("actor.dead"))
+        .transition(TransitionBuilder::event(
+            "actor.revive",
+            "actor.dead",
+            "actor.revive",
+        )
+        .target("actor.alive"))
+        .transition(TransitionBuilder::event(
+            "flight.start",
+            "actor.movement",
+            "fly",
+        )
+        .target("actor.movement.fly"))
+        .transition(TransitionBuilder::event(
+            "flight.land",
+            "actor.movement.fly",
+            "land",
+        )
+        .target("actor.movement.idle"))
+        .transition(TransitionBuilder::event(
+            "swim.start",
+            "actor.movement",
+            "swim",
+        )
+        .target("actor.movement.swim"))
+        .transition(TransitionBuilder::event(
+            "swim.stop",
+            "actor.movement.swim",
+            "water.exit",
+        )
+        .target("actor.movement.idle"))
+        .transition(TransitionBuilder::event(
+            "posture.crouch",
+            "actor.posture.standing",
+            "crouch",
+        )
+        .target("actor.posture.crouch"))
+        .transition(TransitionBuilder::event(
+            "posture.stand",
+            "actor.posture.crouch",
+            "stand",
+        )
+        .target("actor.posture.standing"))
+        .transition(TransitionBuilder::event(
+            "ability.start",
+            "actor.action.none",
+            "ability.request",
+        )
+        .target("actor.action.executing"))
+        .transition(TransitionBuilder::event(
+            "ability.repeat",
+            "actor.action.executing",
+            "ability.request",
+        ))
+        .transition(TransitionBuilder::event(
+            "ability.phase",
+            "actor.action.executing",
+            "ability.phase",
+        ))
+        .transition(TransitionBuilder::event(
+            "ability.finish",
+            "actor.action.executing",
+            "ability.finish",
+        )
+        .target("actor.action.none"))
+        .transition(
+            TransitionBuilder::event("demo.timer", "actor.alive", TIMER_EVENT)
+                .action(demo_timer),
+        )
+        // Initial permission sources.
+        .archetype(
+            ArchetypeBuilder::new("bird")
+                .grant_capabilities(["walk", "flight", "attack"])
+                .grant_states(["actor.movement.run", "actor.movement.fly", "actor.action.executing"]),
+        )
+        .archetype(
+            ArchetypeBuilder::new("player")
+                .grant_capabilities(["walk", "attack", "heavy_attack"])
+                .grant_states([
+                    "actor.movement.run",
+                    "actor.posture.crouch",
+                    "actor.action.executing",
+                ]),
+        )
+        .archetype(
+            ArchetypeBuilder::new("fish")
+                .grant_capabilities(["swim"])
+                .grant_states(["actor.movement.swim"]),
+        )
+        .build()
 }
 
 fn channel_spec() -> AbilitySpec {
@@ -162,67 +234,6 @@ fn channel_spec() -> AbilitySpec {
     }
 }
 
-fn state(name: &str, parent: Option<StateKey>, kind: StateKind) -> StateDef {
-    StateDef {
-        name: name.into(),
-        parent,
-        kind,
-        requires: Vec::new(),
-        blocks: Vec::new(),
-        modifiers: MovementModifiers::default(),
-        entry: Vec::new(),
-        exit: Vec::new(),
-        fallback: None,
-        executes_ability: false,
-    }
-}
-
-fn optional(
-    name: &str,
-    parent: StateKey,
-    requires: &[CapabilityId],
-    fallback: StateKey,
-) -> StateDef {
-    StateDef {
-        requires: requires.to_vec(),
-        fallback: Some(fallback),
-        ..state(name, Some(parent), StateKind::Atomic)
-    }
-}
-
-fn on(name: &str, source: StateKey, event: &str, target: Option<StateKey>) -> TransitionDef {
-    let index = EVENTS
-        .iter()
-        .position(|name| *name == event)
-        .expect("prototype transition must use a declared event");
-    let event_match = EventMatch::named(EventId(index as u32), event)
-        .expect("prototype transition must use a public event");
-    TransitionDef {
-        name: name.into(),
-        source,
-        target,
-        trigger: Trigger::Event(event_match),
-        priority: 0,
-        guard: None,
-        actions: Vec::new(),
-    }
-}
-
-fn archetype(
-    name: &str,
-    capabilities: &[CapabilityId],
-    states: &[StateKey],
-) -> (String, PermissionSource) {
-    (
-        name.into(),
-        PermissionSource {
-            grant_capabilities: capabilities.to_vec(),
-            grant_states: states.to_vec(),
-            ..Default::default()
-        },
-    )
-}
-
 fn speed(speed_multiplier: f32) -> MovementModifiers {
     MovementModifiers {
         speed_multiplier,
@@ -231,6 +242,7 @@ fn speed(speed_multiplier: f32) -> MovementModifiers {
 }
 
 /// Callback names that JSON definitions can bind to the same implementations.
+#[cfg(feature = "assets-json")]
 pub(crate) fn demo_actions() -> &'static [(&'static str, RegisteredAction)] {
     &[
         ("movement.idle", movement_idle),

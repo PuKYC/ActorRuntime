@@ -6,24 +6,41 @@ rust-version = "1.95"
 publish = false
 
 [features]
+default = ["assets-json"]
+# JSON manifest and fragment loading. Turn this off for a Rust-only runtime.
+assets-json = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:serde_path_to_error",
+]
 # Instrument only the perf example; use an uninstrumented build for latency.
 perf-alloc = []
 # Opt in to internal cross-Actor dispatch using Bevy's compute task pool.
 parallel-dispatch = ["bevy/multi_threaded", "dep:bumpalo"]
 # Attribute dispatch time to prepare/query/kernel/commit for measurement.
 perf-sections = []
+# Convenience feature for hosts that use the default JSON loader and parallel dispatch.
+full = ["assets-json", "parallel-dispatch"]
 
 [dependencies]
 bevy = { version = "=0.19.0", default-features = false }
 fixedbitset = "0.5"
 plusthree = "=0.1.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_path_to_error = "0.1"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+serde_path_to_error = { version = "0.1", optional = true }
 thiserror = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bumpalo = { version = "3.20", optional = true }
+
+[[example]]
+name = "demo"
+required-features = ["assets-json"]
+
+[[example]]
+name = "perf"
+required-features = ["assets-json"]
 
 # plusthree 0.1.9 compiles on Rust 1.95, but its published manifests declare
 # MSRV 1.98. These local copies change only that metadata (and drop examples,

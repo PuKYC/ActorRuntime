@@ -1,13 +1,24 @@
 //! Scoped cross-actor execution. The caller owns the Bevy borrows before
 //! and after the scope; workers only receive distinct ActorInstance borrows.
 
-use bevy::{ecs::entity::EntityIndexSet, tasks::ComputeTaskPool};
+use bevy::{
+    ecs::{entity::EntityIndexSet, entity_disabling::Disabled, query::Allow},
+    prelude::{Entity, Mut, Query},
+    tasks::ComputeTaskPool,
+};
 use bumpalo::Bump;
 
+use crate::{
+    ActorEffect, ActorRuntime,
+    perf::{self, Sections},
+    timers::{DueTimer, TimerQueue},
+};
+
 use super::{
-    ActorEffect, ActorEffects, ActorInstance, ActorRuntime, Allow, BatchOutput, Disabled, DueTimer,
-    Entity, Mut, Query, Reconciler, Sections, Tick, TimerOp, TimerQueue, TimerSink, Work, perf,
-    run_actor, same_target, take_work,
+    ActorEffects, ActorInstance, Tick,
+    dispatch::{run_actor, same_target, take_work},
+    inbox::Work,
+    reconcile::{BatchOutput, Reconciler, TimerOp, TimerSink},
 };
 
 #[derive(Default)]

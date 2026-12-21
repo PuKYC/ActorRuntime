@@ -1,3 +1,5 @@
+#![cfg(feature = "assets-json")]
+
 use std::{
     fs, io,
     path::PathBuf,

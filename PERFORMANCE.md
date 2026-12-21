@@ -28,7 +28,7 @@
 
 ## 怎么测
 
-[压测程序](<examples/perf.rs>)从 JSON 加载 [15 节点演示图](<assets/demo/manifest.json>)，在无窗口 Bevy World 中生成 Actor，用固定种子打乱收件实体。每个 case 先预热 30 个样本。逻辑 Tick 为 10 ms，直接连续执行 `FixedUpdate`，不按墙钟限速。
+[压测程序](<examples/perf.rs>)从 JSON 加载 [15 节点演示图](<assets/demo/manifest.json>)，因此要求启用 `assets-json`；本文带 `--no-default-features` 的构建命令显式加入该 feature。程序在无窗口 Bevy World 中生成 Actor，用固定种子打乱收件实体。每个 case 先预热 30 个样本。逻辑 Tick 为 10 ms，直接连续执行 `FixedUpdate`，不按墙钟限速。
 
 计时包含消息收集、排序、ECS 查询、状态机、权限协调及 Effect 暂存；不包含资产读取、Actor 生成、生产者写消息、准备／重置负载、外部 Effect 消费、物理、渲染或动画。每个样本校验 Effect 数量，并检查无诊断。延迟与分配分别用不同 Release 二进制测量，避免把计数开销计入延迟。
 
@@ -339,9 +339,9 @@ B_ARGS="--dispatch parallel --workers 3 --min-actors 64" \
 ~~~sh
 mkdir -p target
 bins=$(mktemp -d target/perf-ci.XXXXXX)
-cargo build --locked --release --example perf --no-default-features --features parallel-dispatch
+cargo build --locked --release --example perf --no-default-features --features assets-json,parallel-dispatch
 cp target/release/examples/perf "$bins/latency"
-cargo build --locked --release --example perf --no-default-features --features parallel-dispatch,perf-alloc
+cargo build --locked --release --example perf --no-default-features --features assets-json,parallel-dispatch,perf-alloc
 cp target/release/examples/perf "$bins/allocation"
 python3 scripts/perf_ci.py --candidate-dir "$bins" --output-dir "$bins/results"
 ~~~

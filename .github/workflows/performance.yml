@@ -55,9 +55,16 @@ jobs:
               cargo -V
             } > "$results_dir/$side-build.txt"
 
-            cargo build --locked --release --example perf --no-default-features --features parallel-dispatch
+            # Older PR baselines predate the optional assets-json feature. Keep
+            # them buildable while using the explicit feature on this branch.
+            local features="parallel-dispatch"
+            if grep -Eq '^assets-json[[:space:]]*=' Cargo.toml; then
+              features="assets-json,$features"
+            fi
+
+            cargo build --locked --release --example perf --no-default-features --features "$features"
             install -m 0755 "$CARGO_TARGET_DIR/release/examples/perf" "$bin_dir/latency"
-            cargo build --locked --release --example perf --no-default-features --features parallel-dispatch,perf-alloc
+            cargo build --locked --release --example perf --no-default-features --features "$features,perf-alloc"
             install -m 0755 "$CARGO_TARGET_DIR/release/examples/perf" "$bin_dir/allocation"
           )
 
