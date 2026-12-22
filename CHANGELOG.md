@@ -2,6 +2,11 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.3.3 — Settlement Scan Cleanup (crate `0.1.0`)
+
+- `AttributeSet::recalculate()` 不再在 dirty 路径克隆 `FixedBitSet`：使用实例内可复用的 scratch 位集承载待结算快照，结算 `Stat` 时把资源依赖写入 `dirty`，再把剩余 `Resource` 一次性移入 scratch 遍历，移除 Resource 阶段逐个重建 `ones()` 的重复扫描；清洁路径仍立即返回。
+- `try_consume()` 文档明确其动态上限取当前已结算的 `max_attribute`：若同一 Tick 待结算的上限降低需要立即影响可支付性，应先调用 `recalculate()`。新增同 Tick 上限降低、待结算溢出池截断与扣除边界测试。
+
 ## v2.3.2 — Settlement Semantics & Data-layer Performance (crate `0.1.0`)
 
 - 属性结算改为两阶段：先按属性 ID 遍历并结算所有 dirty `Stat`，再结算所有 dirty `Resource`，包括 Stat 结算过程中新标记的资源依赖。每个阶段只遍历一次 dirty 位，不再每结算一个属性就从头重建 `ones()` 搜索；无 dirty 时仍为立即返回的清洁快速路径。

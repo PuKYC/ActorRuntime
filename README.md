@@ -4,7 +4,7 @@
 
 ## 运行
 
-当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.3.2（Gameplay Data Foundation 性能与结算语义版）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
+当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.3.3（Gameplay Data Foundation 结算扫描清理版）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
 
 使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
@@ -83,12 +83,12 @@ app.add_plugins(ActorRuntimePlugin)
 - 零时长阶段不会创建定时器，会在同一宏步内立即推进；阶段推进仍按发生顺序发出 `ActionPhaseChanged`，若随后直接完成也会在同一 Tick 发出 `ActionStopped`。进入 `Executing` 时发出一次 `ActionExecuted`，准备阶段被中断的技能不会发出执行通知。
 - 阶段推进与完成使用私有内核事件 `AbilityPhase` / `AbilityFinish` 和内部命名定时器；`ActorEvent` 不提供对应变体，也不能通过 `custom_event` 或 `Custom` 事件伪造。死亡、卸载或回退会取消技能计时器并清理动作意图。
 
-## Gameplay Data Foundation（v2.3.2）
+## Gameplay Data Foundation（v2.3.3）
 
 `attributes` 与 `tags` 是两个独立可选的数据模块，不侵入状态机内核，也不强制每个 Actor 挂载组件。二者在构建阶段解析名称并完成引用校验，运行时只使用强类型 ID。
 
 - **Gameplay Tags**：`TagRegistry` 在构建期自动补全点分层级（`Damage.Magic.Fire` 会注册 `Damage` 与 `Damage.Magic`）。`TagSet` 区分显式标签与继承标签，维护每个来源的贡献计数：两个来源授予同一标签时，移除其中一个来源不会撤销标签；只有最后一个来源移除后标签才消失。授予与撤销直接借用注册表祖先切片，不产生临时列表分配。查询通过预编译的 `TagQuery` 完成。
-- **Attributes**：`AttributeRegistry` 区分 `Stat` 与 `Resource`。`Stat` 使用固定修饰器管线 `Base → Add → AddPercent → Multiply → Override → Clamp`，修饰器按 `(priority, SourceToken)` 稳定排序，同优先级 Override 由较大的来源 token 胜出；`Resource` 只作为资源池，通过 `consume` / `restore`、上下限与动态 `max_attribute`（必须引用 Stat）结算，不接受修饰器（`apply_modifier` 返回 `AttributeError::NotStat`），需要用 `MaxHealth` 这类 Stat 影响上限。非有限值被拒绝，溢出饱和到有限 `f32`。同一来源对同一属性的重复设置会覆盖，`remove_source` 幂等；后续 Effect 若需同一逻辑来源对同一属性施加多个修饰器，应为每个修饰器分配独立子来源并分别撤销。`recalculate()` 无脏位时立即返回，有更新时分两阶段先结算 dirty `Stat` 再结算 dirty `Resource`，每个阶段只遍历一次 dirty 位；上限降低时截断资源，之后提高上限不会自动补回。资源 `consume` / `restore` 是延迟批量修改，同一结算周期内的增减合并后在 `recalculate()` 统一截断一次；需要有序即时截断时应在操作之间结算，技能消耗判定应使用原子的 `try_consume`（不足时返回 `AttributeError::InsufficientResource` 且不修改状态）。
+- **Attributes**：`AttributeRegistry` 区分 `Stat` 与 `Resource`。`Stat` 使用固定修饰器管线 `Base → Add → AddPercent → Multiply → Override → Clamp`，修饰器按 `(priority, SourceToken)` 稳定排序，同优先级 Override 由较大的来源 token 胜出；`Resource` 只作为资源池，通过 `consume` / `restore`、上下限与动态 `max_attribute`（必须引用 Stat）结算，不接受修饰器（`apply_modifier` 返回 `AttributeError::NotStat`），需要用 `MaxHealth` 这类 Stat 影响上限。非有限值被拒绝，溢出饱和到有限 `f32`。同一来源对同一属性的重复设置会覆盖，`remove_source` 幂等；后续 Effect 若需同一逻辑来源对同一属性施加多个修饰器，应为每个修饰器分配独立子来源并分别撤销。`recalculate()` 无脏位时立即返回，有更新时分两阶段用可复用 scratch 位集先结算 dirty `Stat` 再结算 dirty `Resource`，不克隆 dirty 位集且每个阶段只遍历一次 dirty 位；上限降低时截断资源，之后提高上限不会自动补回。资源 `consume` / `restore` 是延迟批量修改，同一结算周期内的增减合并后在 `recalculate()` 统一截断一次；需要有序即时截断时应在操作之间结算，技能消耗判定应使用原子的 `try_consume`（不足时返回 `AttributeError::InsufficientResource` 且不修改状态；动态上限取当前已结算值，若同一 Tick 的待结算上限变更需立即参与判定，应先 `recalculate()`）。
 - **Bevy 集成**：`AttributePlugin` 在 `ActorSet::PostEffects` 结算发生变更的脏组件并输出合并后的 `AttributeChanged` 消息；`TagPlugin` 提供标签模块入口。`ActorRuntime` 可携带两份注册表，也可把 `AttributeRegistry` / `TagRegistry` 单独作为只读 Resource 使用。纯数据 API 不依赖 Bevy 调度即可独立运行。
 - **JSON 与示例**：manifest 支持 `attribute_files` / `tag_files`，对应 [attributes.json](<assets/demo/attributes.json>) 与 [tags.json](<assets/demo/tags.json>)；也可用 `load_attribute_registry` / `load_tag_registry` 单独加载。综合验收示例见 [gameplay_data.rs](<examples/gameplay_data.rs>)（装备攻击、加速、双来源冰冻、逐个解除、卸下装备），覆盖属性、标签、权限与生命周期协作；万实体属性与标签专项压测见 [data_perf.rs](<examples/data_perf.rs>)，结果见 [PERFORMANCE.md](<PERFORMANCE.md>)。
 

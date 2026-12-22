@@ -40,6 +40,9 @@ pub struct AttributeSet {
     values: Vec<AttributeValue>,
     modifiers: Vec<AttributeModifier>,
     dirty: FixedBitSet,
+    /// Reusable snapshot used while settling dirty bits so `self.dirty` can
+    /// receive resource dependents without cloning per settlement.
+    dirty_scratch: FixedBitSet,
 }
 
 fn modifier_order(modifier: &AttributeModifier) -> (u32, i16, u64) {
@@ -64,6 +67,7 @@ impl AttributeSet {
             values,
             modifiers: Vec::new(),
             dirty: FixedBitSet::with_capacity(len),
+            dirty_scratch: FixedBitSet::with_capacity(len),
         };
         for index in 0..len {
             set.dirty.insert(index);
@@ -195,6 +199,11 @@ impl AttributeSet {
     /// [`AttributeError::InsufficientResource`] is returned. Non-resource
     /// attributes and negative/non-finite amounts are rejected as in
     /// [`consume`](Self::consume).
+    ///
+    /// Because the cap is the current settled value, call
+    /// [`recalculate`](Self::recalculate) first when a pending
+    /// `max_attribute` change should affect whether this consumption is
+    /// affordable.
     pub fn try_consume(
         &mut self,
         attribute: AttributeId,
@@ -294,45 +303,50 @@ impl AttributeSet {
     /// Settlement is two-phase: dirty `Stat` attributes settle first, then
     /// dirty `Resource` attributes settle against the updated stat caps.
     /// Dependents marked dirty while settling a stat are handled in the same
-    /// call, and each phase visits its dirty bits once in ascending attribute
-    /// order without rescanning from the start after every attribute.
+    /// call, and each phase visits its dirty bits once with a reusable scratch
+    /// bitset, without cloning dirty state or rescanning after every attribute.
     pub fn recalculate(&mut self) -> Vec<AttributeChange> {
         let mut changes = Vec::new();
         if self.dirty.is_clear() {
             return changes;
         }
 
-        // Phase 1: Stats. Snapshot the dirty bits so settlement can mutate
-        // `self.dirty` (removing settled bits and marking resource dependents).
-        let pending_stats = self.dirty.clone();
-        for index in pending_stats.ones() {
-            if !self.dirty.contains(index) {
-                continue;
-            }
+        // Phase 1: Stats. Move dirty bits to the reusable scratch set so
+        // settlement can mark resource dependents in `self.dirty` while stats
+        // settle. Deferred resources are copied into `self.dirty`.
+        let mut pending = std::mem::take(&mut self.dirty_scratch);
+        std::mem::swap(&mut self.dirty, &mut pending);
+        self.dirty.clear();
+        for index in pending.ones() {
             let Some(definition) = self.registry.definition_at(index).copied() else {
-                self.dirty.remove(index);
                 continue;
             };
-            if definition.kind != AttributeKind::Stat {
-                continue;
-            }
-            self.settle_stat(index, definition, &mut changes);
-        }
-
-        // Phase 2: Resources. Only resources may depend on stats, so no new
-        // stats can become dirty here; settle every remaining dirty bit once.
-        while let Some(index) = self.dirty.ones().next() {
-            let Some(definition) = self.registry.definition_at(index).copied() else {
-                self.dirty.remove(index);
-                continue;
-            };
-            if definition.kind != AttributeKind::Resource {
-                // Defensive: a stat dirtied after phase 1 settles on its own.
+            if definition.kind == AttributeKind::Stat {
                 self.settle_stat(index, definition, &mut changes);
-                continue;
+            } else {
+                self.dirty.insert(index);
             }
-            self.settle_resource(index, definition, &mut changes);
         }
+        pending.clear();
+
+        // Phase 2: Resources. Only resources may depend on stats, so settling
+        // them cannot mark new bits dirty; the outer loop is defensive in case
+        // that invariant changes.
+        while !self.dirty.is_clear() {
+            std::mem::swap(&mut self.dirty, &mut pending);
+            for index in pending.ones() {
+                let Some(definition) = self.registry.definition_at(index).copied() else {
+                    continue;
+                };
+                if definition.kind == AttributeKind::Resource {
+                    self.settle_resource(index, definition, &mut changes);
+                } else {
+                    self.settle_stat(index, definition, &mut changes);
+                }
+            }
+            pending.clear();
+        }
+        self.dirty_scratch = pending;
         changes
     }
 

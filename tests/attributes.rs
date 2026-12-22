@@ -754,6 +754,60 @@ fn try_consume_is_atomic_and_checks_pending_clamped_pool() {
 }
 
 #[test]
+fn try_consume_uses_settled_cap_before_same_tick_cap_change() {
+    let registry = demo_registry();
+    let (max_health, health, _, _) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+
+    // A pending cap debuff is not visible to try_consume until settlement;
+    // pending overflow is clamped against the old settled cap of 100 first,
+    // so 80 can be paid from the 100 available and settlement then clamps the
+    // remaining 20 under the new cap of 50.
+    set.restore(health, 50.0).unwrap();
+    set.apply_modifier(AttributeModifier::new(
+        SourceToken(1),
+        max_health,
+        ModifierOp::Add(-50.0),
+    ))
+    .unwrap();
+    assert_eq!(set.base(health), 150.0);
+    set.try_consume(health, 80.0).unwrap();
+    assert_eq!(set.base(health), 20.0);
+    let changes = set.recalculate();
+    assert_eq!(
+        changes,
+        vec![
+            AttributeChange {
+                attribute: max_health,
+                previous: 100.0,
+                current: 50.0,
+            },
+            AttributeChange {
+                attribute: health,
+                previous: 100.0,
+                current: 20.0,
+            },
+        ]
+    );
+    assert_eq!(set.get(max_health), 50.0);
+    assert_eq!(set.get(health), 20.0);
+    assert_eq!(set.base(health), 20.0);
+
+    // After settling the new cap, affordability is checked atomically against
+    // it and a failed attempt leaves the pool untouched.
+    assert_eq!(
+        set.try_consume(health, 21.0),
+        Err(AttributeError::InsufficientResource(health))
+    );
+    assert_eq!(set.base(health), 20.0);
+    assert_eq!(set.get(health), 20.0);
+    assert!(!set.is_dirty());
+    set.try_consume(health, 20.0).unwrap();
+    set.recalculate();
+    assert_eq!(set.get(health), 0.0);
+}
+
+#[test]
 fn settlement_visits_stats_before_resources_even_when_resource_id_comes_first() {
     let registry = AttributeRegistry::builder()
         .attribute(
