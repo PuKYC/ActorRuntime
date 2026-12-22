@@ -8,6 +8,8 @@ pub mod attributes;
 mod builder;
 mod core;
 mod dispatcher;
+#[cfg(feature = "effects")]
+pub mod effects;
 mod perf;
 mod permissions;
 pub mod prelude;
@@ -44,6 +46,15 @@ pub use dispatcher::{
     ActorDispatchMode, ActorEffects, ActorInstance, ActorMessage, ActorOrder, ActorProducer,
     ActorRuntimePlugin, ActorSet, CapabilityMessage, CapabilityUpdate, ExtensionIdAllocator,
     RuntimeSettings, SpawnError, spawn_actor,
+};
+#[cfg(feature = "effects")]
+pub use effects::{
+    ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectBuildError, EffectCleanup,
+    EffectCommand, EffectDeadline, EffectDefinition, EffectDefinitionBuilder, EffectError,
+    EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId, EffectModifier,
+    EffectPermissions, EffectPlugin, EffectRegistry, EffectRegistryBuilder, EffectRequest,
+    EffectRequirements, EffectSchedule, EffectsPlugin, PeriodPolicy, RemovalPolicy, RemovalReason,
+    StackScope, StackingPolicy,
 };
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};

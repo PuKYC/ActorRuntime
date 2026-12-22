@@ -17,6 +17,8 @@ assets-json = [
 attributes = []
 # Optional Gameplay Tags data foundation module.
 tags = []
+# Optional Gameplay Effect System coordinating attributes, tags, and permissions.
+effects = ["attributes", "tags"]
 # Instrument only the perf example; use an uninstrumented build for latency.
 perf-alloc = []
 # Opt in to internal cross-Actor dispatch using Bevy's compute task pool.
@@ -24,7 +26,7 @@ parallel-dispatch = ["bevy/multi_threaded", "dep:bumpalo"]
 # Attribute dispatch time to prepare/query/kernel/commit for measurement.
 perf-sections = []
 # Convenience feature for hosts that use the default JSON loader and parallel dispatch.
-full = ["assets-json", "parallel-dispatch", "attributes", "tags"]
+full = ["assets-json", "parallel-dispatch", "attributes", "tags", "effects"]
 
 [dependencies]
 bevy = { version = "=0.19.0", default-features = false }
@@ -48,7 +50,11 @@ required-features = ["assets-json"]
 
 [[example]]
 name = "gameplay_data"
-required-features = ["assets-json", "attributes", "tags"]
+required-features = ["assets-json", "attributes", "tags", "effects"]
+
+[[example]]
+name = "effect_perf"
+required-features = ["assets-json", "attributes", "tags", "effects"]
 
 [[example]]
 name = "data_perf"

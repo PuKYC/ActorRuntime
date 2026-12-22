@@ -2,6 +2,45 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.4.5 — JSON, Acceptance & Effect Performance (crate `0.1.0`)
+
+- manifest 新增 `effect_files`：模块 `src/assets/mod.rs` 解析效果定义并将属性、标签、能力、状态与权限名称在加载阶段解析为强类型 ID；时长/周期支持 Tick 与毫秒（向上取整且拒绝零），`stacking`、`scope`、`modifiers`、`executions`、`granted_tags`、`effect_tags`、`requirements`、`permissions` 与 `cleanup` 均带校验和路径化错误。
+- 新增演示数据 `assets/demo/effects.json` 与 `assets/demo/effect_tags.json`（`freeze`、`poison`、`flame_sword`）；[examples/gameplay_data.rs](examples/gameplay_data.rs) 改为纯 JSON 效果驱动的完整验收场景：双来源冰冻与单元解除、毒叠加/净化、自然到期、装备卸下恢复与已造成伤害保留，不包含专用 Rust 效果系统。
+- 扩展 [tests/effects.rs](tests/effects.rs)：JSON 验收、独立来源、同属性多修饰器、周期半开区间、刷新代次与旧截止忽略、叠层上限/作用域/刷新、层级净化、到期与移除同 Tick、死亡与施加者清理策略、目标 despawn、单 Tick 控制权限延迟移除、原子拒绝、构建校验、随机动作参考模型差分及串/并行分发一致性测试。
+- 新增 [examples/effect_perf.rs](examples/effect_perf.rs) 基准，覆盖 baseline、permanent_gear、buffs、poison、same_tick_expirations、high_frequency_refresh 与 mixed_combat，报告 P50/P95/P99、每 Tick 分配次数/字节、活跃效果/来源/存储、待处理与惰性过期截止数量；基线与优化结果见 [PERFORMANCE.md](PERFORMANCE.md)。
+- 热路径优化：移除 `AttributeSet::remove_source` 中每次调用的 `FixedBitSet` 临时分配；`EffectPlugin` 清理、截止处理、刷新、叠层匹配与移除路径不再克隆 `ActiveEffect`/定义/整份实例集合，减少热路径 `Vec` 分配，单执行与校验增加无克隆快速路径，并只为早于到期的周期安排截止项。v2.4 baseline 与优化后采样均记录在 `PERFORMANCE.md`。
+
+## v2.4.4 — Filtering, Dispel & Lifecycle Cleanup (crate `0.1.0`)
+
+- 增加 `EffectRequirements`（`required_tags` / `blocked_tags`）在应用时过滤与免疫；不满足时以 `Rejected(RequirementsNotMet)` 原子拒绝。
+- `Dispel { query }` 使用 `effect_tags` 做层级匹配（命中效果标签或其祖先标签即可净化），`Clear` 移除全部活跃效果；`effect_tags` 与 `granted_tags` 分离，前者用于识别/净化，后者通过主 `SourceToken` 授予目标标签。
+- 统一清理路径覆盖自然到期、手动移除、净化、替换、目标死亡、施加者丢失与目标 despawn；`EffectCleanup { on_death, on_instigator_lost }` 可按效果配置 `Remove` / `Keep`（默认 `Remove`），分别产生 `TargetDied` / `InstigatorLost` 原因；`ActiveEffects` 丢弃钩子清理调度与延迟权限。
+
+## v2.4.3 — Stacking (crate `0.1.0`)
+
+- 实现 `StackingPolicy::{Independent, Refresh, Replace, Stack { max_stacks, refresh_duration }}` 与 `StackScope::{ByTarget, ByInstigator}`。
+- Refresh 仅刷新到期并保持周期节奏；Replace 先移除匹配实例再应用；Stack 按上限封顶，`Add`/`AddPercent` 按层数线性缩放、`Multiply` 按层数次幂、`Override` 不缩放，标签与权限只贡献一次。
+- 叠层变化原地更新每个修饰器子来源，避免重复标签/权限并保持 Override 排序稳定；发出 `Refreshed` / `StackChanged` / `Removed(Replaced)` 事件。
+
+## v2.4.2 — Periodic Execution, Deadlines & Generations (crate `0.1.0`)
+
+- 实现 `PeriodPolicy` 与 `EffectSchedule` 截止队列（按 Tick 分桶，`Expire` 先于 `Period`，按 `(target, instance)` 稳定排序）；半开区间 `[start_tick, expire_tick)`，到期 Tick 不执行周期。
+- 每次刷新/替换递增实例代次，截止项携带代次并在处理前校验；旧截止项惰性忽略，仅在早于到期时调度下一周期；`Period` 执行 `EffectExecution::{Consume, Restore}` 并只在存续期间更新 `next_period_tick`。
+- 明确同 Tick 确定性顺序：生命周期清理 → 自然到期 → 周期执行 → 有序请求 → 贡献更新 → 属性结算；新增 `EffectEventKind::{PeriodExecuted, Refreshed, ...}`。
+
+## v2.4.1 — Source Tokens, Modifiers, Tags & Permissions (crate `0.1.0`)
+
+- 每个活跃效果使用主 `SourceToken`（标签与权限）及每条修饰器独立的子 `SourceToken`（由 `ExtensionIdAllocator::allocate_source_token_allocator()` 分配的命名空间生成），移除或刷新单个效果不会撤销其他来源的贡献。
+- `EffectModifier` 复用属性模块 `ModifierOp` 管线并保持 `(priority, source)` 顺序稳定；修饰器为可逆持续贡献，`Execution` 为不可回滚的永久变化。
+- 标签与权限接入核心消息：`granted_tags` 通过 `TagSet` 主来源授予；`EffectPermissions` 生成权限来源并在下一 Tick `Dispatch` 生效；在 `PreCollect` 到期且 `now <= start_tick + 1` 的控制效果延迟权限移除到本 Tick `ApplyEffects`，保证至少一次受限分派。
+
+## v2.4.0 — Gameplay Effect Registry & Core Lifecycle (crate `0.1.0`)
+
+- 新增可选 feature `effects = ["attributes", "tags"]`，包含在 `full` 中但不进入 `default`；新增 `src/effects/{id,definition,builder,registry,instance,active,request,execution,stacking,scheduler,plugin,error}.rs` 模块与根/prelude 导出。
+- 引入 `EffectId`、`EffectInstanceId`、`EffectDefinition`、`EffectRegistry` / Builder、`ActiveEffect` / `ActiveEffects`、`DurationPolicy::{Instant, Duration { ticks }, Infinite}`、`EffectModifier`、`EffectExecution`、`StackingPolicy`、`StackScope`、`EffectRequest` / `EffectCommand::{Apply, Remove, Dispel, Clear}`、`EffectEvent` / `EffectEventKind`、`EffectError` 等类型。
+- `EffectPlugin` 接入 `ActorSet::PreCollect` / `ApplyEffects`，自动补装 `AttributePlugin` / `TagPlugin`、登记消息与调度资源并预留来源命名空间；`ActorBuilder::effects(..)` 与 `ActorRuntime::effect_registry()` / `effect_id(..)` 支持运行期访问。
+- 构建期校验与原子应用/移除、幂等 `Remove`、未知 ID 与缺失组件拒绝；`Instant` 单次执行且不创建持久实例；`ActiveEffects` 组件与现有 `ActorEffects` 结果视图保持独立。
+
 ## v2.3.3 — Settlement Scan Cleanup (crate `0.1.0`)
 
 - `AttributeSet::recalculate()` 不再在 dirty 路径克隆 `FixedBitSet`：使用实例内可复用的 scratch 位集承载待结算快照，结算 `Stat` 时把资源依赖写入 `dirty`，再把剩余 `Resource` 一次性移入 scratch 遍历，移除 Resource 阶段逐个重建 `ones()` 的重复扫描；清洁路径仍立即返回。

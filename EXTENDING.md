@@ -47,13 +47,13 @@
 
 ## 标识符与序号分配规范
 
-扩展需要区分三类标识符；本版本只引入前两类，`EffectInstanceId` 留到 Effect 模块真正实现时再设计：
+扩展需要区分三类标识符：`EffectInstanceId` 由 v2.4 的 `EffectPlugin` 分配并在运行期唯一标识一个活跃效果实例：
 
 | 标识符 | 分配时机 | 用途 |
 | --- | --- | --- |
 | Producer ID（经 `ActorProducer` 维护序号） | App 初始化 | 消息生产者；决定同一目标、同一消息类型的处理顺序 |
 | `SourceToken` | 宿主静态设置，或插件运行时动态分配 | 一个活跃权限来源实例（Buff、装备、技能限制等） |
-| `EffectInstanceId`（后续） | 运行时 | 未来的持久 Effect 实例 |
+| `EffectInstanceId` | 运行时（`EffectPlugin`） | Gameplay Effect 持久实例；全局单调、永不复用 |
 
 - `ActorOrder::producer` 按**逻辑生产者**分配，一经分配保持稳定。每个生产者持有自己的 `ActorProducer`，用 `next_order()` 生成单调递增的 `sequence`，不要手工拼接相同序号；同一 Tick 内每个目标、每种消息类型的 `(producer, sequence)` 必须唯一，重复键的一组消息会全部拒绝：
 
@@ -239,7 +239,7 @@ app.add_plugins(ActionCounterPlugin);
 - `parallel_tasks()`：本 Tick 提交给计算池的任务块数。
 - `pending_timers(entity)`：该 Actor 尚未到期的定时器数量。
 
-Effect 模块可以在 `ApplyEffects` 中消费这些结果，在 `PostEffects` 中做二次结算。若扩展产生新的持续效果，用自己的组件保存状态，并在 `PreCollect` 推进它；不要依赖 `ActorEffects` 跨 Tick 保留数据。
+Effect 模块可以在 `ApplyEffects` 中消费这些结果，在 `PostEffects` 中做二次结算。若扩展产生新的持续效果，用自己的组件保存状态，并在 `PreCollect` 推进它；不要依赖 `ActorEffects` 跨 Tick 保留数据。v2.4 的通用持续效果请使用下文 `EffectPlugin` / `EffectRequest` / `EffectEvent`；`EffectEvent` 是独立消息，不要与 `ActorEffects` 混淆。
 
 ### Tags
 
@@ -311,10 +311,15 @@ assert_eq!(runtime.state_count(), 6);
 
 ```toml
 [features]
-default = ["assets-json"]
+default = ["assets-json", "attributes", "tags"]
 assets-json = ["dep:serde", "dep:serde_json", "dep:serde_path_to_error"]
+attributes = []
+tags = []
+effects = ["attributes", "tags"]
+perf-alloc = []
 parallel-dispatch = ["bevy/multi_threaded", "dep:bumpalo"]
-full = ["assets-json", "parallel-dispatch"]
+perf-sections = []
+full = ["assets-json", "parallel-dispatch", "attributes", "tags", "effects"]
 ```
 
 常用组合：
@@ -332,6 +337,9 @@ cargo test --locked --features parallel-dispatch
 # 无 JSON + 并行
 cargo test --locked --no-default-features --features parallel-dispatch
 
+# 仅启用属性/标签/效果模块（无 JSON、无并行）
+cargo test --locked --no-default-features --features effects
+
 # 全部可选功能
 cargo test --locked --all-features
 
@@ -339,9 +347,9 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`、`parallel-dispatch`、`--no-default-features --features parallel-dispatch` 和 `--all-features` 五组组合，并在每组上运行测试与 Clippy；另有文档 job 运行 `cargo test --locked --doc`、`cargo doc --locked --no-deps --all-features`（警告视为错误）和可运行扩展示例，以及固定 Rust 1.95.0 的最低 Rust 版本检查。
+CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`、`parallel-dispatch`、`--no-default-features --features parallel-dispatch`、`--no-default-features --features effects` 和 `--all-features` 六组组合，并在每组上运行测试与 Clippy；另有文档 job 运行 `cargo test --locked --doc`、`cargo doc --locked --no-deps --all-features`（警告视为错误）和可运行扩展示例，以及固定 Rust 1.95.0 的最低 Rust 版本检查。
 
-`demo` 和 `perf` 示例依赖 `assets-json`，因此分别声明了 `required-features = ["assets-json"]`。`custom_plugin`、`freeze_plugin` 和 `tests/builder.rs` 不依赖 JSON，可在 `--no-default-features` 下运行。`freeze_plugin` 是验收样例：只使用公开 API、Bevy Plugin 和本指南实现一个具有持续时间、权限限制和自动解除功能的冰冻插件；[`tests/composition.rs`](tests/composition.rs) 验证它在串行与并行分发下结果一致。测试还包括随机事件序列不变量与串并行差分（[`tests/randomized.rs`](tests/randomized.rs)）以及 Builder/JSON 全量差分（[`tests/parity.rs`](tests/parity.rs)）。
+`demo` 和 `perf` 示例依赖 `assets-json`，因此分别声明了 `required-features = ["assets-json"]`；`gameplay_data` 与 `effect_perf` 声明 `required-features = ["assets-json", "attributes", "tags", "effects"]`；`data_perf` 声明 `["attributes", "tags"]`。`custom_plugin`、`freeze_plugin` 和 `tests/builder.rs` 不依赖 JSON，可在 `--no-default-features` 下运行。`freeze_plugin` 是验收样例：只使用公开 API、Bevy Plugin 和本指南实现一个具有持续时间、权限限制和自动解除功能的冰冻插件；[`tests/composition.rs`](tests/composition.rs) 验证它在串行与并行分发下结果一致。测试还包括随机事件序列不变量与串并行差分（[`tests/randomized.rs`](tests/randomized.rs)）以及 Builder/JSON 全量差分（[`tests/parity.rs`](tests/parity.rs)）。
 
 ## 扩展时必须保持的不变量
 
@@ -360,3 +368,33 @@ CI 在 `.github/workflows/ci.yml` 中覆盖 `default`、`--no-default-features`�
 - `TagRegistry` / `TagSet`：点分名称自动注册父级；`TagSet::has` 包含祖先，`has_exact` 只检查显式标签。`grant(SourceToken, TagId)` 按来源计数，重复授予幂等，`remove_source` 撤销该来源全部标签，其他来源仍可保持标签存在；授予/撤销直接借用注册表祖先切片，不分配临时列表。`TagQuery` 用于 `has_any` / `has_all` / `has_none`。`TagSet` 当前使用两份位集和两份稠密 `u32` 计数数组实现快速查询与多来源计数；1,024 标签时每实体约 8,576 B 堆占用（含结构开销），实际压测见 [PERFORMANCE.md](PERFORMANCE.md)。
 - `AttributeRegistry` / `AttributeSet`：修改基值、修饰器或资源消耗只标记 dirty；在 `PostEffects`（或手动 `recalculate()`）结算。`Stat` 按 `Base → Add → AddPercent → Multiply → Override → Clamp` 计算，修饰器按 `(priority, SourceToken)` 升序稳定累加，最后一个 Override 胜出；`Resource` 只作为资源池处理 `base` / `consume` / `restore` 与上下限，不接受修饰器（对资源调用 `apply_modifier` 返回 `AttributeError::NotStat`，需要百分比/乘法效果时请修饰 `MaxHealth` 等 Stat）。`(source, attribute)` 在 `AttributeSet` 中唯一：一个来源可以修饰多个属性，但同一属性只保留一个修饰器，重复设置会覆盖；Effect 层需要同来源对同一属性施加多个修饰器时，应为每个修饰器分配独立子来源 token 并在失效时分别 `remove_source`。资源引用 `max_attribute`（必须为 Stat）作为动态上限；上限降低时当前值与 `base` 被截断，之后提高上限不会自动补回。`consume` / `restore` 是延迟批量修改：同一结算周期内的增减在待结算 `base` 上合并，`recalculate()` 时统一截断一次；需要有序即时截断时应在操作间调用 `recalculate()`。技能消耗判定使用 `try_consume`：先按当前已结算的 `max_attribute` 截断待结算池，再检查扣除后不低于下界（显式 `min`，否则 `0`），成功时才写入 `base` 并标记 dirty，不足时返回 `AttributeError::InsufficientResource` 且不改变状态；若同一 Tick 还有待结算的上限变更且希望立即参与可支付性判断，应先调用 `recalculate()`。`recalculate()` 清洁时立即返回（无分配），有更新时分两阶段用可复用 scratch 位集先结算 dirty `Stat` 再结算 dirty `Resource`，不克隆 dirty 位集且每个阶段只遍历一次 dirty 位；`AttributePlugin` 只处理发生变更的组件，`AttributeChanged` 对一次结算中每个发生变化的属性只发送一次。
 - `ActorRuntime` 暴露 `attribute_registry()`、`attribute_id()`、`tag_registry()`、`tag_id()`；`ActorBuilder::attributes(..)` / `tags(..)` 与 JSON manifest 的 `attribute_files` / `tag_files` 走同一构建校验。`AttributePlugin` 安装结算系统，`TagPlugin` 仅暴露注册表 Resource（标签操作本身是即时的，不需要系统调度）。
+
+
+## Gameplay Effect System（v2.4）
+
+`effects = ["attributes", "tags"]` 提供数据驱动的持续效果子系统，不进入 `default`、包含在 `full` 中。源码位于 `src/effects/`：`id`（`EffectId` / `EffectInstanceId`）、`definition`、`builder`、`registry`、`instance`、`active`、`request`、`execution`、`stacking`、`scheduler`、`plugin`、`error`，公共类型同时从 `actor_runtime::effects`、crate 根与 `prelude`（feature 开启时）导出。
+
+### 定义、注册与构建校验
+
+- 构建途径：`EffectRegistry::builder(attribute_registry, tag_registry)` / `EffectDefinitionBuilder`，或 `ActorBuilder::effects(registry)` 挂到 `ActorRuntime`，或 JSON manifest 的 `effect_files`。`EffectPlugin` 优先使用 World 中已有的 `EffectRegistry` 资源，否则使用 `ActorRuntime` 携带的注册表（没有则插入空注册表）；若缺少 `AttributePlugin` / `TagPlugin` 会自动补装，并登记 `EffectRequest` / `EffectEvent` 消息、调度资源及自己的 `SourceTokenAllocator` / 权限 producer。宿主仍需安装 `ActorRuntimePlugin`。
+- `EffectDefinition`：`duration: DurationPolicy::{Instant, Duration { ticks }, Infinite}`、可选 `period: PeriodPolicy { ticks, execute_on_apply }`、`stacking: StackingPolicy`、`scope: StackScope`（默认 `ByTarget`）、`modifiers`、`executions`、`granted_tags`、`effect_tags`、`requirements`、`permissions`、`cleanup`。`EffectModifier { attribute, operation: ModifierOp, priority }` 直接接入属性模块的 `Stat` 管线；`EffectExecution::{Consume { attribute, amount }, Restore { attribute, amount }}` 操作 `Resource`。
+- 构建/加载期即校验，失败返回 `EffectBuildError`：ID 非空且唯一；时长为正；`Instant` 不允许周期、持久修饰器、`granted_tags` 或有效权限；`Stack` 的 `max_stacks > 0`；Modifier 只能引用已存在的 `Stat` 且操作数有限；Execution 只能引用已存在的 `Resource` 且 amount 有限非负；引用的标签必须存在；权限中的速度倍率必须有限且在 `0..=8`。JSON 中的名称在构建阶段解析为 typed ID，运行时只保存 ID 与实体。
+- JSON `effect_files` 复用 manifest 的 `schema_version: 1`，每个文件可包含 `effects` 数组。时长写作 `"instant"`、`"infinite"` 或 `{ "ticks": N }` / `{ "ms": N }`；毫秒按 `ceil(ms / fixed_timestep)` 转为非零 Tick，换算使用 `RuntimeSettings::default()` 的固定步长（在加载阶段完成，不随后续 App 内自定义步长变化）。周期写作 `{ "ticks": N, "execute_on_apply": false }`（`ms` 同理，`execute_on_apply` 默认 `false`）。`stacking` 可为字符串 `"independent" | "refresh" | "replace"`，或 `{ "type": "stack", "max_stacks": N, "refresh_duration": true, "scope": "by_instigator" }`；`scope` 也可写在效果顶层。修饰器为 `{ "attribute": "...", "operation": "add|add_percent|multiply|override", "value": f32, "priority": 0 }`，执行为 `{ "operation": "consume|restore", "attribute": "...", "amount": f32 }`。`granted_tags` / `effect_tags`、`requirements.required_tags` / `blocked_tags`、`permissions`（`grant_states` / `block_states` / `grant_capabilities` / `block_capabilities` / `deny` 名称列表及 `speed_multiplier` / `movement_locked` / `modifiers`）与 `cleanup.on_death` / `on_instigator_lost`（`Remove` 或 `Keep`，默认 `Remove`）都在加载期解析；未知字段、重复字段或未知名称会带上 JSON 路径报错。
+- 公共运行态：`ActiveEffects` 组件保存 `ActiveEffect` 列表（实例 ID、定义 ID、施加者、`start_tick`、`expire_tick`、`next_period_tick`、`stacks`、代次、主来源与每个修饰器的子来源）；`EffectSchedule` 保存按 Tick 分桶的 `EffectDeadline`；`EffectInstanceCounter` 全局单调分配实例 ID，溢出返回 `EffectError::TickOverflow`。
+
+### 运行语义与确定性
+
+- 请求与事件：宿主写 `EffectRequest { target, order: ActorOrder, command }`。`EffectCommand::{Apply { effect, instigator }, Remove { instance }, Dispel { query }, Clear }`；`EffectEvent { target, effect, instance, kind }` 的 kind 包括 `Applied`、`Executed`、`Refreshed`、`StackChanged`、`PeriodExecuted`、`Removed(RemovalReason)` 与 `Rejected(EffectError)`。`EffectEvent` 与核心 `ActorEffects` 是两个不同的消息/结果通道。使用 `ActorProducer` 为每个逻辑生产者生成单调 `ActorOrder`；同一目标同一消息类型的请求按 `(target, ActorOrder)` 排序处理。
+- Tick 顺序：`ActorSet::PreCollect` 中 `pre_collect_effects` 先做生命周期清理，再按 `(tick, kind, target, instance)` 取出到期项（`Expire` 排在 `Period` 前）并检查代次；`ActorSet::ApplyEffects` 中收集并排序请求，先冲刷延迟权限移除，再依次应用命令，最后再次清理生命周期；`AttributePlugin` 在 `ActorSet::PostEffects` 统一结算属性。由此同 Tick 顺序固定为：清理失效 → 自然到期 → 周期执行 → 有序请求 → 贡献更新 → 属性结算。`Apply` 的新效果在同一 Tick 生效，`Instant` 立即执行一次；请求处理结果是下一 Tick 可见的常规 `EffectEvent`。
+- 生命周期与周期：有效区间为 `[start_tick, expire_tick)`；在 `start_tick = N` 应用时长 D 的效果于 `N + D` 的 `PreCollect` 到期，`tick < expire_tick` 才执行周期，到期 Tick 不再执行周期。`PeriodPolicy.execute_on_apply` 为真时在应用/叠层时立即执行一次。`Refresh` 与 `Stack` 的刷新推进代次并重排到期项；旧代次的截止项保留在队列中但被忽略（惰性清理，因此 `EffectSchedule::pending()` 可能包含过期项）。刷新默认不重置周期节奏。
+- 叠加：`Independent` 每次创建独立实例；`Refresh` 找到匹配实例（按 `StackScope` 匹配目标或施加者）仅刷新到期；`Replace` 先以 `Removed(Replaced)` 移除匹配实例再应用新实例；`Stack { max_stacks, refresh_duration }` 达到上限后封顶。`Add` / `AddPercent` 的数值按层数线性缩放，`Multiply` 使用 `powi(stacks)`，`Override` 不缩放；标签与权限只贡献一次。`execute_on_apply` 在每次成功施加/叠层时执行。`Clear` / `Dispel` 与 `Remove` 的清理顺序统一撤销该实例的修饰器子来源、主标签来源与权限来源。
+- 清理解除：修饰器是可逆持续贡献，执行（`Consume` / `Restore`）是已经发生的永久变化，移除效果时不会回滚。`Dispel { query }` 按 `effect_tags` 的层级匹配（查询命中效果标签本身或其祖先标签即净化），以 `Removed(Dispel)` 移除；`Clear` 以 `Cleared` 移除全部。目标 despawn 由 `ActiveEffects` 的丢弃钩子清除调度与延迟权限；目标死亡按 `on_death` 清理（`Removed(TargetDied)`），施加者被 despawn 按 `on_instigator_lost` 清理（`Removed(InstigatorLost)`），未知定义或一致性兜底以 `Removed(Cleanup)` 移除。`Remove` 对不存在的实例幂等，不重复发事件。
+- 权限与单 Tick 控制：有有效权限的效果需要目标带 `ActorInstance`，权限在 `ApplyEffects` 写入 `CapabilityMessage` 并在下一 Tick `Dispatch` 消费。若效果在 `PreCollect` 过期/移除，且 `now <= start_tick + 1`，其权限撤销推迟到本 Tick 的 `ApplyEffects` 冲刷，确保最短一 Tick 的控制效果至少获得一次受限 `Dispatch` 机会；更晚的移除立即发送撤销消息。奖励/禁用状态与能力、移动速度修饰统一由 `EffectPermissions` 生成权限来源。
+- 原子校验与错误：请求先验证目标/施加者实体、目标未被隔离/死亡、所需 `ActorInstance` / `AttributeSet` / `TagSet`、定义存在、`EffectRequirements`（`required_tags` 全有且 `blocked_tags` 全无）、来源 token 余量与执行合法性，再一次性提交；Replace 也先完成新实例预检/来源分配再移除旧实例。失败只产生 `Rejected(EffectError)`，不留下部分修饰器、标签或权限。已存在的相同 `Remove` 安静忽略。
+
+### 示例、测试与性能
+
+- 演示数据：[assets/demo/effects.json](assets/demo/effects.json) 定义 `freeze`（180 Tick、独立、`State.Frozen`、禁止 walk/attack、移速 Override 0、可净化）、`poison`（300 Tick、每 60 Tick Consume 10 Health、按施加者独立叠加到 5 层、`Effect.Debuff.Poison`）与 `flame_sword`（Infinite、两条可逆 Attack 修饰器）；识别标签位于 [assets/demo/effect_tags.json](assets/demo/effect_tags.json)，manifest 通过 `effect_files` 加载。
+- 验收示例 [examples/gameplay_data.rs](examples/gameplay_data.rs)（`cargo run --locked --example gameplay_data --features effects`）：JSON 角色装备火焰剑、被两个敌人冰冻、移除其中一个后仍被另一个阻挡、叠加并净化毒、等待冰冻自然到期、卸下装备恢复可逆数值且保留已造成伤害；没有为冰冻/毒/装备编写专用 Rust 系统。
+- 测试见 [tests/effects.rs](tests/effects.rs)：独立来源、同属性多修饰器、装备卸下恢复、周期与到期边界、刷新后忽略旧截止、叠层上限与作用域、净化过滤、同 Tick 到期与移除、死亡/施加者清理策略、目标 despawn、单 Tick 控制权限保障、原子拒绝、构建校验、JSON 验收、随机参考模型与串/并行差分。
+- 性能示例 [examples/effect_perf.rs](examples/effect_perf.rs)（`cargo run --release --example effect_perf --features effects -- 500 100`）覆盖空载、永久装备、限时 Buff、周期毒、同 Tick 批量到期、高频刷新与混合战斗，报告 P50/P95/P99、每 Tick 分配次数/字节、活跃效果/修饰器来源/存储占用、待处理与惰性过期截止数量；v2.4 基线与优化结果记录在 [PERFORMANCE.md](PERFORMANCE.md)。

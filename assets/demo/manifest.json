@@ -17,6 +17,10 @@
     "attributes.json"
   ],
   "tag_files": [
-    "tags.json"
+    "tags.json",
+    "effect_tags.json"
+  ],
+  "effect_files": [
+    "effects.json"
   ]
 }

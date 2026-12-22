@@ -39,6 +39,8 @@ pub(crate) enum BuildSection {
     Ability,
     Event,
     Archetype,
+    #[cfg(feature = "effects")]
+    Effect,
 }
 
 impl BuildError {
@@ -67,6 +69,8 @@ pub(crate) struct Definition {
     pub(crate) attributes: crate::attributes::AttributeRegistry,
     #[cfg(feature = "tags")]
     pub(crate) tags: crate::tags::TagRegistry,
+    #[cfg(feature = "effects")]
+    pub(crate) effects: crate::effects::EffectRegistry,
 }
 
 pub(crate) struct StateDef {
@@ -227,6 +231,8 @@ pub struct ActorRuntime {
     attributes: crate::attributes::AttributeRegistry,
     #[cfg(feature = "tags")]
     tags: crate::tags::TagRegistry,
+    #[cfg(feature = "effects")]
+    effects: crate::effects::EffectRegistry,
     pub(crate) state_ids: StateIds,
     keys_by_id: Vec<StateKey>,
     metadata: Vec<StateMetadata>,
@@ -292,6 +298,16 @@ impl ActorRuntime {
     #[cfg(feature = "tags")]
     pub fn tag_id(&self, name: &str) -> Option<crate::tags::TagId> {
         self.tags.id(name)
+    }
+
+    #[cfg(feature = "effects")]
+    pub fn effect_registry(&self) -> &crate::effects::EffectRegistry {
+        &self.effects
+    }
+
+    #[cfg(feature = "effects")]
+    pub fn effect_id(&self, name: &str) -> Option<crate::effects::EffectId> {
+        self.effects.id(name)
     }
 
     /// Resolve a custom event once at an API boundary; builtins use their own
@@ -967,6 +983,21 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
             .validate(names.len(), capability_names.len())
             .map_err(|reason| BuildError::new(BuildSection::Archetype, name, reason))?;
     }
+    #[cfg(feature = "effects")]
+    for effect in def.effects.definitions() {
+        if let Some(permissions) = &effect.permissions {
+            permissions
+                .to_source()
+                .validate(names.len(), capability_names.len())
+                .map_err(|reason| {
+                    BuildError::new(
+                        BuildSection::Effect,
+                        def.effects.name(effect.id).unwrap_or("effect"),
+                        reason,
+                    )
+                })?;
+        }
+    }
     let topo = topology(&def, &names)?;
     let grouped = transitions(&def, &topo)?;
     let state_ids = Arc::new(OnceLock::new());
@@ -1033,6 +1064,8 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         attributes: def.attributes,
         #[cfg(feature = "tags")]
         tags: def.tags,
+        #[cfg(feature = "effects")]
+        effects: def.effects,
         metadata: def
             .states
             .into_iter()

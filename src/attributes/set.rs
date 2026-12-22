@@ -264,21 +264,16 @@ impl AttributeSet {
     /// Remove all modifiers contributed by `source`. Returns whether any
     /// modifier was removed; removing an unknown source is a no-op.
     pub fn remove_source(&mut self, source: SourceToken) -> bool {
-        let mut affected = FixedBitSet::with_capacity(self.values.len());
-        let before = self.modifiers.len();
-        self.modifiers.retain(|modifier| {
-            if modifier.source == source {
-                affected.insert(modifier.attribute.index());
-                false
-            } else {
-                true
-            }
-        });
-        let removed = self.modifiers.len() != before;
-        if removed {
-            for index in affected.ones() {
-                let attribute = AttributeId(index as u32);
+        let mut removed = false;
+        let mut index = 0;
+        while index < self.modifiers.len() {
+            if self.modifiers[index].source == source {
+                let attribute = self.modifiers[index].attribute;
+                self.modifiers.remove(index);
                 self.mark_dirty(attribute);
+                removed = true;
+            } else {
+                index += 1;
             }
         }
         removed

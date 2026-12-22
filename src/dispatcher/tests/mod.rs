@@ -405,6 +405,8 @@ fn coordination_probe() -> ActorRuntime {
         attributes: Default::default(),
         #[cfg(feature = "tags")]
         tags: Default::default(),
+        #[cfg(feature = "effects")]
+        effects: Default::default(),
     })
     .unwrap()
 }

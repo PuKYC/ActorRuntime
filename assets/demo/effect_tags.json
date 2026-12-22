@@ -1,0 +1,9 @@
+{
+  "tags": [
+    "State.Poisoned",
+    "Effect.Debuff",
+    "Effect.Debuff.Freeze",
+    "Effect.Debuff.Poison",
+    "Effect.Dispellable"
+  ]
+}

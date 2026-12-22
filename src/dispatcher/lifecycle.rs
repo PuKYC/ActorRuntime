@@ -74,6 +74,16 @@ impl ActorInstance {
         self.fault.as_deref()
     }
 
+    /// Whether this actor belongs to `runtime` and is currently in the
+    /// compiler-marked dead state.
+    pub fn is_dead(&self, runtime: &ActorRuntime) -> bool {
+        self.belongs_to(runtime)
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| runtime.dead(snapshot))
+    }
+
     pub(super) fn belongs_to(&self, runtime: &ActorRuntime) -> bool {
         // Each compilation owns a distinct ID map, even for identical definitions.
         Arc::ptr_eq(&self.runtime_ids, &runtime.state_ids)

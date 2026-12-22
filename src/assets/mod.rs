@@ -211,6 +211,9 @@ struct Manifest {
     #[serde(default, alias = "tags_file", alias = "tags")]
     #[cfg_attr(not(feature = "tags"), allow(dead_code))]
     tag_files: PathList,
+    #[serde(default, alias = "effects_file", alias = "effects")]
+    #[cfg_attr(not(feature = "effects"), allow(dead_code))]
+    effect_files: PathList,
 }
 
 #[cfg(feature = "attributes")]
@@ -268,6 +271,454 @@ impl RawAttribute {
 #[serde(deny_unknown_fields)]
 struct RawTagFile {
     tags: Vec<String>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectFile {
+    effects: Vec<RawEffect>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffect {
+    id: String,
+    duration: RawEffectDuration,
+    period: Option<RawEffectPeriod>,
+    #[serde(default = "default_stacking")]
+    stacking: RawEffectStacking,
+    scope: Option<RawEffectScope>,
+    #[serde(default)]
+    modifiers: Vec<RawEffectModifier>,
+    #[serde(default)]
+    executions: Vec<RawEffectExecution>,
+    #[serde(default)]
+    granted_tags: Vec<String>,
+    #[serde(default)]
+    effect_tags: Vec<String>,
+    #[serde(default)]
+    requirements: RawEffectRequirements,
+    permissions: Option<RawEffectPermissions>,
+    cleanup: Option<RawEffectCleanup>,
+}
+
+#[cfg(feature = "effects")]
+fn default_stacking() -> RawEffectStacking {
+    RawEffectStacking::Name(RawEffectStackingName::Independent)
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawEffectDuration {
+    Name(String),
+    Spec(RawTicksMs),
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTicksMs {
+    ticks: Option<u64>,
+    ms: Option<u64>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectPeriod {
+    ticks: Option<u64>,
+    ms: Option<u64>,
+    #[serde(default)]
+    execute_on_apply: bool,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize, Clone, Copy)]
+enum RawEffectStackingName {
+    #[serde(alias = "independent")]
+    Independent,
+    #[serde(alias = "refresh")]
+    Refresh,
+    #[serde(alias = "replace")]
+    Replace,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawEffectStacking {
+    Name(RawEffectStackingName),
+    Spec(RawEffectStackingSpec),
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectStackingSpec {
+    #[serde(rename = "type")]
+    kind: String,
+    max_stacks: Option<u16>,
+    #[serde(default)]
+    refresh_duration: bool,
+    scope: Option<RawEffectScope>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+enum RawEffectScope {
+    #[serde(alias = "by_target", alias = "bytarget")]
+    ByTarget,
+    #[serde(alias = "by_instigator", alias = "byinstigator")]
+    ByInstigator,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectModifier {
+    attribute: String,
+    operation: RawEffectModifierOp,
+    value: f32,
+    #[serde(default)]
+    priority: i16,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+enum RawEffectModifierOp {
+    Add,
+    AddPercent,
+    Multiply,
+    Override,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectExecution {
+    operation: RawEffectExecutionOp,
+    attribute: String,
+    amount: f32,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+enum RawEffectExecutionOp {
+    Consume,
+    Restore,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawEffectRequirements {
+    required_tags: Vec<String>,
+    blocked_tags: Vec<String>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawEffectPermissions {
+    grant_states: Vec<String>,
+    block_states: Vec<String>,
+    grant_capabilities: Vec<String>,
+    block_capabilities: Vec<String>,
+    deny: Vec<String>,
+    speed_multiplier: Option<f32>,
+    movement_locked: Option<bool>,
+    #[serde(default)]
+    modifiers: RawModifiers,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectCleanup {
+    on_death: Option<RawRemovalPolicy>,
+    on_instigator_lost: Option<RawRemovalPolicy>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawRemovalPolicy {
+    #[serde(alias = "Remove")]
+    Remove,
+    #[serde(alias = "Keep")]
+    Keep,
+}
+
+#[cfg(feature = "effects")]
+fn resolve_raw_ticks(ticks: Option<u64>, ms: Option<u64>, at: &Site) -> Result<u64, LoadError> {
+    match (ticks, ms) {
+        (Some(ticks), None) => {
+            if ticks == 0 {
+                return Err(at.error("ticks must be greater than zero"));
+            }
+            Ok(ticks)
+        }
+        (None, Some(ms)) => {
+            if ms == 0 {
+                return Err(at.error("ms must be greater than zero"));
+            }
+            let step = crate::RuntimeSettings::default().fixed_timestep.as_nanos();
+            let step = if step == 0 { 15_625_000 } else { step };
+            let nanos = u128::from(ms)
+                .checked_mul(1_000_000)
+                .ok_or_else(|| at.error("duration milliseconds overflow"))?;
+            let ticks = nanos.div_ceil(step);
+            u64::try_from(ticks)
+                .map_err(|_| at.error("duration is too large for a 64-bit tick count"))
+        }
+        (Some(_), Some(_)) => Err(at.error("specify either ticks or ms, not both")),
+        (None, None) => Err(at.error("expected ticks or ms")),
+    }
+}
+
+#[cfg(feature = "effects")]
+impl RawEffect {
+    fn bind(
+        self,
+        at: &Site,
+        states: &Names,
+        capabilities: &Names,
+        attributes: &crate::AttributeRegistry,
+        tags: &crate::TagRegistry,
+    ) -> Result<crate::EffectDefinitionBuilder, LoadError> {
+        let duration = match self.duration {
+            RawEffectDuration::Name(name) => match name.to_ascii_lowercase().as_str() {
+                "instant" => crate::DurationPolicy::Instant,
+                "infinite" => crate::DurationPolicy::Infinite,
+                _ => {
+                    return Err(at
+                        .field("duration")
+                        .error(format!("unknown duration {name:?}")));
+                }
+            },
+            RawEffectDuration::Spec(spec) => crate::DurationPolicy::Duration {
+                ticks: resolve_raw_ticks(spec.ticks, spec.ms, &at.field("duration"))?,
+            },
+        };
+        let period = self
+            .period
+            .map(|raw| {
+                let at = at.field("period");
+                Ok(crate::PeriodPolicy {
+                    ticks: resolve_raw_ticks(raw.ticks, raw.ms, &at)?,
+                    execute_on_apply: raw.execute_on_apply,
+                })
+            })
+            .transpose()?;
+        let (stacking, stack_scope) = match self.stacking {
+            RawEffectStacking::Name(name) => (
+                match name {
+                    RawEffectStackingName::Independent => crate::StackingPolicy::Independent,
+                    RawEffectStackingName::Refresh => crate::StackingPolicy::Refresh,
+                    RawEffectStackingName::Replace => crate::StackingPolicy::Replace,
+                },
+                None,
+            ),
+            RawEffectStacking::Spec(raw) => {
+                let at = at.field("stacking");
+                let scope = raw.scope.map(|scope| match scope {
+                    RawEffectScope::ByTarget => crate::StackScope::ByTarget,
+                    RawEffectScope::ByInstigator => crate::StackScope::ByInstigator,
+                });
+                let policy = match raw.kind.as_str() {
+                    "Independent" => {
+                        if raw.max_stacks.is_some() || raw.refresh_duration {
+                            return Err(at.error("only a Stack policy may set stack options"));
+                        }
+                        crate::StackingPolicy::Independent
+                    }
+                    "Refresh" => {
+                        if raw.max_stacks.is_some() || raw.refresh_duration {
+                            return Err(at.error("only a Stack policy may set stack options"));
+                        }
+                        crate::StackingPolicy::Refresh
+                    }
+                    "Replace" => {
+                        if raw.max_stacks.is_some() || raw.refresh_duration {
+                            return Err(at.error("only a Stack policy may set stack options"));
+                        }
+                        crate::StackingPolicy::Replace
+                    }
+                    "Stack" => {
+                        let max_stacks = raw
+                            .max_stacks
+                            .ok_or_else(|| at.error("Stack policy requires max_stacks"))?;
+                        crate::StackingPolicy::Stack {
+                            max_stacks,
+                            refresh_duration: raw.refresh_duration,
+                        }
+                    }
+                    other => {
+                        return Err(at.error(format!("unknown stacking policy {other:?}")));
+                    }
+                };
+                (policy, scope)
+            }
+        };
+        let scope = self
+            .scope
+            .map(|scope| match scope {
+                RawEffectScope::ByTarget => crate::StackScope::ByTarget,
+                RawEffectScope::ByInstigator => crate::StackScope::ByInstigator,
+            })
+            .or(stack_scope)
+            .unwrap_or(crate::StackScope::ByTarget);
+
+        let mut builder = crate::EffectDefinitionBuilder::new(self.id.clone())
+            .duration(duration)
+            .stacking(stacking)
+            .scope(scope);
+        if let Some(period) = period {
+            builder = builder.period(period);
+        }
+        for (index, raw) in self.modifiers.into_iter().enumerate() {
+            let at = at.field("modifiers").index(index);
+            let attribute = attributes.id(&raw.attribute).ok_or_else(|| {
+                at.field("attribute")
+                    .error(format!("unknown attribute {:?}", raw.attribute))
+            })?;
+            let operation = match raw.operation {
+                RawEffectModifierOp::Add => crate::ModifierOp::Add(raw.value),
+                RawEffectModifierOp::AddPercent => crate::ModifierOp::AddPercent(raw.value),
+                RawEffectModifierOp::Multiply => crate::ModifierOp::Multiply(raw.value),
+                RawEffectModifierOp::Override => crate::ModifierOp::Override(raw.value),
+            };
+            builder = builder.modifier(crate::EffectModifier {
+                attribute,
+                operation,
+                priority: raw.priority,
+            });
+        }
+        for (index, raw) in self.executions.into_iter().enumerate() {
+            let at = at.field("executions").index(index);
+            let attribute = attributes.id(&raw.attribute).ok_or_else(|| {
+                at.field("attribute")
+                    .error(format!("unknown attribute {:?}", raw.attribute))
+            })?;
+            let execution = match raw.operation {
+                RawEffectExecutionOp::Consume => crate::EffectExecution::Consume {
+                    attribute,
+                    amount: raw.amount,
+                },
+                RawEffectExecutionOp::Restore => crate::EffectExecution::Restore {
+                    attribute,
+                    amount: raw.amount,
+                },
+            };
+            builder = builder.execution(execution);
+        }
+        for (index, name) in self.granted_tags.into_iter().enumerate() {
+            let tag = tags.id(&name).ok_or_else(|| {
+                at.field("granted_tags")
+                    .index(index)
+                    .error(format!("unknown tag {name:?}"))
+            })?;
+            builder = builder.granted_tag(tag);
+        }
+        for (index, name) in self.effect_tags.into_iter().enumerate() {
+            let tag = tags.id(&name).ok_or_else(|| {
+                at.field("effect_tags")
+                    .index(index)
+                    .error(format!("unknown tag {name:?}"))
+            })?;
+            builder = builder.effect_tag(tag);
+        }
+        let requirements = crate::EffectRequirements {
+            required_tags: crate::TagQuery::from_tags(
+                tags,
+                self.requirements.required_tags.iter().cloned(),
+            )
+            .map_err(|error| {
+                at.field("requirements")
+                    .field("required_tags")
+                    .error(error.to_string())
+            })?,
+            blocked_tags: crate::TagQuery::from_tags(
+                tags,
+                self.requirements.blocked_tags.iter().cloned(),
+            )
+            .map_err(|error| {
+                at.field("requirements")
+                    .field("blocked_tags")
+                    .error(error.to_string())
+            })?,
+        };
+        builder = builder.requirements(requirements);
+        if let Some(raw) = self.permissions {
+            let at = at.field("permissions");
+            let mut block_capabilities = capabilities.list(
+                &raw.block_capabilities,
+                &at.field("block_capabilities"),
+                "capability",
+                crate::CapabilityId,
+            )?;
+            let mut block_states = states.list(
+                &raw.block_states,
+                &at.field("block_states"),
+                "state",
+                crate::StateKey,
+            )?;
+            for (index, name) in raw.deny.iter().enumerate() {
+                let deny_at = at.field("deny").index(index);
+                if let Some((id, _)) = capabilities.entries.get(name) {
+                    block_capabilities.push(crate::CapabilityId(*id));
+                } else if let Some((id, _)) = states.entries.get(name) {
+                    block_states.push(crate::StateKey(*id));
+                } else {
+                    return Err(deny_at.error(format!("unknown capability or state {name:?}")));
+                }
+            }
+            let modifiers = crate::MovementModifiers {
+                speed_multiplier: raw.speed_multiplier.or(raw.modifiers.speed).unwrap_or(1.0),
+                movement_locked: raw
+                    .movement_locked
+                    .or(if raw.modifiers.locked {
+                        Some(true)
+                    } else {
+                        None
+                    })
+                    .unwrap_or(false),
+            };
+            builder = builder.permissions(crate::EffectPermissions {
+                grant_states: states.list(
+                    &raw.grant_states,
+                    &at.field("grant_states"),
+                    "state",
+                    crate::StateKey,
+                )?,
+                block_states,
+                grant_capabilities: capabilities.list(
+                    &raw.grant_capabilities,
+                    &at.field("grant_capabilities"),
+                    "capability",
+                    crate::CapabilityId,
+                )?,
+                block_capabilities,
+                modifiers,
+            });
+        }
+        if let Some(raw) = self.cleanup {
+            let policy = |raw: Option<RawRemovalPolicy>| match raw {
+                Some(RawRemovalPolicy::Remove) | None => crate::RemovalPolicy::Remove,
+                Some(RawRemovalPolicy::Keep) => crate::RemovalPolicy::Keep,
+            };
+            builder = builder.cleanup(crate::EffectCleanup {
+                on_death: policy(raw.on_death),
+                on_instigator_lost: policy(raw.on_instigator_lost),
+            });
+        }
+        Ok(builder)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -561,6 +1012,10 @@ struct Merge {
     attributes: crate::attributes::AttributeRegistry,
     #[cfg(feature = "tags")]
     tags: crate::tags::TagRegistry,
+    #[cfg(feature = "effects")]
+    effect_defs: Vec<(Site, RawEffect)>,
+    #[cfg(feature = "effects")]
+    effect_sites: BTreeMap<String, Site>,
 }
 
 impl Merge {
@@ -599,12 +1054,50 @@ impl Merge {
         Ok(())
     }
 
+    #[cfg(feature = "effects")]
+    fn build_effects(&mut self, machine: &Site) -> Result<crate::EffectRegistry, LoadError> {
+        let defs = std::mem::take(&mut self.effect_defs);
+        let mut sites = BTreeMap::new();
+        let mut builder = crate::EffectRegistry::builder(&self.attributes, &self.tags);
+        for (at, raw) in defs {
+            if !valid_name(&raw.id) {
+                return Err(at
+                    .field("id")
+                    .error("effect ID must not be empty or have surrounding whitespace"));
+            }
+            if sites.contains_key(&raw.id) {
+                return Err(at
+                    .field("id")
+                    .error(format!("duplicate effect ID {:?}", raw.id)));
+            }
+            sites.insert(raw.id.clone(), at.clone());
+            let bound = raw.bind(
+                &at,
+                &self.states,
+                &self.capabilities,
+                &self.attributes,
+                &self.tags,
+            )?;
+            builder = builder.effect(bound);
+        }
+        let registry = builder.build().map_err(|error| {
+            sites
+                .get(error.item())
+                .unwrap_or(machine)
+                .error(error.to_string())
+        })?;
+        self.effect_sites = sites;
+        Ok(registry)
+    }
+
     fn compile(
-        self,
+        mut self,
         machine: &Site,
         machine_id: String,
         registry: &CallbackRegistry,
     ) -> Result<ActorRuntime, LoadError> {
+        #[cfg(feature = "effects")]
+        let effects = self.build_effects(machine)?;
         if let Err(error) = validate_event_names(&self.events.ordered) {
             let at = self.events.site(&error.item).unwrap_or(machine);
             return Err(at.error(error.to_string()));
@@ -647,6 +1140,8 @@ impl Merge {
             attributes: self.attributes,
             #[cfg(feature = "tags")]
             tags: self.tags,
+            #[cfg(feature = "effects")]
+            effects,
         })
         .map_err(|error| {
             let at = match error.section {
@@ -661,6 +1156,8 @@ impl Merge {
                     .get(&error.item)
                     .map(|(_, site)| site),
                 BuildSection::Event => self.events.entries.get(&error.item).map(|(_, site)| site),
+                #[cfg(feature = "effects")]
+                BuildSection::Effect => self.effect_sites.get(&error.item),
             }
             .unwrap_or(machine);
             at.error(error.to_string())
@@ -953,6 +1450,19 @@ pub fn load_actor_runtime(
                 .unwrap_or(&manifest)
                 .error(error.to_string())
         })?;
+    }
+    #[cfg(feature = "effects")]
+    {
+        let files = manifest.field("effect_files");
+        for (i, path) in raw.effect_files.iter().enumerate() {
+            let at = asset_site(&root, path, &files.index(i))?;
+            let value: RawEffectFile = read_json(&at)?;
+            for (index, effect) in value.effects.into_iter().enumerate() {
+                merge
+                    .effect_defs
+                    .push((at.field("effects").index(index), effect));
+            }
+        }
     }
     #[cfg(feature = "tags")]
     {

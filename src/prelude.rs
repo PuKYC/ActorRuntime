@@ -35,6 +35,16 @@ pub use crate::{
     ModifierOp, calculate_attribute, settle_attributes,
 };
 
+#[cfg(feature = "effects")]
+pub use crate::{
+    ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectBuildError, EffectCleanup,
+    EffectCommand, EffectDeadline, EffectDefinition, EffectDefinitionBuilder, EffectError,
+    EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId, EffectModifier,
+    EffectPermissions, EffectPlugin, EffectRegistry, EffectRegistryBuilder, EffectRequest,
+    EffectRequirements, EffectSchedule, EffectsPlugin, PeriodPolicy, RemovalPolicy, RemovalReason,
+    StackScope, StackingPolicy,
+};
+
 #[cfg(feature = "tags")]
 pub use crate::{
     TagBuildError, TagBuilder, TagContribution, TagDefinition, TagId, TagPlugin, TagQuery,

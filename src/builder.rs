@@ -34,6 +34,8 @@ pub struct ActorBuilder {
     attributes: crate::attributes::AttributeRegistry,
     #[cfg(feature = "tags")]
     tags: crate::tags::TagRegistry,
+    #[cfg(feature = "effects")]
+    effects: crate::effects::EffectRegistry,
 }
 
 impl ActorBuilder {
@@ -50,6 +52,8 @@ impl ActorBuilder {
             attributes: crate::attributes::AttributeRegistry::default(),
             #[cfg(feature = "tags")]
             tags: crate::tags::TagRegistry::default(),
+            #[cfg(feature = "effects")]
+            effects: crate::effects::EffectRegistry::default(),
         }
     }
 
@@ -64,6 +68,13 @@ impl ActorBuilder {
     #[cfg(feature = "tags")]
     pub fn tags(mut self, tags: crate::tags::TagRegistry) -> Self {
         self.tags = tags;
+        self
+    }
+
+    /// Attach validated gameplay effect definitions to this runtime.
+    #[cfg(feature = "effects")]
+    pub fn effects(mut self, effects: crate::effects::EffectRegistry) -> Self {
+        self.effects = effects;
         self
     }
 
@@ -327,6 +338,8 @@ impl ActorBuilder {
             attributes: self.attributes,
             #[cfg(feature = "tags")]
             tags: self.tags,
+            #[cfg(feature = "effects")]
+            effects: self.effects,
         })
     }
 }

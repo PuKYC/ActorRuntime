@@ -50,7 +50,7 @@ jobs:
         run: |
           cargo run --locked --example custom_plugin
           cargo run --locked --example freeze_plugin
-          cargo run --locked --example gameplay_data
+          cargo run --locked --example gameplay_data --features effects
           cargo run --locked --example data_perf
           cargo run --locked --example demo
 
@@ -85,6 +85,8 @@ jobs:
             flags: "--features parallel-dispatch"
           - name: no-default-features + parallel-dispatch
             flags: "--no-default-features --features parallel-dispatch"
+          - name: effects
+            flags: "--no-default-features --features effects"
           - name: all-features
             flags: "--all-features"
     name: test (${{ matrix.name }})

@@ -1,0 +1,78 @@
+{
+  "effects": [
+    {
+      "id": "freeze",
+      "duration": {
+        "ticks": 180
+      },
+      "stacking": "Independent",
+      "effect_tags": [
+        "Effect.Debuff.Freeze",
+        "Effect.Dispellable"
+      ],
+      "granted_tags": [
+        "State.Frozen"
+      ],
+      "permissions": {
+        "deny": [
+          "walk",
+          "attack"
+        ]
+      },
+      "modifiers": [
+        {
+          "attribute": "MoveSpeed",
+          "operation": "Override",
+          "value": 0.0,
+          "priority": 100
+        }
+      ]
+    },
+    {
+      "id": "poison",
+      "duration": {
+        "ticks": 300
+      },
+      "period": {
+        "ticks": 60,
+        "execute_on_apply": true
+      },
+      "stacking": {
+        "type": "Stack",
+        "max_stacks": 5,
+        "refresh_duration": true,
+        "scope": "ByInstigator"
+      },
+      "effect_tags": [
+        "Effect.Debuff.Poison"
+      ],
+      "granted_tags": [
+        "State.Poisoned"
+      ],
+      "executions": [
+        {
+          "operation": "Consume",
+          "attribute": "Health",
+          "amount": 10.0
+        }
+      ]
+    },
+    {
+      "id": "flame_sword",
+      "duration": "Infinite",
+      "stacking": "Independent",
+      "modifiers": [
+        {
+          "attribute": "Attack",
+          "operation": "Add",
+          "value": 20.0
+        },
+        {
+          "attribute": "Attack",
+          "operation": "AddPercent",
+          "value": 0.15
+        }
+      ]
+    }
+  ]
+}
