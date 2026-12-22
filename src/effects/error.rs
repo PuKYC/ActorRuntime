@@ -51,6 +51,8 @@ pub enum EffectError {
     TargetFaulted,
     #[error("instigator entity does not exist")]
     MissingInstigator,
+    #[error("duplicate ActorOrder for target")]
+    DuplicateOrder,
     #[error("effect requirements are not satisfied")]
     RequirementsNotMet,
     #[error("effect source token namespace is exhausted")]

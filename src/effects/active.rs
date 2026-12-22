@@ -5,18 +5,10 @@ use bevy::{
     prelude::*,
 };
 
-use super::{
-    instance::ActiveEffect, plugin::DeferredPermissionRemovals, scheduler::EffectSchedule,
-};
+use super::{instance::ActiveEffect, plugin::cleanup_discarded_active_effects};
 
 fn active_effects_discarded(mut world: DeferredWorld, context: HookContext) {
-    let entity = context.entity;
-    if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
-        schedule.remove_entity(entity);
-    }
-    if let Some(mut deferred) = world.get_resource_mut::<DeferredPermissionRemovals>() {
-        deferred.entries.retain(|entry| entry.target != entity);
-    }
+    cleanup_discarded_active_effects(&mut world, context.entity);
 }
 
 /// Active effects mounted only on entities that have ever received one.

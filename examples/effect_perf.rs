@@ -171,6 +171,7 @@ fn build_registry(runtime: &ActorRuntime) -> (EffectRegistry, EffectIds) {
                 .period(PeriodPolicy {
                     ticks: 2,
                     execute_on_apply: false,
+                    failure_policy: PeriodFailurePolicy::Remove,
                 })
                 .stacking(StackingPolicy::Stack {
                     max_stacks: 5,

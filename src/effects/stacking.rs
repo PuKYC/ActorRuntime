@@ -11,12 +11,24 @@ pub enum DurationPolicy {
     Infinite,
 }
 
+/// How a failed periodic execution affects the active instance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PeriodFailurePolicy {
+    /// Emit a rejection and remove the active instance.
+    #[default]
+    Remove,
+    /// Emit a rejection, skip the failed execution, and continue scheduling.
+    SkipAndContinue,
+}
+
 /// Optional periodic execution cadence for an active effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeriodPolicy {
     pub ticks: u64,
     /// Execute once at application time in addition to scheduled periods.
     pub execute_on_apply: bool,
+    /// What to do when a scheduled periodic execution is rejected.
+    pub failure_policy: PeriodFailurePolicy,
 }
 
 /// How another application of the same definition interacts with a live one.

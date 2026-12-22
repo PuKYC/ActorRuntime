@@ -294,6 +294,7 @@ struct RawEffect {
     modifiers: Vec<RawEffectModifier>,
     #[serde(default)]
     executions: Vec<RawEffectExecution>,
+    execution_scaling: Option<RawEffectExecutionScaling>,
     #[serde(default)]
     granted_tags: Vec<String>,
     #[serde(default)]
@@ -333,6 +334,16 @@ struct RawEffectPeriod {
     ms: Option<u64>,
     #[serde(default)]
     execute_on_apply: bool,
+    failure_policy: Option<RawPeriodFailurePolicy>,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Clone, Copy, Deserialize)]
+enum RawPeriodFailurePolicy {
+    #[serde(alias = "remove")]
+    Remove,
+    #[serde(alias = "skip_and_continue", alias = "skipAndContinue")]
+    SkipAndContinue,
 }
 
 #[cfg(feature = "effects")]
@@ -411,6 +422,15 @@ struct RawEffectExecution {
 enum RawEffectExecutionOp {
     Consume,
     Restore,
+}
+
+#[cfg(feature = "effects")]
+#[derive(Clone, Copy, Deserialize)]
+enum RawEffectExecutionScaling {
+    #[serde(alias = "fixed")]
+    Fixed,
+    #[serde(alias = "per_stack", alias = "perStack")]
+    PerStack,
 }
 
 #[cfg(feature = "effects")]
@@ -512,6 +532,14 @@ impl RawEffect {
                 Ok(crate::PeriodPolicy {
                     ticks: resolve_raw_ticks(raw.ticks, raw.ms, &at)?,
                     execute_on_apply: raw.execute_on_apply,
+                    failure_policy: match raw.failure_policy {
+                        Some(RawPeriodFailurePolicy::SkipAndContinue) => {
+                            crate::PeriodFailurePolicy::SkipAndContinue
+                        }
+                        Some(RawPeriodFailurePolicy::Remove) | None => {
+                            crate::PeriodFailurePolicy::Remove
+                        }
+                    },
                 })
             })
             .transpose()?;
@@ -574,10 +602,15 @@ impl RawEffect {
             .or(stack_scope)
             .unwrap_or(crate::StackScope::ByTarget);
 
+        let execution_scaling = match self.execution_scaling {
+            Some(RawEffectExecutionScaling::PerStack) => crate::ExecutionScaling::PerStack,
+            Some(RawEffectExecutionScaling::Fixed) | None => crate::ExecutionScaling::Fixed,
+        };
         let mut builder = crate::EffectDefinitionBuilder::new(self.id.clone())
             .duration(duration)
             .stacking(stacking)
-            .scope(scope);
+            .scope(scope)
+            .execution_scaling(execution_scaling);
         if let Some(period) = period {
             builder = builder.period(period);
         }

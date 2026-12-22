@@ -1,7 +1,10 @@
 //! Bevy integration, deadline processing, deterministic request execution, and
 //! atomic effect application.
 
-use bevy::{ecs::message::MessageReader, prelude::*};
+use bevy::{
+    ecs::{message::MessageReader, world::DeferredWorld},
+    prelude::*,
+};
 
 use crate::{
     ActorEffects, ActorInstance, ActorOrder, ActorProducer, ActorRuntime, ActorSet, AttributeError,
@@ -11,9 +14,9 @@ use crate::{
 
 use super::{
     ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectCommand, EffectDeadline,
-    EffectDefinition, EffectError, EffectEvent, EffectEventKind, EffectId, EffectInstanceId,
-    EffectModifier, EffectPermissions, EffectRegistry, EffectRequest, EffectSchedule,
-    RemovalReason, StackingPolicy,
+    EffectDefinition, EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId,
+    EffectInstanceId, EffectModifier, EffectPermissions, EffectRegistry, EffectRequest,
+    EffectSchedule, ExecutionScaling, PeriodFailurePolicy, RemovalReason, StackingPolicy,
 };
 use crate::TagQuery;
 
@@ -140,6 +143,66 @@ fn send_capability(world: &mut World, target: Entity, update: CapabilityUpdate) 
     });
 }
 
+pub(crate) fn cleanup_discarded_active_effects(world: &mut DeferredWorld, entity: Entity) {
+    let effects: Vec<ActiveEffect> = world
+        .get_mut::<ActiveEffects>(entity)
+        .map(|active| active.instances().to_vec())
+        .unwrap_or_default();
+    if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
+        schedule.remove_entity(entity);
+    }
+    if !effects.is_empty() {
+        if let Some(mut attributes) = world.get_mut::<AttributeSet>(entity) {
+            for effect in &effects {
+                for source in &effect.modifier_sources {
+                    attributes.remove_source(*source);
+                }
+            }
+        }
+        if let Some(mut tags) = world.get_mut::<TagSet>(entity) {
+            for effect in &effects {
+                tags.remove_source(effect.source);
+            }
+        }
+    }
+    let mut permission_sources = Vec::new();
+    if let Some(registry) = world.get_resource::<EffectRegistry>() {
+        for effect in &effects {
+            let has_permissions = registry
+                .get(effect.definition)
+                .and_then(|definition| definition.permissions.as_ref())
+                .is_some_and(EffectPermissions::is_effective);
+            if has_permissions {
+                permission_sources.push(effect.source);
+            }
+        }
+    }
+    if let Some(mut deferred) = world.get_resource_mut::<DeferredPermissionRemovals>() {
+        deferred.entries.retain(|entry| {
+            if entry.target == entity {
+                permission_sources.push(entry.source);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for source in permission_sources {
+        let order = world
+            .get_resource_mut::<EffectPermissionProducer>()
+            .map(|mut producer| producer.0.next_order())
+            .unwrap_or(ActorOrder {
+                producer: 0,
+                sequence: 0,
+            });
+        let _ = world.write_message(CapabilityMessage {
+            target: entity,
+            order,
+            update: CapabilityUpdate::Remove(source),
+        });
+    }
+}
+
 fn push_deadline(world: &mut World, deadline: EffectDeadline) {
     if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
         schedule.insert(deadline);
@@ -235,10 +298,38 @@ fn prevalidate_modifiers(
     Ok(())
 }
 
+fn scale_execution(
+    execution: EffectExecution,
+    scaling: ExecutionScaling,
+    stacks: u16,
+) -> Result<EffectExecution, EffectError> {
+    let base = execution.amount();
+    if !base.is_finite() || base < 0.0 {
+        return Err(EffectError::Attribute(AttributeError::InvalidAmount));
+    }
+    let amount = execution.scaled_amount(scaling, stacks);
+    if !amount.is_finite() {
+        return Err(EffectError::Attribute(AttributeError::NonFinite));
+    }
+    if amount < 0.0 {
+        return Err(EffectError::Attribute(AttributeError::InvalidAmount));
+    }
+    Ok(match execution {
+        EffectExecution::Consume { attribute, .. } => {
+            EffectExecution::Consume { attribute, amount }
+        }
+        EffectExecution::Restore { attribute, .. } => {
+            EffectExecution::Restore { attribute, amount }
+        }
+    })
+}
+
 fn prevalidate_executions(
     world: &World,
     target: Entity,
-    executions: &[super::EffectExecution],
+    executions: &[EffectExecution],
+    scaling: ExecutionScaling,
+    stacks: u16,
 ) -> Result<(), EffectError> {
     if executions.is_empty() {
         return Ok(());
@@ -247,6 +338,7 @@ fn prevalidate_executions(
         return Err(EffectError::MissingAttributeSet);
     };
     if let [execution] = executions {
+        let execution = scale_execution(*execution, scaling, stacks)?;
         let attribute = execution.attribute();
         let amount = execution.amount();
         let Some(definition) = attributes.registry().get(attribute) else {
@@ -259,13 +351,10 @@ fn prevalidate_executions(
                 attribute,
             )));
         }
-        if !amount.is_finite() || amount < 0.0 {
-            return Err(EffectError::Attribute(AttributeError::InvalidAmount));
-        }
         let base = attributes.base(attribute);
-        let next = match *execution {
-            super::EffectExecution::Consume { .. } => base - amount,
-            super::EffectExecution::Restore { .. } => base + amount,
+        let next = match execution {
+            EffectExecution::Consume { .. } => base - amount,
+            EffectExecution::Restore { .. } => base + amount,
         };
         if !next.is_finite() {
             return Err(EffectError::Attribute(AttributeError::NonFinite));
@@ -274,11 +363,11 @@ fn prevalidate_executions(
     }
     let mut scratch = attributes.clone();
     for execution in executions {
-        match *execution {
-            super::EffectExecution::Consume { attribute, amount } => scratch
+        match scale_execution(*execution, scaling, stacks)? {
+            EffectExecution::Consume { attribute, amount } => scratch
                 .consume(attribute, amount)
                 .map_err(EffectError::Attribute)?,
-            super::EffectExecution::Restore { attribute, amount } => scratch
+            EffectExecution::Restore { attribute, amount } => scratch
                 .restore(attribute, amount)
                 .map_err(EffectError::Attribute)?,
         }
@@ -289,7 +378,9 @@ fn prevalidate_executions(
 fn commit_executions(
     world: &mut World,
     target: Entity,
-    executions: &[super::EffectExecution],
+    executions: &[EffectExecution],
+    scaling: ExecutionScaling,
+    stacks: u16,
 ) -> Result<(), EffectError> {
     if executions.is_empty() {
         return Ok(());
@@ -298,11 +389,11 @@ fn commit_executions(
         return Err(EffectError::MissingAttributeSet);
     };
     if let [execution] = executions {
-        match *execution {
-            super::EffectExecution::Consume { attribute, amount } => attributes
+        match scale_execution(*execution, scaling, stacks)? {
+            EffectExecution::Consume { attribute, amount } => attributes
                 .consume(attribute, amount)
                 .map_err(EffectError::Attribute)?,
-            super::EffectExecution::Restore { attribute, amount } => attributes
+            EffectExecution::Restore { attribute, amount } => attributes
                 .restore(attribute, amount)
                 .map_err(EffectError::Attribute)?,
         }
@@ -310,11 +401,11 @@ fn commit_executions(
     }
     let mut scratch = attributes.clone();
     for execution in executions {
-        match *execution {
-            super::EffectExecution::Consume { attribute, amount } => scratch
+        match scale_execution(*execution, scaling, stacks)? {
+            EffectExecution::Consume { attribute, amount } => scratch
                 .consume(attribute, amount)
                 .map_err(EffectError::Attribute)?,
-            super::EffectExecution::Restore { attribute, amount } => scratch
+            EffectExecution::Restore { attribute, amount } => scratch
                 .restore(attribute, amount)
                 .map_err(EffectError::Attribute)?,
         }
@@ -534,11 +625,53 @@ fn flush_deferred_permissions(world: &mut World) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn advance_period(
+    world: &mut World,
+    target: Entity,
+    instance_id: EffectInstanceId,
+    definition_id: EffectId,
+    period_ticks: u64,
+    generation: u64,
+    expire_tick: Option<u64>,
+    next_period_tick: Option<u64>,
+) -> bool {
+    let next = next_period_tick.and_then(|tick| tick.checked_add(period_ticks));
+    {
+        let Some(mut active) = world.get_mut::<ActiveEffects>(target) else {
+            return false;
+        };
+        let Some(live) = active.get_mut(instance_id) else {
+            return false;
+        };
+        if live.generation != generation {
+            return false;
+        }
+        live.next_period_tick = next;
+    }
+    if let Some(next_tick) = next
+        && expire_tick.is_none_or(|expire| next_tick < expire)
+    {
+        push_deadline(
+            world,
+            EffectDeadline {
+                tick: next_tick,
+                target,
+                instance: instance_id,
+                effect: definition_id,
+                generation,
+                kind: DeadlineKind::Period,
+            },
+        );
+    }
+    true
+}
+
 fn handle_deadline(world: &mut World, deadline: EffectDeadline, now: u64) {
     if world.get_entity(deadline.target).is_err() {
         return;
     }
-    let Some((generation, definition_id, expire_tick, next_period_tick)) = world
+    let Some((generation, definition_id, expire_tick, next_period_tick, stacks)) = world
         .get::<ActiveEffects>(deadline.target)
         .and_then(|active| active.get(deadline.instance))
         .map(|effect| {
@@ -547,6 +680,7 @@ fn handle_deadline(world: &mut World, deadline: EffectDeadline, now: u64) {
                 effect.definition,
                 effect.expire_tick,
                 effect.next_period_tick,
+                effect.stacks,
             )
         })
     else {
@@ -590,7 +724,16 @@ fn handle_deadline(world: &mut World, deadline: EffectDeadline, now: u64) {
             if expire_tick.is_some_and(|expire| expire <= now) {
                 return;
             }
-            if let Err(error) = commit_executions(world, deadline.target, &def.executions) {
+            let Some(period) = def.period else {
+                return;
+            };
+            if let Err(error) = commit_executions(
+                world,
+                deadline.target,
+                &def.executions,
+                def.execution_scaling,
+                stacks,
+            ) {
                 emit(
                     world,
                     deadline.target,
@@ -598,46 +741,50 @@ fn handle_deadline(world: &mut World, deadline: EffectDeadline, now: u64) {
                     Some(deadline.instance),
                     EffectEventKind::Rejected(error),
                 );
-                return;
-            }
-            let Some(period) = def.period else {
-                return;
-            };
-            let next = next_period_tick.and_then(|tick| tick.checked_add(period.ticks));
-            {
-                let Some(mut active) = world.get_mut::<ActiveEffects>(deadline.target) else {
-                    return;
-                };
-                let Some(live) = active.get_mut(deadline.instance) else {
-                    return;
-                };
-                if live.generation != generation {
-                    return;
+                match period.failure_policy {
+                    PeriodFailurePolicy::Remove => {
+                        remove_instance(
+                            world,
+                            deadline.target,
+                            deadline.instance,
+                            RemovalReason::Cleanup,
+                            now,
+                            true,
+                        );
+                    }
+                    PeriodFailurePolicy::SkipAndContinue => {
+                        advance_period(
+                            world,
+                            deadline.target,
+                            deadline.instance,
+                            definition_id,
+                            period.ticks,
+                            generation,
+                            expire_tick,
+                            next_period_tick,
+                        );
+                    }
                 }
-                live.next_period_tick = next;
+                return;
             }
-            if let Some(next_tick) = next
-                && expire_tick.is_none_or(|expire| next_tick < expire)
-            {
-                push_deadline(
-                    world,
-                    EffectDeadline {
-                        tick: next_tick,
-                        target: deadline.target,
-                        instance: deadline.instance,
-                        effect: definition_id,
-                        generation,
-                        kind: DeadlineKind::Period,
-                    },
-                );
-            }
-            emit(
+            if advance_period(
                 world,
                 deadline.target,
+                deadline.instance,
                 definition_id,
-                Some(deadline.instance),
-                EffectEventKind::PeriodExecuted,
-            );
+                period.ticks,
+                generation,
+                expire_tick,
+                next_period_tick,
+            ) {
+                emit(
+                    world,
+                    deadline.target,
+                    definition_id,
+                    Some(deadline.instance),
+                    EffectEventKind::PeriodExecuted,
+                );
+            }
         }
     }
 }
@@ -688,6 +835,69 @@ fn cleanup_lifecycle(world: &mut World) {
     }
 }
 
+fn live_deadline_count(world: &mut World) -> usize {
+    let mut count = 0;
+    let mut query = world.query::<&ActiveEffects>();
+    for active in query.iter(world) {
+        for effect in active.iter() {
+            if effect.expire_tick.is_some() {
+                count += 1;
+            }
+            if let Some(next) = effect.next_period_tick
+                && effect.expire_tick.is_none_or(|expire| next < expire)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn compact_effect_schedule_if_needed(world: &mut World) {
+    let Some(pending) = world
+        .get_resource::<EffectSchedule>()
+        .map(EffectSchedule::pending)
+    else {
+        return;
+    };
+    if pending <= 4096 {
+        return;
+    }
+    let live = live_deadline_count(world);
+    if pending <= live.saturating_mul(4) {
+        return;
+    }
+    let Some(mut schedule) = world
+        .get_resource_mut::<EffectSchedule>()
+        .map(|mut schedule| std::mem::take(&mut *schedule))
+    else {
+        return;
+    };
+    schedule.compact(|deadline| {
+        let Some(active) = world.get::<ActiveEffects>(deadline.target) else {
+            return false;
+        };
+        let Some(effect) = active.get(deadline.instance) else {
+            return false;
+        };
+        if effect.generation != deadline.generation || effect.definition != deadline.effect {
+            return false;
+        }
+        match deadline.kind {
+            DeadlineKind::Expire => effect.expire_tick == Some(deadline.tick),
+            DeadlineKind::Period => {
+                effect.next_period_tick == Some(deadline.tick)
+                    && effect
+                        .expire_tick
+                        .is_none_or(|expire| deadline.tick < expire)
+            }
+        }
+    });
+    if let Some(mut current) = world.get_resource_mut::<EffectSchedule>() {
+        *current = schedule;
+    }
+}
+
 fn pre_collect_effects(world: &mut World) {
     let now = current_tick(world);
     // Same-tick order: cleanup invalid instances, then natural expiry, then
@@ -700,6 +910,7 @@ fn pre_collect_effects(world: &mut World) {
     for deadline in due {
         handle_deadline(world, deadline, now);
     }
+    compact_effect_schedule_if_needed(world);
 }
 
 fn collect_effect_requests(
@@ -716,10 +927,43 @@ fn apply_effects(world: &mut World) {
         .unwrap_or_default();
     batch.sort_by_key(|request| (request.target, request.order));
     flush_deferred_permissions(world);
-    for request in batch {
-        execute_command(world, request);
+    let mut requests = batch.into_iter().peekable();
+    while let Some(first) = requests.next() {
+        let target = first.target;
+        let order = first.order;
+        if requests
+            .peek()
+            .is_some_and(|next| next.target == target && next.order == order)
+        {
+            let mut rejected = Vec::new();
+            if let EffectCommand::Apply { effect, instigator } = first.command {
+                rejected.push((effect, instigator));
+            }
+            while requests
+                .peek()
+                .is_some_and(|next| next.target == target && next.order == order)
+            {
+                let next = requests.next().expect("peeked request exists");
+                if let EffectCommand::Apply { effect, instigator } = next.command {
+                    rejected.push((effect, instigator));
+                }
+            }
+            rejected.sort();
+            for (effect, _instigator) in rejected {
+                emit(
+                    world,
+                    target,
+                    effect,
+                    None,
+                    EffectEventKind::Rejected(EffectError::DuplicateOrder),
+                );
+            }
+        } else {
+            execute_command(world, first);
+        }
     }
     cleanup_lifecycle(world);
+    compact_effect_schedule_if_needed(world);
 }
 
 fn execute_command(world: &mut World, request: EffectRequest) {
@@ -738,15 +982,7 @@ fn execute_command(world: &mut World, request: EffectRequest) {
         }
         EffectCommand::Remove { instance } => {
             let now = current_tick(world);
-            let Some(effect) = world
-                .get::<ActiveEffects>(target)
-                .and_then(|active| active.get(instance))
-                .cloned()
-            else {
-                return;
-            };
             remove_instance(world, target, instance, RemovalReason::Removed, now, false);
-            let _ = effect;
         }
         EffectCommand::Dispel { query } => {
             dispel(world, target, &query);
@@ -798,6 +1034,51 @@ fn dispel(world: &mut World, target: Entity, query: &TagQuery) {
     }
 }
 
+fn apply_stacked_modifiers(
+    world: &mut World,
+    target: Entity,
+    def: &EffectDefinition,
+    sources: &[SourceToken],
+    stacks: u16,
+) -> Result<(), EffectError> {
+    if def.modifiers.is_empty() {
+        return Ok(());
+    }
+    let Some(mut attributes) = world.get_mut::<AttributeSet>(target) else {
+        return Err(EffectError::MissingAttributeSet);
+    };
+    for (modifier, source) in def.modifiers.iter().zip(sources) {
+        let operation = scaled_operation(modifier.operation, stacks)?;
+        attributes
+            .apply_modifier(
+                AttributeModifier::new(*source, modifier.attribute, operation)
+                    .priority(modifier.priority),
+            )
+            .map_err(EffectError::Attribute)?;
+    }
+    Ok(())
+}
+
+fn restore_stacked_modifiers(
+    world: &mut World,
+    target: Entity,
+    def: &EffectDefinition,
+    sources: &[SourceToken],
+    stacks: u16,
+) {
+    let Some(mut attributes) = world.get_mut::<AttributeSet>(target) else {
+        return;
+    };
+    for (modifier, source) in def.modifiers.iter().zip(sources) {
+        if let Ok(operation) = scaled_operation(modifier.operation, stacks) {
+            let _ = attributes.apply_modifier(
+                AttributeModifier::new(*source, modifier.attribute, operation)
+                    .priority(modifier.priority),
+            );
+        }
+    }
+}
+
 fn apply_effect(
     world: &mut World,
     target: Entity,
@@ -836,8 +1117,8 @@ fn apply_effect(
     };
 
     if matches!(def.duration, DurationPolicy::Instant) {
-        prevalidate_executions(world, target, &def.executions)?;
-        commit_executions(world, target, &def.executions)?;
+        prevalidate_executions(world, target, &def.executions, def.execution_scaling, 1)?;
+        commit_executions(world, target, &def.executions, def.execution_scaling, 1)?;
         emit(world, target, effect_id, None, EffectEventKind::Executed);
         return Ok(());
     }
@@ -883,7 +1164,7 @@ fn apply_effect(
                 let (main_source, modifier_sources) =
                     allocate_tokens(world, 1 + def.modifiers.len())?;
                 prevalidate_modifiers(world, target, &def.modifiers, &modifier_sources, 1)?;
-                prevalidate_executions(world, target, &def.executions)?;
+                prevalidate_executions(world, target, &def.executions, def.execution_scaling, 1)?;
                 for instance in matching {
                     remove_instance(world, target, instance, RemovalReason::Replaced, now, false);
                 }
@@ -920,6 +1201,7 @@ fn apply_effect(
                 };
                 let next_stacks = stacks.saturating_add(1).min(max_stacks);
                 let stack_changed = next_stacks != stacks;
+                let execute_on_apply = def.period.is_some_and(|period| period.execute_on_apply);
                 if stack_changed {
                     prevalidate_modifiers(
                         world,
@@ -928,23 +1210,58 @@ fn apply_effect(
                         &existing.modifier_sources,
                         next_stacks,
                     )?;
-                    if let Some(mut attributes) = world.get_mut::<AttributeSet>(target) {
-                        for (modifier, source) in
-                            def.modifiers.iter().zip(&existing.modifier_sources)
-                        {
-                            let operation = scaled_operation(modifier.operation, next_stacks)?;
-                            attributes
-                                .apply_modifier(
-                                    AttributeModifier::new(*source, modifier.attribute, operation)
-                                        .priority(modifier.priority),
-                                )
-                                .map_err(EffectError::Attribute)?;
-                        }
+                }
+                if execute_on_apply {
+                    prevalidate_executions(
+                        world,
+                        target,
+                        &def.executions,
+                        def.execution_scaling,
+                        next_stacks,
+                    )?;
+                }
+                if stack_changed
+                    && let Err(error) = apply_stacked_modifiers(
+                        world,
+                        target,
+                        def,
+                        &existing.modifier_sources,
+                        next_stacks,
+                    )
+                {
+                    restore_stacked_modifiers(
+                        world,
+                        target,
+                        def,
+                        &existing.modifier_sources,
+                        stacks,
+                    );
+                    return Err(error);
+                }
+                if execute_on_apply
+                    && let Err(error) = commit_executions(
+                        world,
+                        target,
+                        &def.executions,
+                        def.execution_scaling,
+                        next_stacks,
+                    )
+                {
+                    if stack_changed {
+                        restore_stacked_modifiers(
+                            world,
+                            target,
+                            def,
+                            &existing.modifier_sources,
+                            stacks,
+                        );
                     }
-                    let Some(mut active) = world.get_mut::<ActiveEffects>(target) else {
-                        return Ok(());
-                    };
-                    if let Some(live) = active.get_mut(instance_id) {
+                    return Err(error);
+                }
+                if stack_changed {
+                    if let Some(mut active) = world.get_mut::<ActiveEffects>(target)
+                        && let Some(live) = active.get_mut(instance_id)
+                    {
                         live.stacks = next_stacks;
                     }
                     emit(
@@ -967,8 +1284,7 @@ fn apply_effect(
                         EffectEventKind::Refreshed,
                     );
                 }
-                if def.period.is_some_and(|period| period.execute_on_apply) {
-                    commit_executions(world, target, &def.executions)?;
+                if execute_on_apply {
                     emit(
                         world,
                         target,
@@ -1009,12 +1325,8 @@ fn apply_new_instance(
     modifier_sources: Vec<SourceToken>,
 ) -> Result<(), EffectError> {
     prevalidate_modifiers(world, target, &def.modifiers, &modifier_sources, 1)?;
-    prevalidate_executions(world, target, &def.executions)?;
+    prevalidate_executions(world, target, &def.executions, def.execution_scaling, 1)?;
     let execute_on_apply = def.period.is_some_and(|period| period.execute_on_apply);
-    if execute_on_apply && !def.executions.is_empty() {
-        // Validated above; the actual commit happens after persistent pieces
-        // are in place, but before any observable dispatch.
-    }
     let instance_id = next_instance_id(world)?;
 
     let mut applied_modifier_sources = Vec::with_capacity(modifier_sources.len());
@@ -1040,8 +1352,8 @@ fn apply_new_instance(
     }
 
     if execute_on_apply
-        && !def.executions.is_empty()
-        && let Err(error) = commit_executions(world, target, &def.executions)
+        && let Err(error) =
+            commit_executions(world, target, &def.executions, def.execution_scaling, 1)
     {
         if let Some(mut attributes) = world.get_mut::<AttributeSet>(target) {
             for source in &modifier_sources {
@@ -1067,20 +1379,20 @@ fn apply_new_instance(
         modifier_sources,
     };
     if let Some(mut active) = world.get_mut::<ActiveEffects>(target) {
-        active.push(instance.clone());
+        active.push(instance);
     } else {
         world
             .entity_mut(target)
-            .insert(ActiveEffects::from_instance(instance.clone()));
+            .insert(ActiveEffects::from_instance(instance));
     }
     schedule_all(
         world,
         target,
-        instance.instance,
-        instance.definition,
-        instance.generation,
-        instance.expire_tick,
-        instance.next_period_tick,
+        instance_id,
+        def.id,
+        0,
+        expire_tick,
+        next_period_tick,
     );
     if def
         .permissions

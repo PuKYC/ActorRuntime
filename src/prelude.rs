@@ -41,8 +41,8 @@ pub use crate::{
     EffectCommand, EffectDeadline, EffectDefinition, EffectDefinitionBuilder, EffectError,
     EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId, EffectModifier,
     EffectPermissions, EffectPlugin, EffectRegistry, EffectRegistryBuilder, EffectRequest,
-    EffectRequirements, EffectSchedule, EffectsPlugin, PeriodPolicy, RemovalPolicy, RemovalReason,
-    StackScope, StackingPolicy,
+    EffectRequirements, EffectSchedule, EffectsPlugin, ExecutionScaling, PeriodFailurePolicy,
+    PeriodPolicy, RemovalPolicy, RemovalReason, StackScope, StackingPolicy,
 };
 
 #[cfg(feature = "tags")]

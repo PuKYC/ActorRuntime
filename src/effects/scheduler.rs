@@ -13,7 +13,6 @@ pub struct EffectDeadline {
     pub tick: u64,
     pub target: Entity,
     pub instance: EffectInstanceId,
-    #[allow(dead_code)]
     pub effect: EffectId,
     pub generation: u64,
     pub kind: DeadlineKind,
@@ -71,6 +70,18 @@ impl EffectSchedule {
             )
         });
         out
+    }
+
+    /// Retain only deadlines accepted by `keep`, removing empty buckets and
+    /// returning the number of discarded deadlines.
+    pub fn compact(&mut self, mut keep: impl FnMut(&EffectDeadline) -> bool) -> usize {
+        let before = self.pending;
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|deadline| keep(deadline));
+            !bucket.is_empty()
+        });
+        self.pending = self.buckets.values().map(Vec::len).sum();
+        before - self.pending
     }
 
     pub fn remove_entity(&mut self, target: Entity) {

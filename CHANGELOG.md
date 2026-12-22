@@ -2,6 +2,15 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.4.6 — Stability Fixes (crate `0.1.0`)
+
+- 直接移除 `ActiveEffects` 组件时，丢弃钩子现在会完整撤销该实体全部效果贡献：移除每个修饰器子来源与标签/权限主来源、清理 `EffectSchedule` 中该实体的截止项与 `DeferredPermissionRemovals` 条目，并发送权限撤销消息，不再留下不可追踪的残留修饰器、标签或权限。新增 `removing_active_effects_revokes_all_contributions` 回归测试。
+- 重复 `ActorOrder` 确定性拒绝：同一目标上相同 `(target, ActorOrder)` 的请求组整体跳过，Apply 请求按 `(effect, instigator)` 稳定排序并发布 `Rejected(EffectError::DuplicateOrder)`；新增 `EffectError::DuplicateOrder` 及不同到达排列一致性和同组 `Clear` 被跳过测试。
+- 新增 `PeriodFailurePolicy { Remove, SkipAndContinue }`（默认 `Remove`）并挂到 `PeriodPolicy.failure_policy`；定时执行失败会发布 `Rejected(error)`：`Remove` 在 PreCollect 以 `Removed(Cleanup)` 移除实例，`SkipAndContinue` 推进 `next_period_tick` 并在到期前继续调度且不发布 `PeriodExecuted`。新增缺少 `AttributeSet` 后重新挂载的生命周期测试与 JSON `period.failure_policy` 配置（`Remove`/`SkipAndContinue` 及 snake_case 别名）。
+- 新增 `ExecutionScaling { Fixed, PerStack }`（默认 `Fixed`）与 `EffectDefinition.execution_scaling` / Builder `.execution_scaling` / JSON `execution_scaling`（含 snake_case 别名）。`PerStack` 将 `Consume`/`Restore` 数量乘以层数：Instant 为 1，`execute_on_apply` 为叠层后的层数，周期执行为当前层数；构建期检查最大层数缩放有限，运行期拒绝非有限缩放值。叠层路径在修改前预检修饰器与执行，提交失败会回滚修饰器变化且不推进层数/刷新事件，并新增 Fixed/PerStack 周期与施加时伤害测试。
+- 新增自适应截止队列压缩：`EffectSchedule::compact` 按实例、定义、代次与 Tick 保留活跃截止项；插件在 `pending > 4096 && pending > live_deadlines * 4` 时安全移出调度表并压缩。高频刷新长跑测试验证待处理项有界且效果语义不变；500 Actor/100 采样下 `high_frequency_refresh` 待处理/失效截止从 v2.4.5 的 55,500/55,000 降至 4,000/3,500，`mixed_combat` 从 57,000/55,000 降至 7,000/5,000。
+- 新增 10,000 Actor/50 采样性能场景数据并记录于 [PERFORMANCE.md](PERFORMANCE.md)；新增同 Tick 多个 Apply/Replace/Dispel 全排列一致性测试、JSON 新字段验收测试与 `PerStack` 构建校验。生命周期事件驱动索引和 `plugin.rs` 子模块拆分作为 P3 后续优化项留待 v2.5 Ability + Effect 集成。
+
 ## v2.4.5 — JSON, Acceptance & Effect Performance (crate `0.1.0`)
 
 - manifest 新增 `effect_files`：模块 `src/assets/mod.rs` 解析效果定义并将属性、标签、能力、状态与权限名称在加载阶段解析为强类型 ID；时长/周期支持 Tick 与毫秒（向上取整且拒绝零），`stacking`、`scope`、`modifiers`、`executions`、`granted_tags`、`effect_tags`、`requirements`、`permissions` 与 `cleanup` 均带校验和路径化错误。

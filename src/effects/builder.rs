@@ -7,7 +7,7 @@ use crate::{AttributeKind, AttributeRegistry, TagId, TagRegistry};
 use super::{
     definition::{EffectDefinition, EffectModifier, EffectPermissions, EffectRequirements},
     error::EffectBuildError,
-    execution::EffectExecution,
+    execution::{EffectExecution, ExecutionScaling},
     id::EffectId,
     registry::{EffectRegistry, EffectRegistryInner},
     stacking::{DurationPolicy, EffectCleanup, PeriodPolicy, StackScope, StackingPolicy},
@@ -24,6 +24,7 @@ pub struct EffectDefinitionBuilder {
     scope: StackScope,
     modifiers: Vec<EffectModifier>,
     executions: Vec<EffectExecution>,
+    execution_scaling: ExecutionScaling,
     granted_tags: Vec<TagId>,
     effect_tags: Vec<TagId>,
     requirements: EffectRequirements,
@@ -41,6 +42,7 @@ impl EffectDefinitionBuilder {
             scope: StackScope::ByTarget,
             modifiers: Vec::new(),
             executions: Vec::new(),
+            execution_scaling: ExecutionScaling::Fixed,
             granted_tags: Vec::new(),
             effect_tags: Vec::new(),
             requirements: EffectRequirements::default(),
@@ -97,6 +99,11 @@ impl EffectDefinitionBuilder {
 
     pub fn execution(mut self, execution: EffectExecution) -> Self {
         self.executions.push(execution);
+        self
+    }
+
+    pub fn execution_scaling(mut self, scaling: ExecutionScaling) -> Self {
+        self.execution_scaling = scaling;
         self
     }
 
@@ -284,6 +291,19 @@ impl EffectRegistryBuilder {
                         "execution amount must be finite and non-negative",
                     ));
                 }
+                if declaration.execution_scaling == ExecutionScaling::PerStack {
+                    let max_stacks = match declaration.stacking {
+                        StackingPolicy::Stack { max_stacks, .. } => max_stacks,
+                        _ => 1,
+                    };
+                    let scaled = amount * f32::from(max_stacks);
+                    if !scaled.is_finite() {
+                        return Err(EffectBuildError::new(
+                            name,
+                            "per-stack execution amount must remain finite at max stacks",
+                        ));
+                    }
+                }
             }
             for tag in declaration
                 .granted_tags
@@ -329,6 +349,7 @@ impl EffectRegistryBuilder {
                 scope: declaration.scope,
                 modifiers: declaration.modifiers.into_boxed_slice(),
                 executions: declaration.executions.into_boxed_slice(),
+                execution_scaling: declaration.execution_scaling,
                 granted_tags: declaration.granted_tags.into_boxed_slice(),
                 effect_tags: declaration.effect_tags.into_boxed_slice(),
                 requirements: declaration.requirements,

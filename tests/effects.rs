@@ -498,6 +498,7 @@ fn periodic_execution_observes_half_open_duration_boundaries() {
                     .period(PeriodPolicy {
                         ticks: 2,
                         execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
                     })
                     .execution(EffectExecution::Consume {
                         attribute: health,
@@ -586,6 +587,7 @@ fn refresh_extends_expiry_but_keeps_period_timing_and_ignores_stale_deadlines() 
                     .period(PeriodPolicy {
                         ticks: 2,
                         execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
                     })
                     .stacking(StackingPolicy::Refresh)
                     .modifier(EffectModifier {
@@ -991,6 +993,7 @@ fn death_and_instigator_cleanup_are_configurable_and_despawn_cleans_schedule() {
                     .period(PeriodPolicy {
                         ticks: 2,
                         execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
                     })
                     .modifier(EffectModifier {
                         attribute: attack,
@@ -1331,7 +1334,8 @@ fn builder_validation_rejects_invalid_effect_definitions() {
                 .infinite()
                 .period(PeriodPolicy {
                     ticks: 0,
-                    execute_on_apply: false
+                    execute_on_apply: false,
+                    failure_policy: PeriodFailurePolicy::Remove
                 })
         )
         .is_err()
@@ -1342,7 +1346,8 @@ fn builder_validation_rejects_invalid_effect_definitions() {
                 .instant()
                 .period(PeriodPolicy {
                     ticks: 1,
-                    execute_on_apply: false
+                    execute_on_apply: false,
+                    failure_policy: PeriodFailurePolicy::Remove
                 })
         )
         .is_err()
@@ -1449,6 +1454,22 @@ fn builder_validation_rejects_invalid_effect_definitions() {
         )
         .is_err()
     );
+    assert!(
+        build(
+            EffectDefinitionBuilder::new("a")
+                .infinite()
+                .stacking(StackingPolicy::Stack {
+                    max_stacks: 2,
+                    refresh_duration: false
+                })
+                .execution(EffectExecution::Consume {
+                    attribute: health,
+                    amount: f32::MAX
+                })
+                .execution_scaling(ExecutionScaling::PerStack)
+        )
+        .is_err()
+    );
 
     // Unknown attribute and tag IDs (indexes from larger registries).
     let mut attr_builder = AttributeRegistry::builder();
@@ -1535,6 +1556,7 @@ fn randomized_actions_match_a_reference_model() {
                     .period(PeriodPolicy {
                         ticks: 2,
                         execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
                     })
                     .stacking(StackingPolicy::Stack {
                         max_stacks: 1,
@@ -1732,6 +1754,7 @@ fn serial_and_parallel_dispatch_produce_identical_effect_state() {
                         .period(PeriodPolicy {
                             ticks: 2,
                             execute_on_apply: false,
+                            failure_policy: PeriodFailurePolicy::Remove,
                         })
                         .execution(EffectExecution::Consume {
                             attribute: health,
@@ -1802,4 +1825,856 @@ fn serial_and_parallel_dispatch_produce_identical_effect_state() {
     let serial = run(ActorDispatchMode::Serial);
     let parallel = run(ActorDispatchMode::Parallel { min_actors: 2 });
     assert_eq!(serial, parallel);
+}
+
+// --- v2.4.6 stability regressions ----------------------------------------------
+
+#[test]
+fn removing_active_effects_revokes_all_contributions() {
+    let mut app = custom_app_runtime(|runtime| {
+        let attrs = runtime.attribute_registry();
+        let tags = runtime.tag_registry();
+        let attack = attrs.id("Attack").unwrap();
+        let speed = attrs.id("MoveSpeed").unwrap();
+        let frozen = tags.id("State.Frozen").unwrap();
+        let attack_cap = runtime.capability_id("attack").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("control")
+                    .ticks(100)
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(5.0),
+                        priority: 0,
+                    })
+                    .modifier(EffectModifier {
+                        attribute: speed,
+                        operation: ModifierOp::Override(0.0),
+                        priority: 100,
+                    })
+                    .granted_tag(frozen)
+                    .permissions(EffectPermissions {
+                        block_capabilities: vec![attack_cap],
+                        ..Default::default()
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(20);
+    let player = spawn_sets(&mut app);
+    let control = effect_id(&app, "control");
+    let attack = attr_id(&app, "Attack");
+    let speed = attr_id(&app, "MoveSpeed");
+    let frozen = app
+        .world()
+        .resource::<ActorRuntime>()
+        .tag_id("State.Frozen")
+        .unwrap();
+    let attack_cap = app
+        .world()
+        .resource::<ActorRuntime>()
+        .capability_id("attack")
+        .unwrap();
+
+    apply(&mut app, player, &mut order, control, None);
+    tick(&mut app);
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(attack),
+        15.0
+    );
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(speed),
+        0.0
+    );
+    assert!(app.world().get::<TagSet>(player).unwrap().has(frozen));
+    assert_eq!(app.world().get::<ActiveEffects>(player).unwrap().len(), 1);
+    assert!(app.world().resource::<EffectSchedule>().pending() > 0);
+    tick(&mut app);
+    assert!(
+        !app.world()
+            .get::<ActorInstance>(player)
+            .unwrap()
+            .has_capability(attack_cap)
+    );
+
+    app.world_mut().entity_mut(player).remove::<ActiveEffects>();
+    assert!(app.world().get::<ActiveEffects>(player).is_none());
+    assert_eq!(app.world().resource::<EffectSchedule>().pending(), 0);
+    tick(&mut app);
+    let attributes = app.world().get::<AttributeSet>(player).unwrap();
+    assert_eq!(attributes.get(attack), 10.0);
+    assert_eq!(attributes.get(speed), 5.0);
+    assert!(!app.world().get::<TagSet>(player).unwrap().has(frozen));
+    assert!(
+        app.world()
+            .get::<ActorInstance>(player)
+            .unwrap()
+            .has_capability(attack_cap)
+    );
+}
+
+#[test]
+fn duplicate_actor_order_groups_are_rejected_deterministically() {
+    fn run(swapped: bool) -> (Vec<EffectEvent>, f32, usize, usize) {
+        let mut app =
+            custom_app(|attrs, tags| {
+                let attack = attrs.id("Attack").unwrap();
+                EffectRegistry::builder(attrs, tags)
+                    .effect(EffectDefinitionBuilder::new("alpha").infinite().modifier(
+                        EffectModifier {
+                            attribute: attack,
+                            operation: ModifierOp::Add(1.0),
+                            priority: 0,
+                        },
+                    ))
+                    .effect(EffectDefinitionBuilder::new("beta").infinite().modifier(
+                        EffectModifier {
+                            attribute: attack,
+                            operation: ModifierOp::Add(2.0),
+                            priority: 0,
+                        },
+                    ))
+                    .build()
+                    .unwrap()
+            });
+        let player = spawn_sets(&mut app);
+        let alpha = effect_id(&app, "alpha");
+        let beta = effect_id(&app, "beta");
+        let order = ActorOrder {
+            producer: 7,
+            sequence: 3,
+        };
+        let effects = if swapped {
+            [beta, alpha]
+        } else {
+            [alpha, beta]
+        };
+        for effect in effects {
+            request(
+                &mut app,
+                player,
+                order,
+                EffectCommand::Apply {
+                    effect,
+                    instigator: None,
+                },
+            );
+        }
+        tick(&mut app);
+        let events = current_events(&mut app);
+        let attack = attr_id(&app, "Attack");
+        let attack_value = app.world().get::<AttributeSet>(player).unwrap().get(attack);
+        let active_len = app
+            .world()
+            .get::<ActiveEffects>(player)
+            .map_or(0, ActiveEffects::len);
+        let pending = app.world().resource::<EffectSchedule>().pending();
+        (events, attack_value, active_len, pending)
+    }
+
+    let normal = run(false);
+    let swapped = run(true);
+    assert_eq!(normal, swapped);
+    assert_eq!(normal.1, 10.0);
+    assert_eq!(normal.2, 0);
+    assert_eq!(normal.3, 0);
+    let rejected: Vec<_> = normal
+        .0
+        .iter()
+        .filter(|event| event.kind == EffectEventKind::Rejected(EffectError::DuplicateOrder))
+        .collect();
+    assert_eq!(rejected.len(), 2);
+    assert!(rejected[0].effect < rejected[1].effect);
+
+    // Non-Apply commands in a duplicate group are skipped as well.
+    let mut app =
+        custom_app(|attrs, tags| {
+            let attack = attrs.id("Attack").unwrap();
+            EffectRegistry::builder(attrs, tags)
+                .effect(
+                    EffectDefinitionBuilder::new("keep")
+                        .infinite()
+                        .modifier(EffectModifier {
+                            attribute: attack,
+                            operation: ModifierOp::Add(1.0),
+                            priority: 0,
+                        }),
+                )
+                .effect(EffectDefinitionBuilder::new("ignored").infinite().modifier(
+                    EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(2.0),
+                        priority: 0,
+                    },
+                ))
+                .build()
+                .unwrap()
+        });
+    let mut order = ActorProducer::new(21);
+    let player = spawn_sets(&mut app);
+    let keep = effect_id(&app, "keep");
+    let ignored = effect_id(&app, "ignored");
+    let attack = attr_id(&app, "Attack");
+    apply(&mut app, player, &mut order, keep, None);
+    tick(&mut app);
+    let duplicate = ActorOrder {
+        producer: 8,
+        sequence: 1,
+    };
+    request(&mut app, player, duplicate, EffectCommand::Clear);
+    request(
+        &mut app,
+        player,
+        duplicate,
+        EffectCommand::Apply {
+            effect: ignored,
+            instigator: None,
+        },
+    );
+    tick(&mut app);
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(attack),
+        11.0
+    );
+    assert!(active_for(&app, player, keep).is_some());
+    assert!(active_for(&app, player, ignored).is_none());
+    let events = current_events(&mut app);
+    assert!(events.iter().any(|event| {
+        event.effect == ignored
+            && event.kind == EffectEventKind::Rejected(EffectError::DuplicateOrder)
+    }));
+}
+
+#[test]
+fn period_failure_policy_removes_or_skips_and_continues() {
+    let mut app = custom_app(|attrs, tags| {
+        let health = attrs.id("Health").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("remove_on_fail")
+                    .infinite()
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 10.0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("skip_on_fail")
+                    .infinite()
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::SkipAndContinue,
+                    })
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 10.0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(22);
+    let remove_target = spawn_sets(&mut app);
+    let skip_target = spawn_sets(&mut app);
+    let remove_effect = effect_id(&app, "remove_on_fail");
+    let skip_effect = effect_id(&app, "skip_on_fail");
+    let health = attr_id(&app, "Health");
+
+    apply(&mut app, remove_target, &mut order, remove_effect, None);
+    apply(&mut app, skip_target, &mut order, skip_effect, None);
+    tick(&mut app); // tick 1: applied, first period at tick 3
+    assert!(active_for(&app, remove_target, remove_effect).is_some());
+    assert!(active_for(&app, skip_target, skip_effect).is_some());
+    tick(&mut app); // tick 2: no period yet
+    let _ = current_events(&mut app);
+
+    app.world_mut()
+        .entity_mut(remove_target)
+        .remove::<AttributeSet>();
+    app.world_mut()
+        .entity_mut(skip_target)
+        .remove::<AttributeSet>();
+    tick(&mut app); // tick 3: periodic execution fails for both
+    assert!(active_for(&app, remove_target, remove_effect).is_none());
+    let skipped = active_for(&app, skip_target, skip_effect).unwrap();
+    assert_eq!(skipped.next_period_tick, Some(5));
+    let events = current_events(&mut app);
+    assert!(events.iter().any(|event| {
+        event.target == remove_target
+            && event.kind == EffectEventKind::Rejected(EffectError::MissingAttributeSet)
+    }));
+    assert!(events.iter().any(|event| {
+        event.target == skip_target
+            && event.kind == EffectEventKind::Rejected(EffectError::MissingAttributeSet)
+    }));
+    assert!(events.iter().any(|event| {
+        event.target == remove_target
+            && event.kind == EffectEventKind::Removed(RemovalReason::Cleanup)
+    }));
+    assert!(!events.iter().any(|event| {
+        event.target == remove_target
+            && event.kind == EffectEventKind::Removed(RemovalReason::Expired)
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == EffectEventKind::PeriodExecuted)
+    );
+
+    let runtime = app.world().resource::<ActorRuntime>();
+    let remove_attrs = AttributeSet::new(runtime.attribute_registry());
+    let skip_attrs = AttributeSet::new(runtime.attribute_registry());
+    app.world_mut()
+        .entity_mut(remove_target)
+        .insert(remove_attrs);
+    app.world_mut().entity_mut(skip_target).insert(skip_attrs);
+    tick(&mut app); // tick 4
+    let _ = current_events(&mut app);
+    tick(&mut app); // tick 5: skipped period succeeds after AttributeSet remount
+    let events = current_events(&mut app);
+    assert!(events.iter().any(|event| {
+        event.target == skip_target && event.kind == EffectEventKind::PeriodExecuted
+    }));
+    assert!(!events.iter().any(|event| {
+        event.target == remove_target && event.kind == EffectEventKind::PeriodExecuted
+    }));
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(skip_target)
+            .unwrap()
+            .get(health),
+        90.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(remove_target)
+            .unwrap()
+            .get(health),
+        100.0
+    );
+    assert!(active_for(&app, skip_target, skip_effect).is_some());
+    assert!(active_for(&app, remove_target, remove_effect).is_none());
+}
+
+#[test]
+fn execution_scaling_scales_periodic_and_execute_on_apply_damage_by_stacks() {
+    let mut app = custom_app(|attrs, tags| {
+        let health = attrs.id("Health").unwrap();
+        let execution = EffectExecution::Consume {
+            attribute: health,
+            amount: 10.0,
+        };
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("fixed_period")
+                    .infinite()
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .stacking(StackingPolicy::Stack {
+                        max_stacks: 5,
+                        refresh_duration: false,
+                    })
+                    .execution(execution),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("per_stack_period")
+                    .infinite()
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .stacking(StackingPolicy::Stack {
+                        max_stacks: 5,
+                        refresh_duration: false,
+                    })
+                    .execution(execution)
+                    .execution_scaling(ExecutionScaling::PerStack),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("fixed_apply")
+                    .infinite()
+                    .period(PeriodPolicy {
+                        ticks: 5,
+                        execute_on_apply: true,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .stacking(StackingPolicy::Stack {
+                        max_stacks: 3,
+                        refresh_duration: false,
+                    })
+                    .execution(execution),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("per_stack_apply")
+                    .infinite()
+                    .period(PeriodPolicy {
+                        ticks: 5,
+                        execute_on_apply: true,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .stacking(StackingPolicy::Stack {
+                        max_stacks: 3,
+                        refresh_duration: false,
+                    })
+                    .execution(execution)
+                    .execution_scaling(ExecutionScaling::PerStack),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(23);
+    let fixed_period_target = spawn_sets(&mut app);
+    let per_stack_period_target = spawn_sets(&mut app);
+    let fixed_apply_target = spawn_sets(&mut app);
+    let per_stack_apply_target = spawn_sets(&mut app);
+    let fixed_period = effect_id(&app, "fixed_period");
+    let per_stack_period = effect_id(&app, "per_stack_period");
+    let fixed_apply = effect_id(&app, "fixed_apply");
+    let per_stack_apply = effect_id(&app, "per_stack_apply");
+    let health = attr_id(&app, "Health");
+
+    for _ in 0..3 {
+        apply(
+            &mut app,
+            fixed_period_target,
+            &mut order,
+            fixed_period,
+            None,
+        );
+        apply(
+            &mut app,
+            per_stack_period_target,
+            &mut order,
+            per_stack_period,
+            None,
+        );
+        apply(&mut app, fixed_apply_target, &mut order, fixed_apply, None);
+        apply(
+            &mut app,
+            per_stack_apply_target,
+            &mut order,
+            per_stack_apply,
+            None,
+        );
+    }
+    tick(&mut app); // tick 1: apply, execute_on_apply for apply variants
+    assert_eq!(
+        active_for(&app, fixed_period_target, fixed_period)
+            .unwrap()
+            .stacks,
+        3
+    );
+    assert_eq!(
+        active_for(&app, per_stack_period_target, per_stack_period)
+            .unwrap()
+            .stacks,
+        3
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(fixed_apply_target)
+            .unwrap()
+            .get(health),
+        70.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(per_stack_apply_target)
+            .unwrap()
+            .get(health),
+        40.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(fixed_period_target)
+            .unwrap()
+            .get(health),
+        100.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(per_stack_period_target)
+            .unwrap()
+            .get(health),
+        100.0
+    );
+
+    tick(&mut app); // tick 2: no period
+    tick(&mut app); // tick 3: period at 3 stacks
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(fixed_period_target)
+            .unwrap()
+            .get(health),
+        90.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(per_stack_period_target)
+            .unwrap()
+            .get(health),
+        70.0
+    );
+
+    for _ in 0..2 {
+        apply(
+            &mut app,
+            fixed_period_target,
+            &mut order,
+            fixed_period,
+            None,
+        );
+        apply(
+            &mut app,
+            per_stack_period_target,
+            &mut order,
+            per_stack_period,
+            None,
+        );
+    }
+    tick(&mut app); // tick 4: stack to 5
+    assert_eq!(
+        active_for(&app, fixed_period_target, fixed_period)
+            .unwrap()
+            .stacks,
+        5
+    );
+    assert_eq!(
+        active_for(&app, per_stack_period_target, per_stack_period)
+            .unwrap()
+            .stacks,
+        5
+    );
+    tick(&mut app); // tick 5: period at 5 stacks
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(fixed_period_target)
+            .unwrap()
+            .get(health),
+        80.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(per_stack_period_target)
+            .unwrap()
+            .get(health),
+        20.0
+    );
+}
+
+#[test]
+fn high_frequency_refresh_compacts_deadlines_without_changing_effects() {
+    let mut app = custom_app(|attrs, tags| {
+        let speed = attrs.id("MoveSpeed").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("haste")
+                    .ticks(100)
+                    .stacking(StackingPolicy::Refresh)
+                    .modifier(EffectModifier {
+                        attribute: speed,
+                        operation: ModifierOp::Add(1.0),
+                        priority: 0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let actors = 512usize;
+    let targets: Vec<_> = (0..actors).map(|_| spawn_sets(&mut app)).collect();
+    let haste = effect_id(&app, "haste");
+    let speed = attr_id(&app, "MoveSpeed");
+    let mut order = ActorProducer::new(24);
+
+    for &target in &targets {
+        apply(&mut app, target, &mut order, haste, None);
+    }
+    tick(&mut app);
+    let mut max_pending = app.world().resource::<EffectSchedule>().pending();
+    for _ in 0..40 {
+        for &target in &targets {
+            apply(&mut app, target, &mut order, haste, None);
+        }
+        tick(&mut app);
+        max_pending = max_pending.max(app.world().resource::<EffectSchedule>().pending());
+    }
+    assert!(
+        max_pending <= 4096,
+        "pending deadlines grew to {max_pending}"
+    );
+    assert!(max_pending < actors * 10);
+    for &target in &targets {
+        let active = app.world().get::<ActiveEffects>(target).unwrap();
+        assert_eq!(active.len(), 1);
+        let effect = active.iter().next().unwrap();
+        assert_eq!(effect.stacks, 1);
+        assert_eq!(effect.definition, haste);
+        assert_eq!(
+            app.world().get::<AttributeSet>(target).unwrap().get(speed),
+            6.0
+        );
+    }
+}
+
+#[test]
+fn same_tick_apply_replace_dispel_requests_are_permutation_invariant() {
+    fn run(permutation: &[usize]) -> (Vec<EffectEvent>, f32, bool, bool, usize) {
+        let mut app = custom_app(|attrs, tags| {
+            let attack = attrs.id("Attack").unwrap();
+            let poisoned = tags.id("Damage.Magic.Fire").unwrap();
+            let frozen = tags.id("State.Frozen").unwrap();
+            EffectRegistry::builder(attrs, tags)
+                .effect(
+                    EffectDefinitionBuilder::new("poison")
+                        .infinite()
+                        .effect_tag(tags.id("State.Stunned").unwrap())
+                        .granted_tag(poisoned)
+                        .modifier(EffectModifier {
+                            attribute: attack,
+                            operation: ModifierOp::Add(1.0),
+                            priority: 0,
+                        }),
+                )
+                .effect(
+                    EffectDefinitionBuilder::new("replace_buff")
+                        .infinite()
+                        .stacking(StackingPolicy::Replace)
+                        .granted_tag(frozen)
+                        .modifier(EffectModifier {
+                            attribute: attack,
+                            operation: ModifierOp::Add(8.0),
+                            priority: 0,
+                        }),
+                )
+                .build()
+                .unwrap()
+        });
+        let player = spawn_sets(&mut app);
+        let poison = effect_id(&app, "poison");
+        let replace_buff = effect_id(&app, "replace_buff");
+        let query = TagQuery::from_tags(
+            app.world().resource::<ActorRuntime>().tag_registry(),
+            ["State.Stunned"],
+        )
+        .unwrap();
+        let commands = [
+            (
+                ActorOrder {
+                    producer: 3,
+                    sequence: 1,
+                },
+                EffectCommand::Apply {
+                    effect: poison,
+                    instigator: None,
+                },
+            ),
+            (
+                ActorOrder {
+                    producer: 3,
+                    sequence: 2,
+                },
+                EffectCommand::Dispel { query },
+            ),
+            (
+                ActorOrder {
+                    producer: 3,
+                    sequence: 3,
+                },
+                EffectCommand::Apply {
+                    effect: replace_buff,
+                    instigator: None,
+                },
+            ),
+            (
+                ActorOrder {
+                    producer: 3,
+                    sequence: 4,
+                },
+                EffectCommand::Apply {
+                    effect: replace_buff,
+                    instigator: None,
+                },
+            ),
+        ];
+        for &index in permutation {
+            let (order, command) = commands[index].clone();
+            request(&mut app, player, order, command);
+        }
+        tick(&mut app);
+        let events = current_events(&mut app);
+        let attack = attr_id(&app, "Attack");
+        let attack_value = app.world().get::<AttributeSet>(player).unwrap().get(attack);
+        let poisoned = app
+            .world()
+            .resource::<ActorRuntime>()
+            .tag_id("Damage.Magic.Fire")
+            .unwrap();
+        let frozen = app
+            .world()
+            .resource::<ActorRuntime>()
+            .tag_id("State.Frozen")
+            .unwrap();
+        let tags = app.world().get::<TagSet>(player).unwrap();
+        let has_poisoned = tags.has(poisoned);
+        let has_frozen = tags.has(frozen);
+        let active_len = app
+            .world()
+            .get::<ActiveEffects>(player)
+            .map_or(0, ActiveEffects::len);
+        (events, attack_value, has_poisoned, has_frozen, active_len)
+    }
+
+    let base = run(&[0, 1, 2, 3]);
+    assert_eq!(base.1, 18.0);
+    assert!(!base.2);
+    assert!(base.3);
+    assert_eq!(base.4, 1);
+    let mut permutation = [0usize, 1, 2, 3];
+    fn permutations(items: &mut [usize], k: usize, out: &mut Vec<Vec<usize>>) {
+        if k == 1 {
+            out.push(items.to_vec());
+            return;
+        }
+        permutations(items, k - 1, out);
+        for i in 0..k - 1 {
+            if k.is_multiple_of(2) {
+                items.swap(i, k - 1);
+            } else {
+                items.swap(0, k - 1);
+            }
+            permutations(items, k - 1, out);
+        }
+    }
+    let mut all = Vec::new();
+    permutations(&mut permutation, 4, &mut all);
+    assert_eq!(all.len(), 24);
+    for permutation in all {
+        assert_eq!(run(&permutation), base, "permutation {permutation:?}");
+    }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dst.join(entry.file_name()))?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn json_effect_fields_configure_execution_scaling_and_period_failure_policy() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "actor_runtime_effect_json_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let demo_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo");
+    let demo_dst = root.join("demo");
+    copy_dir_all(&demo_src, &demo_dst).unwrap();
+    std::fs::write(
+        demo_dst.join("effects.json"),
+        r#"{
+            "effects": [
+                {
+                    "id": "json_poison",
+                    "duration": "infinite",
+                    "period": {
+                        "ticks": 2,
+                        "execute_on_apply": false,
+                        "failure_policy": "skip_and_continue"
+                    },
+                    "stacking": {
+                        "type": "Stack",
+                        "max_stacks": 3,
+                        "refresh_duration": false,
+                        "scope": "ByTarget"
+                    },
+                    "execution_scaling": "per_stack",
+                    "executions": [
+                        {
+                            "operation": "Consume",
+                            "attribute": "Health",
+                            "amount": 10.0
+                        }
+                    ]
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let runtime =
+        load_actor_runtime(demo_dst.join("manifest.json"), &CallbackRegistry::demo()).unwrap();
+    let mut app = App::new();
+    app.insert_resource(runtime)
+        .insert_resource(RuntimeSettings {
+            fixed_timestep: Duration::from_millis(10),
+            ..Default::default()
+        })
+        .add_plugins((ActorRuntimePlugin, EffectPlugin));
+
+    let mut order = ActorProducer::new(25);
+    let player = spawn_sets(&mut app);
+    let json_poison = effect_id(&app, "json_poison");
+    let health = attr_id(&app, "Health");
+    apply(&mut app, player, &mut order, json_poison, None);
+    apply(&mut app, player, &mut order, json_poison, None);
+    tick(&mut app); // tick 1: two stacks, next period tick 3
+    assert_eq!(active_for(&app, player, json_poison).unwrap().stacks, 2);
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(health),
+        100.0
+    );
+    tick(&mut app); // tick 2
+    let _ = current_events(&mut app);
+    app.world_mut().entity_mut(player).remove::<AttributeSet>();
+    tick(&mut app); // tick 3: execution fails, SkipAndContinue advances to tick 5
+    let effect = active_for(&app, player, json_poison).unwrap();
+    assert_eq!(effect.next_period_tick, Some(5));
+    let events = current_events(&mut app);
+    assert!(events.iter().any(|event| {
+        event.kind == EffectEventKind::Rejected(EffectError::MissingAttributeSet)
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| { event.kind == EffectEventKind::PeriodExecuted })
+    );
+    let runtime = app.world().resource::<ActorRuntime>();
+    let attributes = AttributeSet::new(runtime.attribute_registry());
+    app.world_mut().entity_mut(player).insert(attributes);
+    tick(&mut app); // tick 4
+    let _ = current_events(&mut app);
+    tick(&mut app); // tick 5: two stacks * 10 damage
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(health),
+        80.0
+    );
+    let events = current_events(&mut app);
+    assert!(
+        events
+            .iter()
+            .any(|event| { event.kind == EffectEventKind::PeriodExecuted })
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

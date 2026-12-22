@@ -6,7 +6,7 @@ use crate::{
 };
 
 use super::{
-    execution::EffectExecution,
+    execution::{EffectExecution, ExecutionScaling},
     id::EffectId,
     stacking::{DurationPolicy, EffectCleanup, PeriodPolicy, StackScope, StackingPolicy},
 };
@@ -76,6 +76,7 @@ pub struct EffectDefinition {
     pub scope: StackScope,
     pub modifiers: Box<[EffectModifier]>,
     pub executions: Box<[EffectExecution]>,
+    pub execution_scaling: ExecutionScaling,
     pub granted_tags: Box<[TagId]>,
     pub effect_tags: Box<[TagId]>,
     pub requirements: EffectRequirements,
