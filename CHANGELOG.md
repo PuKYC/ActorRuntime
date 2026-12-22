@@ -2,6 +2,15 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.4.7 — Gameplay Effect Performance & Runtime Hardening (crate `0.1.0`)
+
+- 性能观测：新增 `perf-effects = ["effects"]` feature、公开资源 `EffectPerfStats`（生命周期、截止处理、请求排序、校验、应用、移除、执行、权限、压缩与属性结算各阶段纳秒耗时）和 `EffectCounters`（应用/移除/刷新/叠层/周期/拒绝、生命周期扫描、截止处理与压缩次数）。未启用 `perf-effects` 时计时标记编译为空操作，资源类型仍可用于工具读取；示例压测可使用 `full` 或显式 feature 独立构建。
+- 模块拆分：`src/effects/` 将权威运行时按职责拆为 `application`、`dispatch`、`validation`、`lifecycle`、`contribution`、`periodic`、`scratch`（与既有的 `scheduler` / `metrics` / `plugin` 并列），保持公开类型、事件、请求顺序与既有语义不变。
+- 缓冲区复用：`ActiveEffect::modifier_sources` 改为内联 `ModifierSources = SmallVec<[SourceToken; 2]>`（crate 根与 prelude 导出）；`EffectScratch` 资源通过 `World::resource_scope` 复用请求、截止项、移除与目标缓冲；属性结算新增 `AttributeSet::recalculate_into(&mut Vec<AttributeChange>)` 并由插件用 `Local` 缓冲复用；多 `Execution` 原子提交改用 `ExecutionScratch` 记录资源写入并通过 `set_base` 一次提交，不再克隆整份 `AttributeSet`；`EffectSchedule::take_due_into` 复用到期缓冲。
+- 增量截止记账：`EffectSchedule` 为每个 `(target, instance, kind)` 维护 `live_index` 并按实体维护 `by_target` 索引；刷新/重插物理替换旧活跃截止项、移除实例 O(1) 取消，`take_due_into`、`compact`、`remove_entity` 与新增 `remove_entities` 增量维护 `pending/live/stale`；新增公开 `pending()/live()/stale()` 与 `remove_entities`。`compact_effect_schedule_if_needed` 直接读取增量 `live()`，不再全扫 `ActiveEffects`；高频刷新不再在队列中积累失效代次（`stale_deadlines` 接近 0）。
+- 批处理生命周期与实体移除：dispatcher 串行与并行提交统一收集本 Tick 死亡目标，经 `ActorEffects::take_deaths_into` 交给生命周期清理；`InstigatorIndex` 反向索引记录施加者到可移除效果实例的映射，施加者标记组件在 despawn 时入队丢失事件并确定性排序清理；`ActiveEffects` 插入钩子以精确 `(Entity, EffectInstanceId)` 排队校验，`PendingEffectCleanup` 记录实例级失效/丢失事件，支持直接移除并同 Tick 重插组件时不误删新实例；丢弃钩子改为 `take_instances` 搬移实例，保持 `ActiveEffects` 移除后立即清空 `EffectSchedule.pending()` 并完整撤销贡献。正常 Tick 不再全扫所有 `ActiveEffects`，仅在注册表替换/首次建立索引时兜底全量校验；清理顺序与缺失定义、死亡、施加者丢失策略保持既有语义。
+- 差分与压测：`tests/effects.rs` 新增 `incremental_deadline_counts_match_full_scan`、`lifecycle_index_matches_reference_model`、`mass_despawn_leaves_no_schedule_references`、`reinsert_active_effects_preserves_new_instances`、`execution_scratch_matches_clone_reference` 与 `schedule_compaction_preserves_event_order` 回归测试；`examples/effect_perf.rs` 在原有 7 个场景外新增 `idle_permanent`、`sparse_updates`、`mass_despawn`、`mass_death`、`instigator_loss`、`multi_execution`、`long_refresh`、`mass_dispel` 与 `component_reinsert`，`stale_deadlines` 直接读取调度器增量统计。500/1000 与 10,000/500 Release 结果及分阶段数据记录见 [PERFORMANCE.md](PERFORMANCE.md)。
+
 ## v2.4.6 — Stability Fixes (crate `0.1.0`)
 
 - 直接移除 `ActiveEffects` 组件时，丢弃钩子现在会完整撤销该实体全部效果贡献：移除每个修饰器子来源与标签/权限主来源、清理 `EffectSchedule` 中该实体的截止项与 `DeferredPermissionRemovals` 条目，并发送权限撤销消息，不再留下不可追踪的残留修饰器、标签或权限。新增 `removing_active_effects_revokes_all_contributions` 回归测试。
@@ -9,7 +18,7 @@ ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate �
 - 新增 `PeriodFailurePolicy { Remove, SkipAndContinue }`（默认 `Remove`）并挂到 `PeriodPolicy.failure_policy`；定时执行失败会发布 `Rejected(error)`：`Remove` 在 PreCollect 以 `Removed(Cleanup)` 移除实例，`SkipAndContinue` 推进 `next_period_tick` 并在到期前继续调度且不发布 `PeriodExecuted`。新增缺少 `AttributeSet` 后重新挂载的生命周期测试与 JSON `period.failure_policy` 配置（`Remove`/`SkipAndContinue` 及 snake_case 别名）。
 - 新增 `ExecutionScaling { Fixed, PerStack }`（默认 `Fixed`）与 `EffectDefinition.execution_scaling` / Builder `.execution_scaling` / JSON `execution_scaling`（含 snake_case 别名）。`PerStack` 将 `Consume`/`Restore` 数量乘以层数：Instant 为 1，`execute_on_apply` 为叠层后的层数，周期执行为当前层数；构建期检查最大层数缩放有限，运行期拒绝非有限缩放值。叠层路径在修改前预检修饰器与执行，提交失败会回滚修饰器变化且不推进层数/刷新事件，并新增 Fixed/PerStack 周期与施加时伤害测试。
 - 新增自适应截止队列压缩：`EffectSchedule::compact` 按实例、定义、代次与 Tick 保留活跃截止项；插件在 `pending > 4096 && pending > live_deadlines * 4` 时安全移出调度表并压缩。高频刷新长跑测试验证待处理项有界且效果语义不变；500 Actor/100 采样下 `high_frequency_refresh` 待处理/失效截止从 v2.4.5 的 55,500/55,000 降至 4,000/3,500，`mixed_combat` 从 57,000/55,000 降至 7,000/5,000。
-- 新增 10,000 Actor/50 采样性能场景数据并记录于 [PERFORMANCE.md](PERFORMANCE.md)；新增同 Tick 多个 Apply/Replace/Dispel 全排列一致性测试、JSON 新字段验收测试与 `PerStack` 构建校验。生命周期事件驱动索引和 `plugin.rs` 子模块拆分作为 P3 后续优化项留待 v2.5 Ability + Effect 集成。
+- 新增 10,000 Actor/50 采样性能场景数据并记录于 [PERFORMANCE.md](PERFORMANCE.md)；新增同 Tick 多个 Apply/Replace/Dispel 全排列一致性测试、JSON 新字段验收测试与 `PerStack` 构建校验。生命周期事件驱动索引和 `plugin.rs` 子模块拆分当时作为 P3 后续优化项，已由 v2.4.7 完成。
 
 ## v2.4.5 — JSON, Acceptance & Effect Performance (crate `0.1.0`)
 

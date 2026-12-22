@@ -1,10 +1,12 @@
 //! Gameplay Effect System benchmark harness.
 //!
 //! Scenarios cover an empty baseline, permanent gear, timed buffs, periodic
-//! poison, same-tick expirations, high-frequency refreshes, and mixed combat.
-//! For each scenario the harness reports P50/P95/P99 tick latency, allocation
-//! calls/bytes per tick, active effect storage, pending deadlines, and stale
-//! deadlines left by refresh generations.
+//! poison, same-tick expirations, high-frequency refreshes, mixed combat, and
+//! v2.4.7 stress cases for idle storage, sparse updates, mass despawn/death,
+//! instigator loss, multi-execution, long refreshes, dispels, and component
+//! reinsertion. For each scenario the harness reports P50/P95/P99 tick latency,
+//! allocation calls/bytes per tick, active effect storage, pending deadlines,
+//! and stale deadlines left by refresh generations.
 //!
 //! Run with:
 //! `cargo run --release --example effect_perf -- [actors] [samples]`
@@ -86,10 +88,19 @@ enum Scenario {
     SameTickExpirations,
     HighFrequencyRefresh,
     MixedCombat,
+    IdlePermanent,
+    SparseUpdates,
+    MassDespawn,
+    MassDeath,
+    InstigatorLoss,
+    MultiExecution,
+    LongRefresh,
+    MassDispel,
+    ComponentReinsert,
 }
 
 impl Scenario {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 16] = [
         Self::Baseline,
         Self::PermanentGear,
         Self::Buffs,
@@ -97,6 +108,15 @@ impl Scenario {
         Self::SameTickExpirations,
         Self::HighFrequencyRefresh,
         Self::MixedCombat,
+        Self::IdlePermanent,
+        Self::SparseUpdates,
+        Self::MassDespawn,
+        Self::MassDeath,
+        Self::InstigatorLoss,
+        Self::MultiExecution,
+        Self::LongRefresh,
+        Self::MassDispel,
+        Self::ComponentReinsert,
     ];
 
     fn name(self) -> &'static str {
@@ -108,18 +128,74 @@ impl Scenario {
             Self::SameTickExpirations => "same_tick_expirations",
             Self::HighFrequencyRefresh => "high_frequency_refresh",
             Self::MixedCombat => "mixed_combat",
+            Self::IdlePermanent => "idle_permanent",
+            Self::SparseUpdates => "sparse_updates",
+            Self::MassDespawn => "mass_despawn",
+            Self::MassDeath => "mass_death",
+            Self::InstigatorLoss => "instigator_loss",
+            Self::MultiExecution => "multi_execution",
+            Self::LongRefresh => "long_refresh",
+            Self::MassDispel => "mass_dispel",
+            Self::ComponentReinsert => "component_reinsert",
         }
     }
 
-    fn expected_active(self, actors: usize) -> Option<usize> {
+    fn batch(actors: usize, divisor: usize) -> usize {
+        (actors / divisor).max(1)
+    }
+
+    fn expected_active(self, actors: usize, iteration: usize) -> Option<usize> {
+        let batch = Self::batch(actors, 10);
+        let half = Self::batch(actors, 2);
         match self {
             Self::Baseline => Some(0),
-            Self::PermanentGear | Self::Buffs | Self::Poison | Self::HighFrequencyRefresh => {
-                Some(actors)
-            }
+            Self::PermanentGear
+            | Self::Buffs
+            | Self::Poison
+            | Self::HighFrequencyRefresh
+            | Self::IdlePermanent
+            | Self::LongRefresh
+            | Self::ComponentReinsert => Some(actors),
+            Self::SparseUpdates => Some(actors * 2),
             Self::SameTickExpirations => Some(0),
             Self::MixedCombat => Some(actors * 4),
+            Self::MassDespawn => Some((actors + batch) * 2),
+            Self::MassDeath | Self::MassDispel => Some(if iteration.is_multiple_of(2) {
+                actors - half
+            } else {
+                actors
+            }),
+            Self::InstigatorLoss => Some(if iteration.is_multiple_of(2) {
+                0
+            } else {
+                actors
+            }),
+            Self::MultiExecution => Some(0),
         }
+    }
+}
+
+#[derive(Resource, Default)]
+struct PerfQueues {
+    despawn: Vec<Entity>,
+    reinsert: Vec<Entity>,
+}
+
+#[derive(Default)]
+struct ScenarioState {
+    instigator: Option<Entity>,
+    temp_entities: Vec<Entity>,
+}
+
+fn perf_despawn(mut commands: Commands, mut queues: ResMut<PerfQueues>) {
+    for entity in queues.despawn.drain(..) {
+        commands.entity(entity).despawn();
+    }
+}
+
+fn perf_reinsert(mut commands: Commands, mut queues: ResMut<PerfQueues>) {
+    for entity in queues.reinsert.drain(..) {
+        commands.entity(entity).remove::<ActiveEffects>();
     }
 }
 
@@ -128,6 +204,12 @@ struct EffectIds {
     buff: EffectId,
     poison: EffectId,
     temp: EffectId,
+    aura: EffectId,
+    mortal: EffectId,
+    bound: EffectId,
+    multi_instant: EffectId,
+    long_buff: EffectId,
+    dispellable: EffectId,
 }
 
 fn build_registry(runtime: &ActorRuntime) -> (EffectRegistry, EffectIds) {
@@ -157,7 +239,7 @@ fn build_registry(runtime: &ActorRuntime) -> (EffectRegistry, EffectIds) {
         )
         .effect(
             EffectDefinitionBuilder::new("buff")
-                .ticks(500)
+                .ticks(100_000)
                 .stacking(StackingPolicy::Refresh)
                 .modifier(EffectModifier {
                     attribute: move_speed,
@@ -196,6 +278,85 @@ fn build_registry(runtime: &ActorRuntime) -> (EffectRegistry, EffectIds) {
                     priority: 0,
                 }),
         )
+        .effect(
+            EffectDefinitionBuilder::new("aura")
+                .infinite()
+                .stacking(StackingPolicy::Independent)
+                .modifier(EffectModifier {
+                    attribute: attack,
+                    operation: ModifierOp::Add(1.0),
+                    priority: 0,
+                }),
+        )
+        .effect(
+            EffectDefinitionBuilder::new("mortal")
+                .infinite()
+                .stacking(StackingPolicy::Refresh)
+                .cleanup(EffectCleanup {
+                    on_death: RemovalPolicy::Remove,
+                    on_instigator_lost: RemovalPolicy::Remove,
+                })
+                .modifier(EffectModifier {
+                    attribute: attack,
+                    operation: ModifierOp::Add(2.0),
+                    priority: 0,
+                }),
+        )
+        .effect(
+            EffectDefinitionBuilder::new("bound")
+                .infinite()
+                .stacking(StackingPolicy::Refresh)
+                .cleanup(EffectCleanup {
+                    on_death: RemovalPolicy::Remove,
+                    on_instigator_lost: RemovalPolicy::Remove,
+                })
+                .modifier(EffectModifier {
+                    attribute: move_speed,
+                    operation: ModifierOp::Add(1.0),
+                    priority: 0,
+                }),
+        )
+        .effect(
+            EffectDefinitionBuilder::new("multi_instant")
+                .instant()
+                .execution(EffectExecution::Consume {
+                    attribute: health,
+                    amount: 1.0,
+                })
+                .execution(EffectExecution::Restore {
+                    attribute: health,
+                    amount: 1.0,
+                })
+                .execution(EffectExecution::Consume {
+                    attribute: health,
+                    amount: 1.0,
+                })
+                .execution(EffectExecution::Restore {
+                    attribute: health,
+                    amount: 1.0,
+                }),
+        )
+        .effect(
+            EffectDefinitionBuilder::new("long_buff")
+                .ticks(100_000)
+                .stacking(StackingPolicy::Refresh)
+                .modifier(EffectModifier {
+                    attribute: move_speed,
+                    operation: ModifierOp::Add(2.0),
+                    priority: 0,
+                }),
+        )
+        .effect(
+            EffectDefinitionBuilder::new("dispellable")
+                .ticks(100_000)
+                .stacking(StackingPolicy::Independent)
+                .effect_tag(stunned)
+                .modifier(EffectModifier {
+                    attribute: attack,
+                    operation: ModifierOp::Add(1.0),
+                    priority: 0,
+                }),
+        )
         .build()
         .expect("valid perf effect definitions");
     let ids = EffectIds {
@@ -203,6 +364,12 @@ fn build_registry(runtime: &ActorRuntime) -> (EffectRegistry, EffectIds) {
         buff: registry.id("buff").unwrap(),
         poison: registry.id("poison").unwrap(),
         temp: registry.id("temp").unwrap(),
+        aura: registry.id("aura").unwrap(),
+        mortal: registry.id("mortal").unwrap(),
+        bound: registry.id("bound").unwrap(),
+        multi_instant: registry.id("multi_instant").unwrap(),
+        long_buff: registry.id("long_buff").unwrap(),
+        dispellable: registry.id("dispellable").unwrap(),
     };
     (registry, ids)
 }
@@ -217,21 +384,32 @@ fn spawn_app(actors: usize) -> (App, Vec<Entity>, EffectIds, ActorProducer) {
             fixed_timestep: STEP,
             ..Default::default()
         })
-        .add_plugins((ActorRuntimePlugin, EffectPlugin));
+        .insert_resource(PerfQueues::default())
+        .add_plugins((ActorRuntimePlugin, EffectPlugin))
+        .add_systems(
+            FixedUpdate,
+            (perf_despawn, perf_reinsert)
+                .chain()
+                .in_set(ActorSet::Collect),
+        );
 
+    let mut entities = Vec::with_capacity(actors);
+    for _ in 0..actors {
+        entities.push(spawn_actor_with_sets(&mut app));
+    }
+    (app, entities, ids, ActorProducer::new(1))
+}
+
+fn spawn_actor_with_sets(app: &mut App) -> Entity {
     let runtime = app.world().resource::<ActorRuntime>();
     let archetype = runtime.archetype_id("player").unwrap();
     let attributes = runtime.attribute_registry().clone();
     let tags = runtime.tag_registry().clone();
-    let mut entities = Vec::with_capacity(actors);
-    for _ in 0..actors {
-        let entity = spawn_actor(app.world_mut(), archetype).unwrap();
-        app.world_mut()
-            .entity_mut(entity)
-            .insert((AttributeSet::new(&attributes), TagSet::new(&tags)));
-        entities.push(entity);
-    }
-    (app, entities, ids, ActorProducer::new(1))
+    let entity = spawn_actor(app.world_mut(), archetype).unwrap();
+    app.world_mut()
+        .entity_mut(entity)
+        .insert((AttributeSet::new(&attributes), TagSet::new(&tags)));
+    entity
 }
 
 fn write_command(
@@ -295,13 +473,7 @@ impl Metrics {
 }
 
 fn inspect(app: &App) -> Metrics {
-    let now = app
-        .world()
-        .get_resource::<ActorEffects>()
-        .map_or(0, ActorEffects::tick);
     let mut metrics = Metrics::default();
-    let mut live_deadlines = 0usize;
-
     let world = app.world();
     let mut query = world.try_query::<&ActiveEffects>().unwrap();
     for active in query.iter(world) {
@@ -313,25 +485,12 @@ fn inspect(app: &App) -> Metrics {
             metrics.modifier_sources += effect.modifier_sources.len();
             metrics.storage_bytes +=
                 effect.modifier_sources.capacity() * std::mem::size_of::<SourceToken>();
-            let mut expected = 0usize;
-            if let Some(expire) = effect.expire_tick
-                && expire > now
-            {
-                expected += 1;
-            }
-            if let Some(next) = effect.next_period_tick
-                && next > now
-                && effect.expire_tick.is_none_or(|expire| next < expire)
-            {
-                expected += 1;
-            }
-            live_deadlines += expected;
         }
     }
-    metrics.pending_deadlines = world
-        .get_resource::<EffectSchedule>()
-        .map_or(0, EffectSchedule::pending);
-    metrics.stale_deadlines = metrics.pending_deadlines.saturating_sub(live_deadlines);
+    if let Some(schedule) = world.get_resource::<EffectSchedule>() {
+        metrics.pending_deadlines = schedule.pending();
+        metrics.stale_deadlines = schedule.stale();
+    }
     metrics
 }
 
@@ -346,36 +505,38 @@ fn setup_scenario(
     actors: &[Entity],
     ids: &EffectIds,
     order: &mut ActorProducer,
+    state: &mut ScenarioState,
 ) {
+    let apply = |app: &mut App,
+                 order: &mut ActorProducer,
+                 targets: &[Entity],
+                 effect: EffectId,
+                 instigator: Option<Entity>| {
+        for &target in targets {
+            app.world_mut().write_message(EffectRequest {
+                target,
+                order: order.next_order(),
+                command: EffectCommand::Apply { effect, instigator },
+            });
+        }
+    };
     match scenario {
         Scenario::Baseline => {}
         Scenario::PermanentGear => {
-            write_command(app, actors, order, || EffectCommand::Apply {
-                effect: ids.gear,
-                instigator: None,
-            });
+            apply(app, order, actors, ids.gear, None);
             unmeasured_tick(app);
         }
         Scenario::Buffs => {
-            write_command(app, actors, order, || EffectCommand::Apply {
-                effect: ids.buff,
-                instigator: None,
-            });
+            apply(app, order, actors, ids.buff, None);
             unmeasured_tick(app);
         }
         Scenario::Poison => {
-            write_command(app, actors, order, || EffectCommand::Apply {
-                effect: ids.poison,
-                instigator: None,
-            });
+            apply(app, order, actors, ids.poison, None);
             unmeasured_tick(app);
         }
         Scenario::SameTickExpirations => {}
         Scenario::HighFrequencyRefresh => {
-            write_command(app, actors, order, || EffectCommand::Apply {
-                effect: ids.buff,
-                instigator: None,
-            });
+            apply(app, order, actors, ids.buff, None);
             unmeasured_tick(app);
         }
         Scenario::MixedCombat => {
@@ -393,18 +554,62 @@ fn setup_scenario(
             }
             unmeasured_tick(app);
         }
+        Scenario::IdlePermanent => {
+            apply(app, order, actors, ids.aura, None);
+            unmeasured_tick(app);
+        }
+        Scenario::SparseUpdates => {
+            apply(app, order, actors, ids.gear, None);
+            apply(app, order, actors, ids.buff, None);
+            unmeasured_tick(app);
+        }
+        Scenario::MassDespawn => {
+            apply(app, order, actors, ids.gear, None);
+            apply(app, order, actors, ids.buff, None);
+            unmeasured_tick(app);
+        }
+        Scenario::MassDeath => {
+            apply(app, order, actors, ids.mortal, None);
+            unmeasured_tick(app);
+        }
+        Scenario::InstigatorLoss => {
+            let instigator = spawn_actor_with_sets(app);
+            state.instigator = Some(instigator);
+            apply(app, order, actors, ids.bound, Some(instigator));
+            unmeasured_tick(app);
+        }
+        Scenario::MultiExecution => {}
+        Scenario::LongRefresh => {
+            apply(app, order, actors, ids.long_buff, None);
+            unmeasured_tick(app);
+        }
+        Scenario::MassDispel => {
+            apply(app, order, actors, ids.dispellable, None);
+            unmeasured_tick(app);
+        }
+        Scenario::ComponentReinsert => {
+            apply(app, order, actors, ids.gear, None);
+            unmeasured_tick(app);
+        }
     }
 }
 
 fn stage_sample(
     scenario: Scenario,
+    iteration: usize,
     app: &mut App,
     actors: &[Entity],
     ids: &EffectIds,
     order: &mut ActorProducer,
+    state: &mut ScenarioState,
 ) {
     match scenario {
-        Scenario::Baseline | Scenario::PermanentGear | Scenario::Buffs | Scenario::Poison => {}
+        Scenario::Baseline
+        | Scenario::PermanentGear
+        | Scenario::Buffs
+        | Scenario::Poison
+        | Scenario::IdlePermanent
+        | Scenario::LongRefresh => {}
         Scenario::SameTickExpirations => {
             write_command(app, actors, order, || EffectCommand::Apply {
                 effect: ids.temp,
@@ -428,6 +633,147 @@ fn stage_sample(
                 instigator: None,
             });
         }
+        Scenario::SparseUpdates => {
+            let count = Scenario::batch(actors.len(), 100);
+            let start = (iteration * count) % actors.len();
+            for offset in 0..count {
+                let target = actors[(start + offset) % actors.len()];
+                app.world_mut().write_message(EffectRequest {
+                    target,
+                    order: order.next_order(),
+                    command: EffectCommand::Apply {
+                        effect: ids.buff,
+                        instigator: None,
+                    },
+                });
+            }
+        }
+        Scenario::MassDespawn => {
+            {
+                let mut queue = app.world_mut().resource_mut::<PerfQueues>();
+                queue.despawn.append(&mut state.temp_entities);
+            }
+            let batch = Scenario::batch(actors.len(), 10);
+            for _ in 0..batch {
+                let entity = spawn_actor_with_sets(app);
+                state.temp_entities.push(entity);
+                for effect in [ids.gear, ids.buff] {
+                    app.world_mut().write_message(EffectRequest {
+                        target: entity,
+                        order: order.next_order(),
+                        command: EffectCommand::Apply {
+                            effect,
+                            instigator: None,
+                        },
+                    });
+                }
+            }
+        }
+        Scenario::MassDeath => {
+            let half = Scenario::batch(actors.len(), 2);
+            if iteration.is_multiple_of(2) {
+                for &target in &actors[..half] {
+                    app.world_mut().write_message(ActorMessage {
+                        target,
+                        order: order.next_order(),
+                        event: ActorEvent::Die,
+                    });
+                }
+            } else {
+                for &target in &actors[..half] {
+                    app.world_mut().write_message(ActorMessage {
+                        target,
+                        order: order.next_order(),
+                        event: ActorEvent::Revive,
+                    });
+                    app.world_mut().write_message(EffectRequest {
+                        target,
+                        order: order.next_order(),
+                        command: EffectCommand::Apply {
+                            effect: ids.mortal,
+                            instigator: None,
+                        },
+                    });
+                }
+            }
+        }
+        Scenario::InstigatorLoss => {
+            if iteration.is_multiple_of(2) {
+                if let Some(instigator) = state.instigator.take() {
+                    app.world_mut()
+                        .resource_mut::<PerfQueues>()
+                        .despawn
+                        .push(instigator);
+                }
+            } else {
+                let instigator = spawn_actor_with_sets(app);
+                state.instigator = Some(instigator);
+                for &target in actors {
+                    app.world_mut().write_message(EffectRequest {
+                        target,
+                        order: order.next_order(),
+                        command: EffectCommand::Apply {
+                            effect: ids.bound,
+                            instigator: Some(instigator),
+                        },
+                    });
+                }
+            }
+        }
+        Scenario::MultiExecution => {
+            write_command(app, actors, order, || EffectCommand::Apply {
+                effect: ids.multi_instant,
+                instigator: None,
+            });
+        }
+        Scenario::MassDispel => {
+            let half = Scenario::batch(actors.len(), 2);
+            if iteration.is_multiple_of(2) {
+                let query = {
+                    let runtime = app.world().resource::<ActorRuntime>();
+                    TagQuery::from_tags(runtime.tag_registry(), ["State.Stunned"]).unwrap()
+                };
+                for &target in &actors[..half] {
+                    app.world_mut().write_message(EffectRequest {
+                        target,
+                        order: order.next_order(),
+                        command: EffectCommand::Dispel {
+                            query: query.clone(),
+                        },
+                    });
+                }
+            } else {
+                for &target in &actors[..half] {
+                    app.world_mut().write_message(EffectRequest {
+                        target,
+                        order: order.next_order(),
+                        command: EffectCommand::Apply {
+                            effect: ids.dispellable,
+                            instigator: None,
+                        },
+                    });
+                }
+            }
+        }
+        Scenario::ComponentReinsert => {
+            let batch = Scenario::batch(actors.len(), 10);
+            let start = (iteration * batch) % actors.len();
+            for offset in 0..batch {
+                let target = actors[(start + offset) % actors.len()];
+                app.world_mut()
+                    .resource_mut::<PerfQueues>()
+                    .reinsert
+                    .push(target);
+                app.world_mut().write_message(EffectRequest {
+                    target,
+                    order: order.next_order(),
+                    command: EffectCommand::Apply {
+                        effect: ids.gear,
+                        instigator: None,
+                    },
+                });
+            }
+        }
     }
 }
 
@@ -443,25 +789,41 @@ struct Row {
 
 fn run_scenario(scenario: Scenario, actors: usize, samples: usize) -> Row {
     let (mut app, entities, ids, mut order) = spawn_app(actors);
-    setup_scenario(scenario, &mut app, &entities, &ids, &mut order);
+    let mut scenario_state = ScenarioState::default();
+    setup_scenario(
+        scenario,
+        &mut app,
+        &entities,
+        &ids,
+        &mut order,
+        &mut scenario_state,
+    );
 
     let mut durations = Vec::with_capacity(samples);
     let mut total_calls = 0u128;
     let mut total_bytes = 0u128;
     let mut metrics = Metrics::default();
-    for sample in 0..(WARMUP + samples) {
-        stage_sample(scenario, &mut app, &entities, &ids, &mut order);
+    for iteration in 0..(WARMUP + samples) {
+        stage_sample(
+            scenario,
+            iteration,
+            &mut app,
+            &entities,
+            &ids,
+            &mut order,
+            &mut scenario_state,
+        );
         let (elapsed, calls, bytes) = measured_tick(&mut app);
-        if sample >= WARMUP {
+        if iteration >= WARMUP {
             durations.push(elapsed);
             total_calls += u128::from(calls);
             total_bytes += u128::from(bytes);
             let snapshot = inspect(&app);
-            if let Some(expected) = scenario.expected_active(actors) {
+            if let Some(expected) = scenario.expected_active(actors, iteration) {
                 assert_eq!(
                     snapshot.active_effects,
                     expected,
-                    "{} active effect invariant at sample {sample}",
+                    "{} active effect invariant at iteration {iteration}",
                     scenario.name()
                 );
             }

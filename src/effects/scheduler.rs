@@ -99,7 +99,6 @@ impl EffectSchedule {
     /// Remove `key` from the per-target live-key list via swap-remove and
     /// repair the moved key's target position.
     fn unlink_target(&mut self, key: DeadlineKey, target_index: usize) {
-        let mut empty = false;
         if let Some(keys) = self.by_target.get_mut(&key.target) {
             let position = if target_index < keys.len() && keys[target_index] == key {
                 Some(target_index)
@@ -113,11 +112,7 @@ impl EffectSchedule {
                 {
                     entry.target_index = position;
                 }
-                empty = keys.is_empty();
             }
-        }
-        if empty {
-            self.by_target.remove(&key.target);
         }
     }
 

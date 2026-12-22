@@ -82,6 +82,7 @@ impl ActorEffects {
         self.sections
     }
 
+    #[cfg(feature = "effects")]
     pub(crate) fn take_deaths_into(&mut self, out: &mut Vec<Entity>) {
         out.append(&mut self.deaths);
     }

@@ -2678,3 +2678,845 @@ fn json_effect_fields_configure_execution_scaling_and_period_failure_policy() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// --- v2.4.7 differential and stress coverage -----------------------------------
+
+fn expected_live_deadlines(app: &App) -> usize {
+    let now = app
+        .world()
+        .get_resource::<ActorEffects>()
+        .map_or(0, ActorEffects::tick);
+    let world = app.world();
+    let mut expected = 0usize;
+    let mut query = world.try_query::<&ActiveEffects>().unwrap();
+    for active in query.iter(world) {
+        for effect in active.iter() {
+            if effect.expire_tick.is_some_and(|tick| tick > now) {
+                expected += 1;
+            }
+            if effect.next_period_tick.is_some_and(|tick| {
+                tick > now && effect.expire_tick.is_none_or(|expire| tick < expire)
+            }) {
+                expected += 1;
+            }
+        }
+    }
+    expected
+}
+
+fn assert_incremental_schedule_accounting(app: &App) {
+    let expected_live = expected_live_deadlines(app);
+    let schedule = app.world().resource::<EffectSchedule>();
+    assert_eq!(
+        schedule.pending(),
+        schedule.live() + schedule.stale(),
+        "pending must equal live plus stale"
+    );
+    assert_eq!(
+        schedule.stale(),
+        0,
+        "physical replacement should leave no stale deadline records"
+    );
+    assert_eq!(
+        schedule.live(),
+        expected_live,
+        "incremental live deadline count must match full scan"
+    );
+}
+
+#[test]
+fn incremental_deadline_counts_match_full_scan() {
+    let mut app = custom_app(|attrs, tags| {
+        let attack = attrs.id("Attack").unwrap();
+        let move_speed = attrs.id("MoveSpeed").unwrap();
+        let health = attrs.id("Health").unwrap();
+        let stunned = tags.id("State.Stunned").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("refresh_buff")
+                    .ticks(6)
+                    .stacking(StackingPolicy::Refresh)
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(1.0),
+                        priority: 0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("refresh_periodic")
+                    .ticks(6)
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .stacking(StackingPolicy::Refresh)
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 1.0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("independent")
+                    .ticks(4)
+                    .stacking(StackingPolicy::Independent)
+                    .modifier(EffectModifier {
+                        attribute: move_speed,
+                        operation: ModifierOp::Add(1.0),
+                        priority: 0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("stacked")
+                    .infinite()
+                    .stacking(StackingPolicy::Stack {
+                        max_stacks: 3,
+                        refresh_duration: true,
+                    })
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(2.0),
+                        priority: 0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("tagged")
+                    .ticks(4)
+                    .stacking(StackingPolicy::Independent)
+                    .effect_tag(stunned)
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(3.0),
+                        priority: 0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(30);
+    let actors = (0..8).map(|_| spawn_sets(&mut app)).collect::<Vec<_>>();
+    let effects = [
+        effect_id(&app, "refresh_buff"),
+        effect_id(&app, "refresh_periodic"),
+        effect_id(&app, "independent"),
+        effect_id(&app, "stacked"),
+        effect_id(&app, "tagged"),
+    ];
+    let query = TagQuery::from_tags(
+        app.world().resource::<ActorRuntime>().tag_registry(),
+        ["State.Stunned"],
+    )
+    .unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+
+    for step in 0..160usize {
+        for _ in 0..4 {
+            let target = actors[(next() as usize) % actors.len()];
+            let effect = effects[(next() as usize) % effects.len()];
+            let command = match next() % 100 {
+                0..=59 => EffectCommand::Apply {
+                    effect,
+                    instigator: None,
+                },
+                60..=74 => {
+                    let instance = app
+                        .world()
+                        .get::<ActiveEffects>(target)
+                        .and_then(|active| active.iter().next().map(|effect| effect.instance));
+                    match instance {
+                        Some(instance) => EffectCommand::Remove { instance },
+                        None => EffectCommand::Clear,
+                    }
+                }
+                75..=84 => EffectCommand::Dispel {
+                    query: query.clone(),
+                },
+                85..=94 => EffectCommand::Clear,
+                _ => EffectCommand::Apply {
+                    effect,
+                    instigator: None,
+                },
+            };
+            request(&mut app, target, order.next_order(), command);
+        }
+        tick(&mut app);
+        let _ = current_events(&mut app);
+        assert_incremental_schedule_accounting(&app);
+
+        if step % 9 == 8 {
+            let target = actors[(next() as usize) % actors.len()];
+            if app.world().get::<ActiveEffects>(target).is_some() {
+                app.world_mut().entity_mut(target).remove::<ActiveEffects>();
+                assert_incremental_schedule_accounting(&app);
+            }
+        }
+    }
+
+    let mut schedule = app.world_mut().resource_mut::<EffectSchedule>();
+    let pending = schedule.pending();
+    let mut due = schedule.take_due(u64::MAX);
+    assert_eq!(due.len(), pending);
+    assert_eq!(schedule.pending(), 0);
+    assert_eq!(schedule.live(), 0);
+    assert_eq!(schedule.stale(), 0);
+    let before = due.clone();
+    due.sort_by_key(|deadline| {
+        (
+            deadline.tick,
+            deadline.kind,
+            deadline.target,
+            deadline.instance,
+        )
+    });
+    assert_eq!(due, before);
+}
+
+#[derive(Clone, Copy)]
+struct LifecycleRef {
+    target: Entity,
+    effect: EffectId,
+    instigator: Option<Entity>,
+}
+
+fn lifecycle_multiset(app: &App) -> Vec<(Entity, EffectId, Option<Entity>)> {
+    let world = app.world();
+    let mut query = world.try_query::<(Entity, &ActiveEffects)>().unwrap();
+    let mut actual = Vec::new();
+    for (target, active) in query.iter(world) {
+        for effect in active.iter() {
+            actual.push((target, effect.definition, effect.instigator));
+        }
+    }
+    actual.sort();
+    actual
+}
+
+fn assert_lifecycle_reference(app: &App, model: &[LifecycleRef]) {
+    let mut expected = model
+        .iter()
+        .map(|entry| (entry.target, entry.effect, entry.instigator))
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(lifecycle_multiset(app), expected);
+    assert_incremental_schedule_accounting(app);
+}
+
+#[test]
+fn lifecycle_index_matches_reference_model() {
+    let mut app = custom_app(|attrs, tags| {
+        let attack = attrs.id("Attack").unwrap();
+        let add = |builder: EffectDefinitionBuilder| {
+            builder.modifier(EffectModifier {
+                attribute: attack,
+                operation: ModifierOp::Add(1.0),
+                priority: 0,
+            })
+        };
+        EffectRegistry::builder(attrs, tags)
+            .effect(add(EffectDefinitionBuilder::new("death_remove")
+                .infinite()
+                .cleanup(EffectCleanup {
+                    on_death: RemovalPolicy::Remove,
+                    on_instigator_lost: RemovalPolicy::Keep,
+                })))
+            .effect(add(EffectDefinitionBuilder::new("instigator_remove")
+                .infinite()
+                .cleanup(EffectCleanup {
+                    on_death: RemovalPolicy::Keep,
+                    on_instigator_lost: RemovalPolicy::Remove,
+                })))
+            .effect(add(EffectDefinitionBuilder::new("both_remove")
+                .infinite()
+                .cleanup(EffectCleanup {
+                    on_death: RemovalPolicy::Remove,
+                    on_instigator_lost: RemovalPolicy::Remove,
+                })))
+            .effect(add(EffectDefinitionBuilder::new("keep_all")
+                .infinite()
+                .cleanup(EffectCleanup {
+                    on_death: RemovalPolicy::Keep,
+                    on_instigator_lost: RemovalPolicy::Keep,
+                })))
+            .effect(add(EffectDefinitionBuilder::new("timed")
+                .ticks(10)
+                .stacking(StackingPolicy::Independent)))
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(31);
+    let targets = (0..4).map(|_| spawn_sets(&mut app)).collect::<Vec<_>>();
+    let instigators = [spawn_sets(&mut app), spawn_sets(&mut app)];
+    let definitions = [
+        (
+            effect_id(&app, "death_remove"),
+            RemovalPolicy::Remove,
+            RemovalPolicy::Keep,
+        ),
+        (
+            effect_id(&app, "instigator_remove"),
+            RemovalPolicy::Keep,
+            RemovalPolicy::Remove,
+        ),
+        (
+            effect_id(&app, "both_remove"),
+            RemovalPolicy::Remove,
+            RemovalPolicy::Remove,
+        ),
+        (
+            effect_id(&app, "keep_all"),
+            RemovalPolicy::Keep,
+            RemovalPolicy::Keep,
+        ),
+        (
+            effect_id(&app, "timed"),
+            RemovalPolicy::Remove,
+            RemovalPolicy::Remove,
+        ),
+    ];
+    let mut model = Vec::new();
+
+    for (target_index, &target) in targets.iter().enumerate() {
+        for (definition_index, &(effect, _, _)) in definitions.iter().enumerate() {
+            let instigator = if definition_index % 2 == 0 {
+                Some(instigators[(target_index + definition_index) % instigators.len()])
+            } else {
+                None
+            };
+            apply(&mut app, target, &mut order, effect, instigator);
+            model.push(LifecycleRef {
+                target,
+                effect,
+                instigator,
+            });
+        }
+    }
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // Explicit removal updates the reverse index and schedule.
+    let remove_target = targets[1];
+    let remove_instance = app
+        .world()
+        .get::<ActiveEffects>(remove_target)
+        .unwrap()
+        .iter()
+        .next()
+        .unwrap();
+    let removed_ref = LifecycleRef {
+        target: remove_target,
+        effect: remove_instance.definition,
+        instigator: remove_instance.instigator,
+    };
+    let removed_instance = remove_instance.instance;
+    remove(&mut app, remove_target, &mut order, removed_instance);
+    if let Some(position) = model.iter().position(|entry| {
+        entry.target == removed_ref.target
+            && entry.effect == removed_ref.effect
+            && entry.instigator == removed_ref.instigator
+    }) {
+        model.swap_remove(position);
+    }
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // Death removes only Remove-policy effects and keeps Keep-policy effects.
+    let victim = targets[0];
+    app.world_mut().write_message(ActorMessage {
+        target: victim,
+        order: order.next_order(),
+        event: ActorEvent::Die,
+    });
+    model.retain(|entry| {
+        if entry.target != victim {
+            return true;
+        }
+        let (_, on_death, _) = definitions
+            .iter()
+            .find(|(effect, _, _)| *effect == entry.effect)
+            .unwrap();
+        *on_death == RemovalPolicy::Keep
+    });
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // Revive then apply again; previously removed effects are not restored.
+    app.world_mut().write_message(ActorMessage {
+        target: victim,
+        order: order.next_order(),
+        event: ActorEvent::Revive,
+    });
+    tick(&mut app);
+    apply(
+        &mut app,
+        victim,
+        &mut order,
+        definitions[4].0,
+        Some(instigators[0]),
+    );
+    model.push(LifecycleRef {
+        target: victim,
+        effect: definitions[4].0,
+        instigator: Some(instigators[0]),
+    });
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // Losing one instigator cleans tracked effects deterministically.
+    let lost = instigators[0];
+    app.world_mut().despawn(lost);
+    model.retain(|entry| {
+        if entry.instigator != Some(lost) {
+            return true;
+        }
+        let (_, _, on_lost) = definitions
+            .iter()
+            .find(|(effect, _, _)| *effect == entry.effect)
+            .unwrap();
+        *on_lost == RemovalPolicy::Keep
+    });
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // New instigator with the same role does not disturb existing entries.
+    let replacement = spawn_sets(&mut app);
+    for &target in &targets[..3] {
+        apply(
+            &mut app,
+            target,
+            &mut order,
+            definitions[2].0,
+            Some(replacement),
+        );
+        model.push(LifecycleRef {
+            target,
+            effect: definitions[2].0,
+            instigator: Some(replacement),
+        });
+    }
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // Direct component discard immediately updates schedule and reverse index.
+    let reinserted = targets[2];
+    app.world_mut()
+        .entity_mut(reinserted)
+        .remove::<ActiveEffects>();
+    model.retain(|entry| entry.target != reinserted);
+    assert_lifecycle_reference(&app, &model);
+    apply(
+        &mut app,
+        reinserted,
+        &mut order,
+        definitions[2].0,
+        Some(replacement),
+    );
+    model.push(LifecycleRef {
+        target: reinserted,
+        effect: definitions[2].0,
+        instigator: Some(replacement),
+    });
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+
+    // Despawning the remaining old instigator also drops stale index entries.
+    let other_lost = instigators[1];
+    app.world_mut().despawn(other_lost);
+    model.retain(|entry| {
+        if entry.instigator != Some(other_lost) {
+            return true;
+        }
+        let (_, _, on_lost) = definitions
+            .iter()
+            .find(|(effect, _, _)| *effect == entry.effect)
+            .unwrap();
+        *on_lost == RemovalPolicy::Keep
+    });
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    assert_lifecycle_reference(&app, &model);
+}
+
+#[test]
+fn mass_despawn_leaves_no_schedule_references() {
+    let mut app = custom_app(|attrs, tags| {
+        let health = attrs.id("Health").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("mass_effect")
+                    .ticks(20)
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .stacking(StackingPolicy::Independent)
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 1.0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(32);
+    let effect = effect_id(&app, "mass_effect");
+    let actors = (0..128).map(|_| spawn_sets(&mut app)).collect::<Vec<_>>();
+    write_all(&mut app, &actors, &mut order, effect);
+    tick(&mut app);
+    let initial_pending = app.world().resource::<EffectSchedule>().pending();
+    assert!(initial_pending > 0);
+    assert_eq!(
+        app.world().resource::<EffectSchedule>().live(),
+        initial_pending
+    );
+
+    for &actor in &actors[..64] {
+        assert!(app.world_mut().despawn(actor));
+    }
+    {
+        let schedule = app.world().resource::<EffectSchedule>();
+        assert_eq!(schedule.stale(), 0);
+        assert_eq!(schedule.pending(), schedule.live());
+        assert!(schedule.pending() > 0);
+    }
+    for &actor in &actors[64..] {
+        assert!(app.world_mut().despawn(actor));
+    }
+    {
+        let schedule = app.world().resource::<EffectSchedule>();
+        assert_eq!(schedule.pending(), 0);
+        assert_eq!(schedule.live(), 0);
+        assert_eq!(schedule.stale(), 0);
+    }
+    {
+        let mut schedule = app.world_mut().resource_mut::<EffectSchedule>();
+        assert!(schedule.take_due(u64::MAX).is_empty());
+    }
+    let world = app.world();
+    let mut query = world.try_query::<&ActiveEffects>().unwrap();
+    assert_eq!(query.iter(world).count(), 0);
+
+    // Batch entity removal through the public schedule API stays consistent.
+    let batch = (0..32).map(|_| spawn_sets(&mut app)).collect::<Vec<_>>();
+    write_all(&mut app, &batch, &mut order, effect);
+    tick(&mut app);
+    assert!(app.world().resource::<EffectSchedule>().pending() > 0);
+    app.world_mut()
+        .resource_mut::<EffectSchedule>()
+        .remove_entities(&batch);
+    let schedule = app.world().resource::<EffectSchedule>();
+    assert_eq!(schedule.pending(), 0);
+    assert_eq!(schedule.live(), 0);
+    assert_eq!(schedule.stale(), 0);
+}
+
+fn write_all(app: &mut App, targets: &[Entity], order: &mut ActorProducer, effect: EffectId) {
+    for &target in targets {
+        apply(app, target, order, effect, None);
+    }
+}
+
+#[test]
+fn reinsert_active_effects_preserves_new_instances() {
+    let mut app = custom_app(|attrs, tags| {
+        let attack = attrs.id("Attack").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("reinsert_buff")
+                    .ticks(5)
+                    .stacking(StackingPolicy::Refresh)
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(2.0),
+                        priority: 0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(33);
+    let player = spawn_sets(&mut app);
+    let buff = effect_id(&app, "reinsert_buff");
+    let attack = attr_id(&app, "Attack");
+
+    apply(&mut app, player, &mut order, buff, None);
+    tick(&mut app);
+    let old_instance = instance_for(&app, player, buff).unwrap();
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(attack),
+        12.0
+    );
+    assert_eq!(app.world().resource::<EffectSchedule>().pending(), 1);
+
+    // Remove and reinsert the component in the same tick, then apply a fresh
+    // instance. The discard cleanup must not cancel the new instance.
+    app.world_mut().entity_mut(player).remove::<ActiveEffects>();
+    assert_eq!(app.world().resource::<EffectSchedule>().pending(), 0);
+    app.world_mut()
+        .entity_mut(player)
+        .insert(ActiveEffects::new());
+    apply(&mut app, player, &mut order, buff, None);
+
+    tick(&mut app);
+    let new_instance = instance_for(&app, player, buff).unwrap();
+    assert_ne!(new_instance, old_instance);
+    assert_eq!(app.world().get::<ActiveEffects>(player).unwrap().len(), 1);
+    assert!(
+        app.world()
+            .get::<ActiveEffects>(player)
+            .unwrap()
+            .get(old_instance)
+            .is_none()
+    );
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(attack),
+        12.0
+    );
+    assert_incremental_schedule_accounting(&app);
+
+    // A discard without an immediate reinsert still clears the instance.
+    app.world_mut().entity_mut(player).remove::<ActiveEffects>();
+    assert_eq!(app.world().resource::<EffectSchedule>().pending(), 0);
+    assert_incremental_schedule_accounting(&app);
+    tick(&mut app);
+    assert_eq!(
+        app.world().get::<AttributeSet>(player).unwrap().get(attack),
+        10.0
+    );
+}
+
+#[test]
+fn execution_scratch_matches_clone_reference() {
+    let mut app = custom_app(|attrs, tags| {
+        let health = attrs.id("Health").unwrap();
+        let mana = attrs.id("Mana").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("multi_mix")
+                    .instant()
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 5.0,
+                    })
+                    .execution(EffectExecution::Consume {
+                        attribute: mana,
+                        amount: 4.0,
+                    })
+                    .execution(EffectExecution::Restore {
+                        attribute: health,
+                        amount: 3.0,
+                    })
+                    .execution(EffectExecution::Restore {
+                        attribute: mana,
+                        amount: 2.0,
+                    })
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 1.0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("overflow")
+                    .instant()
+                    .execution(EffectExecution::Restore {
+                        attribute: health,
+                        amount: f32::MAX,
+                    })
+                    .execution(EffectExecution::Restore {
+                        attribute: health,
+                        amount: f32::MAX,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(34);
+    let player = spawn_sets(&mut app);
+    let multi_mix = effect_id(&app, "multi_mix");
+    let overflow = effect_id(&app, "overflow");
+    let health = attr_id(&app, "Health");
+    let mana = attr_id(&app, "Mana");
+
+    let mut reference = app.world().get::<AttributeSet>(player).unwrap().clone();
+    reference.consume(health, 5.0).unwrap();
+    reference.consume(mana, 4.0).unwrap();
+    reference.restore(health, 3.0).unwrap();
+    reference.restore(mana, 2.0).unwrap();
+    reference.consume(health, 1.0).unwrap();
+    reference.recalculate();
+
+    apply(&mut app, player, &mut order, multi_mix, None);
+    tick(&mut app);
+    {
+        let actual = app.world().get::<AttributeSet>(player).unwrap();
+        assert_eq!(actual.base(health), reference.base(health));
+        assert_eq!(actual.base(mana), reference.base(mana));
+        assert_eq!(actual.get(health), reference.get(health));
+        assert_eq!(actual.get(mana), reference.get(mana));
+        assert!(app.world().get::<ActiveEffects>(player).is_none());
+    }
+
+    let before_health = app
+        .world()
+        .get::<AttributeSet>(player)
+        .unwrap()
+        .base(health);
+    let before_mana = app.world().get::<AttributeSet>(player).unwrap().base(mana);
+    let _ = current_events(&mut app);
+    apply(&mut app, player, &mut order, overflow, None);
+    tick(&mut app);
+    {
+        let actual = app.world().get::<AttributeSet>(player).unwrap();
+        assert_eq!(actual.base(health), before_health);
+        assert_eq!(actual.base(mana), before_mana);
+        assert!(app.world().get::<ActiveEffects>(player).is_none());
+    }
+    let events = current_events(&mut app);
+    assert!(events.iter().any(|event| {
+        event.kind == EffectEventKind::Rejected(EffectError::Attribute(AttributeError::NonFinite))
+    }));
+}
+
+#[test]
+fn schedule_compaction_preserves_event_order() {
+    let mut app = custom_app(|attrs, tags| {
+        let attack = attrs.id("Attack").unwrap();
+        let health = attrs.id("Health").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("short_expire")
+                    .ticks(4)
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(1.0),
+                        priority: 0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("period_a")
+                    .ticks(7)
+                    .period(PeriodPolicy {
+                        ticks: 2,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 1.0,
+                    }),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("period_b")
+                    .ticks(9)
+                    .period(PeriodPolicy {
+                        ticks: 3,
+                        execute_on_apply: false,
+                        failure_policy: PeriodFailurePolicy::Remove,
+                    })
+                    .execution(EffectExecution::Consume {
+                        attribute: health,
+                        amount: 1.0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(35);
+    let actors = (0..24).map(|_| spawn_sets(&mut app)).collect::<Vec<_>>();
+    let short_expire = effect_id(&app, "short_expire");
+    let period_a = effect_id(&app, "period_a");
+    let period_b = effect_id(&app, "period_b");
+    for &actor in &actors {
+        apply(&mut app, actor, &mut order, short_expire, None);
+        apply(&mut app, actor, &mut order, period_a, None);
+        apply(&mut app, actor, &mut order, period_b, None);
+    }
+    tick(&mut app);
+    let _ = current_events(&mut app);
+    let pending_before = app.world().resource::<EffectSchedule>().pending();
+    assert!(pending_before > 0);
+    let removed = app
+        .world_mut()
+        .resource_mut::<EffectSchedule>()
+        .compact(|_| true);
+    assert_eq!(removed, 0);
+    {
+        let schedule = app.world().resource::<EffectSchedule>();
+        assert_eq!(schedule.pending(), pending_before);
+        assert_eq!(schedule.live(), pending_before);
+        assert_eq!(schedule.stale(), 0);
+    }
+
+    for _ in 0..10 {
+        let (next_tick, due) = {
+            let now = app
+                .world()
+                .get_resource::<ActorEffects>()
+                .map_or(0, ActorEffects::tick);
+            let next_tick = now + 1;
+            let world = app.world();
+            let mut query = world.try_query::<(Entity, &ActiveEffects)>().unwrap();
+            let mut due = Vec::new();
+            for (target, active) in query.iter(world) {
+                for effect in active.iter() {
+                    if let Some(expire) = effect.expire_tick
+                        && expire <= next_tick
+                    {
+                        due.push((expire, DeadlineKind::Expire, target, effect.instance));
+                    }
+                    if let Some(period) = effect.next_period_tick
+                        && period <= next_tick
+                        && effect.expire_tick.is_none_or(|expire| period < expire)
+                    {
+                        due.push((period, DeadlineKind::Period, target, effect.instance));
+                    }
+                }
+            }
+            due.sort();
+            (next_tick, due)
+        };
+        tick(&mut app);
+        let events = current_events(&mut app);
+        let mut actual = Vec::new();
+        for event in events {
+            match event.kind {
+                EffectEventKind::Removed(RemovalReason::Expired) => actual.push((
+                    DeadlineKind::Expire,
+                    event.target,
+                    event.instance.expect("expiry instance"),
+                )),
+                EffectEventKind::PeriodExecuted => actual.push((
+                    DeadlineKind::Period,
+                    event.target,
+                    event.instance.expect("period instance"),
+                )),
+                _ => {}
+            }
+        }
+        let expected = due
+            .iter()
+            .map(|&(_, kind, target, instance)| (kind, target, instance))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual, expected,
+            "deadline event order after compaction at tick {next_tick}"
+        );
+    }
+    let schedule = app.world().resource::<EffectSchedule>();
+    assert_eq!(schedule.pending(), 0);
+    assert_eq!(schedule.live(), 0);
+    assert_eq!(schedule.stale(), 0);
+}

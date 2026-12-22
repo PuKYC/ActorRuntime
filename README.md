@@ -4,7 +4,7 @@
 
 ## 运行
 
-当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.4.6（Gameplay Effect System 稳定性版）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
+当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.4.7（Gameplay Effect Performance & Runtime Hardening）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
 
 使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
@@ -93,7 +93,7 @@ app.add_plugins(ActorRuntimePlugin)
 - **Bevy 集成**：`AttributePlugin` 在 `ActorSet::PostEffects` 结算发生变更的脏组件并输出合并后的 `AttributeChanged` 消息；`TagPlugin` 提供标签模块入口。`ActorRuntime` 可携带两份注册表，也可把 `AttributeRegistry` / `TagRegistry` 单独作为只读 Resource 使用。纯数据 API 不依赖 Bevy 调度即可独立运行。
 - **JSON 与示例**：manifest 支持 `attribute_files` / `tag_files`，对应 [attributes.json](<assets/demo/attributes.json>) 与 [tags.json](<assets/demo/tags.json>)；也可用 `load_attribute_registry` / `load_tag_registry` 单独加载。综合验收示例见 [gameplay_data.rs](<examples/gameplay_data.rs>)（v2.4 起使用 JSON Gameplay Effect 定义驱动装备攻击、双来源冰冻、叠加毒与解除），覆盖属性、标签、权限与生命周期协作；万实体属性与标签专项压测见 [data_perf.rs](<examples/data_perf.rs>)，结果见 [PERFORMANCE.md](<PERFORMANCE.md>)。
 
-## Gameplay Effect System（v2.4.6）
+## Gameplay Effect System（v2.4.7）
 
 `effects` 是建立在 `attributes` 与 `tags` 之上的可选持续效果模块（`effects = ["attributes", "tags"]`，不进入 `default`）：它把时长、周期执行、独立来源、叠加策略、效果标签、权限限制、净化与生命周期清理统一到数据驱动的 Effect 定义中，不需要为每种 Buff/Debuff/装备编写专门 Rust 系统。`EffectPlugin` 可自动安装缺失的 `AttributePlugin` / `TagPlugin`，从 `ActorRuntime` 或独立 `EffectRegistry` 资源读取构建期已解析为强类型 ID 的定义，并预留自己的来源 token 命名空间。
 
@@ -102,9 +102,9 @@ app.add_plugins(ActorRuntimePlugin)
 - **可逆修饰与永久执行**：Modifier 是持续的可逆贡献，每个修饰器使用独立子 `SourceToken`，移除/到期/替换/净化时完整撤销并恢复属性；`Consume` / `Restore` 执行的是已经发生的永久属性变化，清理时不会回滚；`ExecutionScaling::PerStack` 按当前层数缩放执行量（Instant 为 1，execute_on_apply 为叠层后的层数，周期执行为当前层数），非有限缩放值会被原子拒绝；`Instant` 只执行一次且不产生持久修饰器、标签或权限。周期执行失败按 `PeriodFailurePolicy::{Remove, SkipAndContinue}` 处理：均发布 `Rejected`，`Remove`（默认）以 `Cleanup` 移除实例，`SkipAndContinue` 跳过本次并在到期前继续调度下一周期且不发布 `PeriodExecuted`。属性/标签与权限仍使用主 `SourceToken`，多来源不会互相撤销。
 - **叠加、标签与权限**：`Refresh` 只刷新到期（默认不重置周期节奏）；`Replace` 先移除旧实例再应用新实例；`Stack` 受上限约束，`Add` / `AddPercent` 按层数线性缩放，`Multiply` 按层数次幂，`Override` 不缩放，标签/权限只贡献一次；叠层时先按目标层数预检修饰器与执行，执行失败会回滚修饰器变化且不更新层数。权限通过核心 `CapabilityMessage` 写入并在下一 Tick `Dispatch` 生效；单 Tick 控制效果在 `PreCollect` 过期时延迟到本 Tick 的 `ApplyEffects` 再撤销权限，确保至少获得一次受限的分派机会。
 - **请求、事件与原子校验**：宿主发送 `EffectRequest { target, order, command }`，命令为 `Apply` / `Remove` / `Dispel` / `Clear`；结果以独立的 `EffectEvent` / `EffectEventKind` 发布（与核心每 Tick 的 `ActorEffects` 结果视图区分）。未知 EffectId、目标/施加者缺失、缺少组件、目标已死亡或隔离、需求不满足等会以 `Rejected(EffectError)` 原子拒绝，不产生部分修饰器、标签或权限；`Remove` 对已不存在实例幂等。目标 despawn 或直接移除 `ActiveEffects` 组件都会通过丢弃钩子立即撤销该实体全部修饰器来源、授予标签、权限来源、调度截止与延迟权限条目；死亡、失去施加者和施加者 despawn 可按效果的 `on_death` / `on_instigator_lost` 策略配置 `Remove` 或 `Keep`。
-- **JSON 与示例**：manifest 支持 `effect_files`，字段名在加载期解析并校验；周期支持 `failure_policy`（`Remove` / `SkipAndContinue`），效果支持 `execution_scaling`（`Fixed` / `PerStack`）。演示定义位于 [effects.json](<assets/demo/effects.json>)，效果识别标签位于 [effect_tags.json](<assets/demo/effect_tags.json>)（`freeze`：180 Tick 独立来源、授予 `State.Frozen`、禁止 walk/attack 并覆盖移速；`poison`：300 Tick、每 60 Tick 消耗生命、按施加者独立叠加至 5 层、可净化；`flame_sword`：无限穿戴，两条可逆攻击修饰器）。完整 JSON 验收场景见 [gameplay_data.rs](<examples/gameplay_data.rs>)：`cargo run --locked --example gameplay_data --features effects`。效果模块专测见 [tests/effects.rs](<tests/effects.rs>)，性能场景与基线见 [effect_perf.rs](<examples/effect_perf.rs>) 和 [PERFORMANCE.md](<PERFORMANCE.md>)（含 500/100 与 10,000/50 采样）。
+- **JSON 与示例**：manifest 支持 `effect_files`，字段名在加载期解析并校验；周期支持 `failure_policy`（`Remove` / `SkipAndContinue`），效果支持 `execution_scaling`（`Fixed` / `PerStack`）。演示定义位于 [effects.json](<assets/demo/effects.json>)，效果识别标签位于 [effect_tags.json](<assets/demo/effect_tags.json>)（`freeze`：180 Tick 独立来源、授予 `State.Frozen`、禁止 walk/attack 并覆盖移速；`poison`：300 Tick、每 60 Tick 消耗生命、按施加者独立叠加至 5 层、可净化；`flame_sword`：无限穿戴，两条可逆攻击修饰器）。完整 JSON 验收场景见 [gameplay_data.rs](<examples/gameplay_data.rs>)：`cargo run --locked --example gameplay_data --features effects`。效果模块专测见 [tests/effects.rs](<tests/effects.rs>)，性能场景与基线见 [effect_perf.rs](<examples/effect_perf.rs>) 和 [PERFORMANCE.md](<PERFORMANCE.md>)（含 500/1000 与 10,000/500 采样及 v2.4.7 压测场景）；可选 `perf-effects` feature 启用 `EffectPerfStats` 分阶段耗时与 `EffectCounters` 操作计数，未启用时计时标记不产生开销。
 
-版本演进：v2.4.0 注册表/Instant/时长/无限/Apply/Remove；v2.4.1 来源 token、修饰器、标签与权限；v2.4.2 周期、截止调度与代次；v2.4.3 叠加；v2.4.4 需求过滤/免疫、净化与死亡清理；v2.4.5 JSON 定义、完整验收示例、随机参考模型与串并行差分测试，以及性能基线与热路径优化；v2.4.6 直接移除组件撤销、重复 ActorOrder 原子拒绝、周期失败策略、按层执行缩放、截止队列自适应压缩与万实体压测。详细 API、JSON schema 与默认值见 [EXTENDING.md](<EXTENDING.md>) 的 Gameplay Effect System 章节。
+版本演进：v2.4.0 注册表/Instant/时长/无限/Apply/Remove；v2.4.1 来源 token、修饰器、标签与权限；v2.4.2 周期、截止调度与代次；v2.4.3 叠加；v2.4.4 需求过滤/免疫、净化与死亡清理；v2.4.5 JSON 定义、完整验收示例、随机参考模型与串并行差分测试，以及性能基线与热路径优化；v2.4.6 直接移除组件撤销、重复 ActorOrder 原子拒绝、周期失败策略、按层执行缩放、截止队列自适应压缩与万实体压测；v2.4.7 分阶段效果 profiling 与分配计数、运行时模块拆分与缓冲复用、增量截止记账、事件驱动生命周期清理/施加者反向索引/实体批量移除、差分压力测试与万实体性能报告。详细 API、JSON schema 与默认值见 [EXTENDING.md](<EXTENDING.md>) 的 Gameplay Effect System 章节。
 
 ## 扩展 JSON
 
