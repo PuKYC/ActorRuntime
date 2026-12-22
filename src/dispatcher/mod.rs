@@ -49,6 +49,7 @@ pub struct ActorEffects {
     pub(super) initial: Vec<(Entity, ActorEffect)>,
     pub(super) diagnostics: Vec<(Entity, String)>,
     pub(super) timers: TimerQueue,
+    pub(super) deaths: Vec<Entity>,
 }
 
 impl ActorEffects {
@@ -79,6 +80,10 @@ impl ActorEffects {
     /// exceed the dispatch wall clock.
     pub fn sections(&self) -> Sections {
         self.sections
+    }
+
+    pub(crate) fn take_deaths_into(&mut self, out: &mut Vec<Entity>) {
+        out.append(&mut self.deaths);
     }
 }
 

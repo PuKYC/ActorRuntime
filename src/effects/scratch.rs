@@ -15,6 +15,10 @@ pub(crate) struct EffectScratch {
     pub(crate) deadlines: Vec<EffectDeadline>,
     pub(crate) removals: Vec<EffectInstanceId>,
     pub(crate) targets: Vec<Entity>,
+    pub(crate) cleanup_validations: Vec<(Entity, EffectInstanceId)>,
+    pub(crate) cleanup_candidates: Vec<(Entity, EffectInstanceId)>,
+    pub(crate) dead_targets: Vec<Entity>,
+    pub(crate) lost_instigators: Vec<Entity>,
     #[allow(dead_code)]
     pub(crate) sources: Vec<SourceToken>,
     #[allow(dead_code)]

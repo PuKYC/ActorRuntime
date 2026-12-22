@@ -177,6 +177,7 @@ pub(super) fn begin_tick(mut inbox: ResMut<Inbox>, mut output: ResMut<ActorEffec
     output.sections = perf::Sections::default();
     output.effects.clear();
     output.diagnostics.clear();
+    output.deaths.clear();
     inbox.work.extend(
         output
             .initial

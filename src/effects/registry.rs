@@ -35,6 +35,10 @@ impl EffectRegistry {
         }
     }
 
+    pub(crate) fn same_inner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn id(&self, name: &str) -> Option<EffectId> {
         self.inner.names.get(name).copied()
     }

@@ -241,6 +241,7 @@ pub(super) fn spawn_actor_with(
             dead,
             &mut output.timers,
             &mut output.initial,
+            &mut output.deaths,
         );
     }
     Ok(entity)

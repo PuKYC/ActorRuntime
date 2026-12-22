@@ -35,12 +35,14 @@ struct DeadlineKey {
 struct LiveEntry {
     deadline: EffectDeadline,
     index: usize,
+    target_index: usize,
 }
 
 #[derive(Resource, Default, Debug)]
 pub struct EffectSchedule {
     buckets: BTreeMap<u64, Vec<EffectDeadline>>,
     live_index: HashMap<DeadlineKey, LiveEntry>,
+    by_target: HashMap<Entity, Vec<DeadlineKey>>,
     pending: usize,
     live: usize,
     stale: usize,
@@ -63,6 +65,8 @@ impl EffectSchedule {
     fn assert_accounting(&self) {
         debug_assert_eq!(self.pending, self.live + self.stale);
         debug_assert_eq!(self.live, self.live_index.len());
+        let target_keys: usize = self.by_target.values().map(Vec::len).sum();
+        debug_assert_eq!(self.live, target_keys);
     }
 
     /// Remove one physical entry from a bucket via swap-remove and repair the
@@ -92,18 +96,55 @@ impl EffectSchedule {
         Some(removed)
     }
 
+    /// Remove `key` from the per-target live-key list via swap-remove and
+    /// repair the moved key's target position.
+    fn unlink_target(&mut self, key: DeadlineKey, target_index: usize) {
+        let mut empty = false;
+        if let Some(keys) = self.by_target.get_mut(&key.target) {
+            let position = if target_index < keys.len() && keys[target_index] == key {
+                Some(target_index)
+            } else {
+                keys.iter().position(|candidate| *candidate == key)
+            };
+            if let Some(position) = position {
+                keys.swap_remove(position);
+                if let Some(&moved) = keys.get(position)
+                    && let Some(entry) = self.live_index.get_mut(&moved)
+                {
+                    entry.target_index = position;
+                }
+                empty = keys.is_empty();
+            }
+        }
+        if empty {
+            self.by_target.remove(&key.target);
+        }
+    }
+
+    fn remove_live(&mut self, key: DeadlineKey) -> Option<LiveEntry> {
+        let entry = self.live_index.remove(&key)?;
+        self.unlink_target(key, entry.target_index);
+        Some(entry)
+    }
+
+    fn cancel_live_key(&mut self, key: DeadlineKey) {
+        if let Some(entry) = self.remove_live(key)
+            && self
+                .remove_bucket_entry(entry.deadline.tick, entry.index)
+                .is_some()
+        {
+            self.pending -= 1;
+            self.live -= 1;
+        }
+    }
+
     /// Insert a valid deadline. A previously live deadline with the same
     /// target, instance, and kind is physically replaced, so refreshes do not
     /// accumulate obsolete expiry records.
     pub fn insert(&mut self, deadline: EffectDeadline) {
         let key = Self::deadline_key(&deadline);
-        if let Some(existing) = self.live_index.remove(&key)
-            && self
-                .remove_bucket_entry(existing.deadline.tick, existing.index)
-                .is_some()
-        {
-            self.pending -= 1;
-            self.live -= 1;
+        if self.live_index.contains_key(&key) {
+            self.cancel_live_key(key);
         }
         let index = {
             let bucket = self.buckets.entry(deadline.tick).or_default();
@@ -111,7 +152,20 @@ impl EffectSchedule {
             bucket.push(deadline);
             index
         };
-        self.live_index.insert(key, LiveEntry { deadline, index });
+        let target_index = {
+            let keys = self.by_target.entry(deadline.target).or_default();
+            let target_index = keys.len();
+            keys.push(key);
+            target_index
+        };
+        self.live_index.insert(
+            key,
+            LiveEntry {
+                deadline,
+                index,
+                target_index,
+            },
+        );
         self.pending += 1;
         self.live += 1;
         #[cfg(debug_assertions)]
@@ -160,10 +214,14 @@ impl EffectSchedule {
         for (_, bucket) in due {
             for deadline in &bucket {
                 let key = Self::deadline_key(deadline);
-                if let Some(entry) = self.live_index.get(&key)
-                    && entry.deadline == *deadline
-                {
+                let live_entry = self
+                    .live_index
+                    .get(&key)
+                    .filter(|entry| entry.deadline == *deadline)
+                    .copied();
+                if let Some(entry) = live_entry {
                     self.live_index.remove(&key);
+                    self.unlink_target(key, entry.target_index);
                     self.live -= 1;
                 } else {
                     self.stale -= 1;
@@ -187,7 +245,10 @@ impl EffectSchedule {
     fn retain_deadlines(&mut self, mut keep: impl FnMut(&EffectDeadline) -> bool) -> usize {
         let before = self.pending;
         let old_index = std::mem::take(&mut self.live_index);
+        let old_by_target = std::mem::take(&mut self.by_target);
         let mut new_index = HashMap::with_capacity(old_index.len());
+        let mut new_by_target: HashMap<Entity, Vec<DeadlineKey>> =
+            HashMap::with_capacity(old_by_target.len());
         let mut live_removed = 0usize;
         let mut stale_removed = 0usize;
         self.buckets.retain(|_, bucket| {
@@ -200,11 +261,15 @@ impl EffectSchedule {
                     .is_some_and(|entry| entry.deadline == deadline);
                 if keep(&deadline) {
                     if was_live {
+                        let keys = new_by_target.entry(deadline.target).or_default();
+                        let target_index = keys.len();
+                        keys.push(key);
                         new_index.insert(
                             key,
                             LiveEntry {
                                 deadline,
                                 index: write,
+                                target_index,
                             },
                         );
                     }
@@ -220,6 +285,7 @@ impl EffectSchedule {
             !bucket.is_empty()
         });
         self.live_index = new_index;
+        self.by_target = new_by_target;
         let removed = live_removed + stale_removed;
         self.pending -= removed;
         self.live -= live_removed;
@@ -244,26 +310,42 @@ impl EffectSchedule {
                 instance,
                 kind,
             };
-            if let Some(entry) = self.live_index.remove(&key)
-                && self
-                    .remove_bucket_entry(entry.deadline.tick, entry.index)
-                    .is_some()
-            {
-                self.pending -= 1;
-                self.live -= 1;
-            }
+            self.cancel_live_key(key);
         }
         #[cfg(debug_assertions)]
         self.assert_accounting();
     }
 
     pub fn remove_entity(&mut self, target: Entity) {
-        self.retain_deadlines(|deadline| deadline.target != target);
+        let keys = self.by_target.remove(&target);
+        if let Some(keys) = keys {
+            for key in keys {
+                if let Some(entry) = self.live_index.remove(&key)
+                    && self
+                        .remove_bucket_entry(entry.deadline.tick, entry.index)
+                        .is_some()
+                {
+                    self.pending -= 1;
+                    self.live -= 1;
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_accounting();
+    }
+
+    /// Remove all deadlines for a batch of entities. Live entries are
+    /// discarded through the per-target index without rescanning every bucket.
+    pub fn remove_entities(&mut self, targets: &[Entity]) {
+        for &target in targets {
+            self.remove_entity(target);
+        }
     }
 
     pub fn clear(&mut self) {
         self.buckets.clear();
         self.live_index.clear();
+        self.by_target.clear();
         self.pending = 0;
         self.live = 0;
         self.stale = 0;

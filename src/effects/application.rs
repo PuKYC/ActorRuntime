@@ -4,7 +4,7 @@ use bevy::prelude::*;
 
 use super::contribution::{apply_stacked_modifiers, restore_stacked_modifiers, send_capability};
 use super::dispatch::{current_tick, emit};
-use super::lifecycle::remove_instance;
+use super::lifecycle::{register_instigator, remove_instance};
 use super::metrics;
 use super::plugin::{EffectInstanceCounter, PluginSourceTokens};
 use super::scheduler::schedule_all;
@@ -414,6 +414,8 @@ fn apply_new_instance(
             .entity_mut(target)
             .insert(ActiveEffects::from_instance(instance));
     }
+    let track_instigator = def.cleanup.on_instigator_lost == crate::RemovalPolicy::Remove;
+    register_instigator(world, target, instance_id, instigator, track_instigator);
     schedule_all(
         world,
         target,

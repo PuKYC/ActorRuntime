@@ -59,6 +59,7 @@ pub(super) fn dispatch(
         timers,
         effects,
         diagnostics,
+        deaths,
         sections: published,
         ..
     } = &mut *output;
@@ -66,6 +67,7 @@ pub(super) fn dispatch(
         timers,
         effects,
         diagnostics,
+        deaths,
     };
     let mut sections = Sections::default();
     // Walk the sorted slice directly: the same batch shape the parallel path

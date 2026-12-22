@@ -11,7 +11,7 @@ use super::metrics;
 use super::{
     EffectCounters, EffectEvent, EffectPerfStats, EffectRequest, EffectSchedule,
     dispatch::{apply_effects, collect_effect_requests, current_tick},
-    lifecycle::cleanup_lifecycle,
+    lifecycle::{InstigatorIndex, PendingEffectCleanup, cleanup_lifecycle},
     periodic::handle_deadline,
     scheduler::compact_effect_schedule_if_needed,
     scratch::EffectScratch,
@@ -62,6 +62,8 @@ impl Plugin for EffectPlugin {
         }
         app.init_resource::<ExtensionIdAllocator>()
             .init_resource::<EffectSchedule>()
+            .init_resource::<InstigatorIndex>()
+            .init_resource::<PendingEffectCleanup>()
             .init_resource::<DeferredPermissionRemovals>()
             .init_resource::<EffectScratch>()
             .init_resource::<EffectInstanceCounter>()

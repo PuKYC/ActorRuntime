@@ -5,7 +5,10 @@ use bevy::{
     prelude::*,
 };
 
-use super::{instance::ActiveEffect, lifecycle::cleanup_discarded_active_effects};
+use super::{
+    instance::ActiveEffect,
+    lifecycle::{active_effects_added, cleanup_discarded_active_effects},
+};
 
 fn active_effects_discarded(mut world: DeferredWorld, context: HookContext) {
     cleanup_discarded_active_effects(&mut world, context.entity);
@@ -13,7 +16,7 @@ fn active_effects_discarded(mut world: DeferredWorld, context: HookContext) {
 
 /// Active effects mounted only on entities that have ever received one.
 #[derive(Component, Default, Debug)]
-#[component(on_discard = active_effects_discarded)]
+#[component(on_add = active_effects_added, on_discard = active_effects_discarded)]
 pub struct ActiveEffects {
     instances: Vec<ActiveEffect>,
 }
@@ -62,6 +65,10 @@ impl ActiveEffects {
 
     pub(crate) fn push(&mut self, instance: ActiveEffect) {
         self.instances.push(instance);
+    }
+
+    pub(crate) fn take_instances(&mut self) -> Vec<ActiveEffect> {
+        std::mem::take(&mut self.instances)
     }
 
     pub(crate) fn remove(&mut self, instance: super::EffectInstanceId) -> Option<ActiveEffect> {

@@ -110,6 +110,7 @@ impl ParallelScratch {
             }
             output.effects.append(&mut worker.effects);
             output.diagnostics.append(&mut worker.diagnostics);
+            output.deaths.append(&mut worker.deaths);
             output.sections.add(&worker.reconciler.perf);
             worker.reconciler.perf = Sections::default();
         }
@@ -132,6 +133,7 @@ struct WorkerScratch {
     timer_edits: Vec<(Entity, TimerEdit)>,
     effects: Vec<(Entity, ActorEffect)>,
     diagnostics: Vec<(Entity, String)>,
+    deaths: Vec<Entity>,
 }
 
 impl WorkerScratch {
@@ -154,6 +156,7 @@ impl WorkerScratch {
             timers: &mut journal,
             effects: &mut self.effects,
             diagnostics: &mut self.diagnostics,
+            deaths: &mut self.deaths,
         };
         run_actor(
             entity,

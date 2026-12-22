@@ -20,6 +20,7 @@ pub(super) struct BatchOutput<'a, T> {
     pub(super) timers: &'a mut T,
     pub(super) effects: &'a mut Vec<(Entity, ActorEffect)>,
     pub(super) diagnostics: &'a mut Vec<(Entity, String)>,
+    pub(super) deaths: &'a mut Vec<Entity>,
 }
 
 pub(super) struct Stabilizer<'a> {
@@ -247,9 +248,11 @@ impl Reconciler {
             runtime.dead(snapshot),
             output.timers,
             output.effects,
+            output.deaths,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit(
         &mut self,
         entity: Entity,
@@ -258,10 +261,12 @@ impl Reconciler {
         dead: bool,
         timers: &mut impl TimerSink,
         output: &mut Vec<(Entity, ActorEffect)>,
+        deaths: &mut Vec<Entity>,
     ) {
         if dead {
             self.timers.clear();
             timers.cancel_all(entity);
+            deaths.push(entity);
         } else {
             for op in self.timers.drain(..) {
                 timers.apply(entity, op);
