@@ -38,11 +38,12 @@ pub use crate::{
 #[cfg(feature = "effects")]
 pub use crate::{
     ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectBuildError, EffectCleanup,
-    EffectCommand, EffectDeadline, EffectDefinition, EffectDefinitionBuilder, EffectError,
-    EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId, EffectModifier,
-    EffectPermissions, EffectPlugin, EffectRegistry, EffectRegistryBuilder, EffectRequest,
-    EffectRequirements, EffectSchedule, EffectsPlugin, ExecutionScaling, PeriodFailurePolicy,
-    PeriodPolicy, RemovalPolicy, RemovalReason, StackScope, StackingPolicy,
+    EffectCommand, EffectCounters, EffectDeadline, EffectDefinition, EffectDefinitionBuilder,
+    EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId,
+    EffectModifier, EffectPerfStats, EffectPermissions, EffectPlugin, EffectRegistry,
+    EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule, EffectsPlugin,
+    ExecutionScaling, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy, RemovalReason, StackScope,
+    StackingPolicy,
 };
 
 #[cfg(feature = "tags")]

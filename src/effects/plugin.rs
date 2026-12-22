@@ -12,11 +12,13 @@ use crate::{
     ExtensionIdAllocator, ModifierOp, SourceToken, SourceTokenAllocator, TagSet,
 };
 
+use super::metrics;
 use super::{
-    ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectCommand, EffectDeadline,
-    EffectDefinition, EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId,
-    EffectInstanceId, EffectModifier, EffectPermissions, EffectRegistry, EffectRequest,
-    EffectSchedule, ExecutionScaling, PeriodFailurePolicy, RemovalReason, StackingPolicy,
+    ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectCommand, EffectCounters,
+    EffectDeadline, EffectDefinition, EffectError, EffectEvent, EffectEventKind, EffectExecution,
+    EffectId, EffectInstanceId, EffectModifier, EffectPerfStats, EffectPermissions, EffectRegistry,
+    EffectRequest, EffectSchedule, ExecutionScaling, PeriodFailurePolicy, RemovalReason,
+    StackingPolicy,
 };
 use crate::TagQuery;
 
@@ -72,6 +74,8 @@ impl Plugin for EffectPlugin {
             .init_resource::<DeferredPermissionRemovals>()
             .init_resource::<PendingEffectRequests>()
             .init_resource::<EffectInstanceCounter>()
+            .init_resource::<EffectPerfStats>()
+            .init_resource::<EffectCounters>()
             .add_message::<EffectRequest>()
             .add_message::<EffectEvent>();
         if app.world().get_resource::<PluginSourceTokens>().is_none() {
@@ -129,6 +133,7 @@ fn emit(
 }
 
 fn send_capability(world: &mut World, target: Entity, update: CapabilityUpdate) {
+    let mark = metrics::mark();
     let order = world
         .get_resource_mut::<EffectPermissionProducer>()
         .map(|mut producer| producer.0.next_order())
@@ -141,6 +146,7 @@ fn send_capability(world: &mut World, target: Entity, update: CapabilityUpdate) 
         order,
         update,
     });
+    metrics::finish(world, mark, |stats| &mut stats.permission_ns);
 }
 
 pub(crate) fn cleanup_discarded_active_effects(world: &mut DeferredWorld, entity: Entity) {
@@ -569,12 +575,16 @@ fn remove_instance(
     now: u64,
     from_pre_collect: bool,
 ) -> bool {
+    let mark = metrics::mark();
     let Some(effect) = world
         .get_mut::<ActiveEffects>(target)
         .and_then(|mut active| active.remove(instance_id))
     else {
+        metrics::finish(world, mark, |stats| &mut stats.removal_ns);
         return false;
     };
+    metrics::finish(world, mark, |stats| &mut stats.removal_ns);
+    metrics::count(world, |counters| &mut counters.removed);
     if let Some(mut attributes) = world.get_mut::<AttributeSet>(target) {
         for source in &effect.modifier_sources {
             attributes.remove_source(*source);
@@ -784,12 +794,19 @@ fn handle_deadline(world: &mut World, deadline: EffectDeadline, now: u64) {
                     Some(deadline.instance),
                     EffectEventKind::PeriodExecuted,
                 );
+                metrics::count(world, |counters| &mut counters.periodic);
             }
         }
     }
 }
 
 fn cleanup_lifecycle(world: &mut World) {
+    let mark = metrics::mark();
+    cleanup_lifecycle_inner(world);
+    metrics::finish(world, mark, |stats| &mut stats.lifecycle_ns);
+}
+
+fn cleanup_lifecycle_inner(world: &mut World) {
     let now = current_tick(world);
     let Some(registry) = world.get_resource::<EffectRegistry>().cloned() else {
         return;
@@ -799,6 +816,11 @@ fn cleanup_lifecycle(world: &mut World) {
         .iter(world)
         .collect();
     let mut removals = Vec::new();
+    metrics::add_count(
+        world,
+        |counters| &mut counters.scanned_entities,
+        targets.len() as u64,
+    );
     for target in targets {
         if world.get_entity(target).is_err() {
             continue;
@@ -811,6 +833,14 @@ fn cleanup_lifecycle(world: &mut World) {
             _ => false,
         };
         removals.clear();
+        let active_len = world
+            .get::<ActiveEffects>(target)
+            .map_or(0, ActiveEffects::len);
+        metrics::add_count(
+            world,
+            |counters| &mut counters.scanned_instances,
+            active_len as u64,
+        );
         if let Some(active) = world.get::<ActiveEffects>(target) {
             for effect in active.iter() {
                 let Some(def) = registry.get(effect.definition) else {
@@ -854,23 +884,28 @@ fn live_deadline_count(world: &mut World) -> usize {
 }
 
 fn compact_effect_schedule_if_needed(world: &mut World) {
+    let mark = metrics::mark();
     let Some(pending) = world
         .get_resource::<EffectSchedule>()
         .map(EffectSchedule::pending)
     else {
+        metrics::finish(world, mark, |stats| &mut stats.compact_ns);
         return;
     };
     if pending <= 4096 {
+        metrics::finish(world, mark, |stats| &mut stats.compact_ns);
         return;
     }
     let live = live_deadline_count(world);
     if pending <= live.saturating_mul(4) {
+        metrics::finish(world, mark, |stats| &mut stats.compact_ns);
         return;
     }
     let Some(mut schedule) = world
         .get_resource_mut::<EffectSchedule>()
         .map(|mut schedule| std::mem::take(&mut *schedule))
     else {
+        metrics::finish(world, mark, |stats| &mut stats.compact_ns);
         return;
     };
     schedule.compact(|deadline| {
@@ -896,20 +931,30 @@ fn compact_effect_schedule_if_needed(world: &mut World) {
     if let Some(mut current) = world.get_resource_mut::<EffectSchedule>() {
         *current = schedule;
     }
+    metrics::count(world, |counters| &mut counters.compactions);
+    metrics::finish(world, mark, |stats| &mut stats.compact_ns);
 }
 
 fn pre_collect_effects(world: &mut World) {
+    metrics::begin_tick(world);
     let now = current_tick(world);
     // Same-tick order: cleanup invalid instances, then natural expiry, then
     // periodic execution. Deadlines are sorted Expire before Period.
     cleanup_lifecycle(world);
+    let mark = metrics::mark();
     let due = world
         .get_resource_mut::<EffectSchedule>()
         .map(|mut schedule| schedule.take_due(now))
         .unwrap_or_default();
+    metrics::add_count(
+        world,
+        |counters| &mut counters.processed_deadlines,
+        due.len() as u64,
+    );
     for deadline in due {
         handle_deadline(world, deadline, now);
     }
+    metrics::finish(world, mark, |stats| &mut stats.deadline_ns);
     compact_effect_schedule_if_needed(world);
 }
 
@@ -925,8 +970,12 @@ fn apply_effects(world: &mut World) {
         .get_resource_mut::<PendingEffectRequests>()
         .map(|mut pending| std::mem::take(&mut pending.0))
         .unwrap_or_default();
+    let sort_mark = metrics::mark();
     batch.sort_by_key(|request| (request.target, request.order));
+    metrics::finish(world, sort_mark, |stats| &mut stats.request_sort_ns);
+    let permission_mark = metrics::mark();
     flush_deferred_permissions(world);
+    metrics::finish(world, permission_mark, |stats| &mut stats.permission_ns);
     let mut requests = batch.into_iter().peekable();
     while let Some(first) = requests.next() {
         let target = first.target;
@@ -957,6 +1006,7 @@ fn apply_effects(world: &mut World) {
                     None,
                     EffectEventKind::Rejected(EffectError::DuplicateOrder),
                 );
+                metrics::count(world, |counters| &mut counters.rejected);
             }
         } else {
             execute_command(world, first);
@@ -970,7 +1020,10 @@ fn execute_command(world: &mut World, request: EffectRequest) {
     let target = request.target;
     match request.command {
         EffectCommand::Apply { effect, instigator } => {
-            if let Err(error) = apply_effect(world, target, effect, instigator) {
+            let application_mark = metrics::mark();
+            let result = apply_effect(world, target, effect, instigator);
+            metrics::finish(world, application_mark, |stats| &mut stats.application_ns);
+            if let Err(error) = result {
                 emit(
                     world,
                     target,
@@ -978,6 +1031,7 @@ fn execute_command(world: &mut World, request: EffectRequest) {
                     None,
                     EffectEventKind::Rejected(error),
                 );
+                metrics::count(world, |counters| &mut counters.rejected);
             }
         }
         EffectCommand::Remove { instance } => {
@@ -1094,7 +1148,9 @@ fn apply_effect(
         .get(effect_id)
         .ok_or(EffectError::UnknownEffect(effect_id))?;
 
+    let validation_mark = metrics::mark();
     validate_target_state(world, target, instigator, def)?;
+    metrics::finish(world, validation_mark, |stats| &mut stats.validation_ns);
 
     let duration_ticks = match def.duration {
         DurationPolicy::Instant => None,
@@ -1143,6 +1199,7 @@ fn apply_effect(
                     Some(instance_id),
                     EffectEventKind::Refreshed,
                 );
+                metrics::count(world, |counters| &mut counters.refreshed);
                 return Ok(());
             }
         }
@@ -1271,6 +1328,7 @@ fn apply_effect(
                         Some(instance_id),
                         EffectEventKind::StackChanged,
                     );
+                    metrics::count(world, |counters| &mut counters.stacked);
                 }
                 if refresh_duration {
                     if duration_ticks.is_some() {
@@ -1283,6 +1341,7 @@ fn apply_effect(
                         Some(instance_id),
                         EffectEventKind::Refreshed,
                     );
+                    metrics::count(world, |counters| &mut counters.refreshed);
                 }
                 if execute_on_apply {
                     emit(
@@ -1409,6 +1468,7 @@ fn apply_new_instance(
         Some(instance_id),
         EffectEventKind::Applied,
     );
+    metrics::count(world, |counters| &mut counters.applied);
     if execute_on_apply {
         emit(
             world,

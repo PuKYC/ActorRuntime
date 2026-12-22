@@ -1,6 +1,8 @@
 //! Bevy integration for attributes: settlement in `ActorSet::PostEffects` and
 //! merged change notifications.
 
+#[cfg(feature = "perf-effects")]
+use crate::effects::EffectPerfStats;
 use bevy::prelude::*;
 
 use crate::ActorSet;
@@ -21,7 +23,10 @@ pub struct AttributeChanged {
 pub fn settle_attributes(
     mut query: Query<(Entity, &mut AttributeSet), Changed<AttributeSet>>,
     mut changed: MessageWriter<AttributeChanged>,
+    #[cfg(feature = "perf-effects")] mut stats: Option<ResMut<EffectPerfStats>>,
 ) {
+    #[cfg(feature = "perf-effects")]
+    let mark = std::time::Instant::now();
     for (entity, mut attributes) in &mut query {
         if !attributes.is_dirty() {
             continue;
@@ -34,6 +39,12 @@ pub fn settle_attributes(
                 current: change.current,
             });
         }
+    }
+    #[cfg(feature = "perf-effects")]
+    if let Some(stats) = stats.as_deref_mut() {
+        stats.settlement_ns = stats
+            .settlement_ns
+            .saturating_add(mark.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
     }
 }
 
