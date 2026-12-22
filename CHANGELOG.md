@@ -2,6 +2,15 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.3.2 — Settlement Semantics & Data-layer Performance (crate `0.1.0`)
+
+- 属性结算改为两阶段：先按属性 ID 遍历并结算所有 dirty `Stat`，再结算所有 dirty `Resource`，包括 Stat 结算过程中新标记的资源依赖。每个阶段只遍历一次 dirty 位，不再每结算一个属性就从头重建 `ones()` 搜索；无 dirty 时仍为立即返回的清洁快速路径。
+- `TagSet::grant` / `withdraw_explicit` 直接借用注册表中的祖先切片更新计数与位集，移除每次授予/撤销时的临时 `Vec<TagId>` 分配。
+- 明确资源同 Tick 语义：`consume` / `restore` 是对待结算 `base` 的批量延迟修改，同一结算周期内的增减先合并、到 `recalculate()` 时统一按上下限和 `max_attribute` 截断一次；需要有序即时截断时应在操作之间结算。新增 `AttributeSet::try_consume`：先按当前已结算的 `max_attribute` 将待结算资源池截断，再检查扣除后不低于下界（显式 `min`，未声明时为 `0`），成功才写入 `base` 并标记 dirty，否则返回新增的 `AttributeError::InsufficientResource` 且不修改状态。资源上限下降后仍不会自动补回已截断的量。
+- 明确同来源多修饰器表达方式：`(source, attribute)` 唯一性保持不变，一个来源可同时修饰多个属性，但同一属性只保留一个修饰器；后续 Gameplay Effect 若需要等效来源对同一属性施加多个修饰器，应在 Effect 层为每个修饰器分配独立子来源/来源 token 并分别追踪撤销，或合并为一个 `ModifierOp`。`AttributeModifier` 文档已说明该约定。
+- 新增 `examples/data_perf.rs` 专项压测：10,000 个同时携带 `AttributeSet` 与 `TagSet` 的实体、1,024 个层级标签、每实体 8 个来源标签，通过计数分配器报告 TagSet 实际堆占用，并测量生成、授予/撤销标签、应用修饰器、两阶段结算与撤销来源耗时。实测保留连续计数数组方案（每实体 8,448 B 载荷加约 128 B 结构开销），结果与复现命令记录在 `PERFORMANCE.md`。
+- 新增测试覆盖同 Tick 批量资源语义、`try_consume` 原子失败与下界/动态上限检查、Stat 先于 Resource 的两阶段结算顺序，以及单来源跨属性修饰与同属性覆盖行为。
+
 ## v2.3.1 — Resource Semantics & Sparse Settlement (crate `0.1.0`)
 
 - 明确资源语义：`Resource` 只作为资源池，通过 `base`、`consume` / `restore` 与上下限（含动态 `max_attribute`）结算；百分比、乘法、覆盖等修饰器只能作用于 `Stat`（例如用 `MaxHealth` 控制生命上限）。对 `Resource` 调用 `apply_modifier` 或传入资源的 `calculate_attribute` 会返回 `AttributeError::NotStat`，避免截断后回写 `base` 造成数值漂移。

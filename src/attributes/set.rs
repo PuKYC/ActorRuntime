@@ -135,8 +135,16 @@ impl AttributeSet {
         Ok(())
     }
 
-    /// Consume a non-negative amount from a `Resource`, clamped on the next
-    /// recalculation by its lower bound.
+    /// Consume a non-negative amount from a `Resource`.
+    ///
+    /// Resource pool updates are deferred and batched: `base` accumulates the
+    /// delta and bounds (including `max_attribute`) are applied once by
+    /// [`recalculate`](Self::recalculate). `consume` and `restore` in the same
+    /// settlement therefore combine before clamping, and a negative pending
+    /// pool is clamped at settlement rather than rejected here. Use
+    /// [`try_consume`](Self::try_consume) when the caller must know whether the
+    /// resource can pay before spending, or settle between operations when
+    /// ordered immediate clamping is required.
     pub fn consume(&mut self, attribute: AttributeId, amount: f32) -> Result<(), AttributeError> {
         let definition = *self.definition(attribute)?;
         if definition.kind != AttributeKind::Resource {
@@ -154,8 +162,11 @@ impl AttributeSet {
         Ok(())
     }
 
-    /// Restore a non-negative amount to a `Resource`, clamped on the next
-    /// recalculation by its upper bound.
+    /// Restore a non-negative amount to a `Resource`.
+    ///
+    /// Like [`consume`](Self::consume), restoration is added to pending `base`
+    /// and clamped only at [`recalculate`](Self::recalculate); overflow above
+    /// the current cap is not discarded until settlement.
     pub fn restore(&mut self, attribute: AttributeId, amount: f32) -> Result<(), AttributeError> {
         let definition = *self.definition(attribute)?;
         if definition.kind != AttributeKind::Resource {
@@ -165,6 +176,51 @@ impl AttributeSet {
             return Err(AttributeError::InvalidAmount);
         }
         let next = self.values[attribute.index()].base + amount;
+        if !next.is_finite() {
+            return Err(AttributeError::NonFinite);
+        }
+        self.values[attribute.index()].base = next;
+        self.mark_dirty(attribute);
+        Ok(())
+    }
+
+    /// Atomically check whether a `Resource` can pay `amount`, then consume it.
+    ///
+    /// The pending pool is first clamped to its effective bounds using the
+    /// current settled value of a `max_attribute` stat. `amount` must not exceed
+    /// the clamped value above the resource's lower bound: its explicit `min`,
+    /// or `0.0` when no lower bound is configured. On success the clamped
+    /// value minus `amount` becomes the pending `base` and the attribute is
+    /// marked dirty for the next settlement. On failure nothing changes and
+    /// [`AttributeError::InsufficientResource`] is returned. Non-resource
+    /// attributes and negative/non-finite amounts are rejected as in
+    /// [`consume`](Self::consume).
+    pub fn try_consume(
+        &mut self,
+        attribute: AttributeId,
+        amount: f32,
+    ) -> Result<(), AttributeError> {
+        let definition = *self.definition(attribute)?;
+        if definition.kind != AttributeKind::Resource {
+            return Err(AttributeError::NotResource(attribute));
+        }
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(AttributeError::InvalidAmount);
+        }
+        let dynamic_max = definition
+            .max_attribute
+            .map(|max_attribute| self.values[max_attribute.index()].current);
+        let settled = clamp_value(
+            &definition,
+            self.values[attribute.index()].base,
+            dynamic_max,
+        )?;
+        let floor = definition.min.unwrap_or(0.0);
+        let available = (settled - floor).max(0.0);
+        if amount > available {
+            return Err(AttributeError::InsufficientResource(attribute));
+        }
+        let next = settled - amount;
         if !next.is_finite() {
             return Err(AttributeError::NonFinite);
         }
@@ -233,86 +289,137 @@ impl AttributeSet {
 
     /// Recompute all dirty attributes and return each attribute's final
     /// previous/current pair once. Multiple mutations before this call are
-    /// therefore merged into a single change. Dependents of changed caps are
-    /// recalculated in the same settlement.
+    /// therefore merged into a single change.
+    ///
+    /// Settlement is two-phase: dirty `Stat` attributes settle first, then
+    /// dirty `Resource` attributes settle against the updated stat caps.
+    /// Dependents marked dirty while settling a stat are handled in the same
+    /// call, and each phase visits its dirty bits once in ascending attribute
+    /// order without rescanning from the start after every attribute.
     pub fn recalculate(&mut self) -> Vec<AttributeChange> {
         let mut changes = Vec::new();
         if self.dirty.is_clear() {
             return changes;
         }
-        // Visit only dirty attributes. A resource whose max_attribute is
-        // still dirty is deferred until that stat settles in this pass.
-        while let Some(index) = self.dirty.ones().find(|&index| {
-            self.registry
-                .definition_at(index)
-                .and_then(|definition| definition.max_attribute)
-                .is_none_or(|max_attribute| !self.dirty.contains(max_attribute.index()))
-        }) {
-            let attribute = AttributeId(index as u32);
-            let definition = *self
-                .registry
-                .definition_at(index)
-                .expect("attribute sets match their registry");
-            let dynamic_max = definition
-                .max_attribute
-                .map(|max_attribute| self.values[max_attribute.index()].current);
-            let previous = self.values[index].current;
-            let (settled, persist_base) = if definition.kind == AttributeKind::Resource {
-                // Resources are pools: consume/restore and clamping only.
-                let raw = self.values[index].base;
-                match clamp_value(&definition, raw, dynamic_max) {
-                    Ok(settled) => (settled, Some(settled)),
-                    Err(_) => {
-                        self.dirty.remove(index);
-                        continue;
-                    }
-                }
-            } else {
-                // Modifiers are stored sorted by (attribute, priority, source);
-                // find this attribute's contiguous range without allocating.
-                let start = self
-                    .modifiers
-                    .partition_point(|modifier| modifier.attribute < attribute);
-                let end = start
-                    + self.modifiers[start..]
-                        .iter()
-                        .take_while(|modifier| modifier.attribute == attribute)
-                        .count();
-                let raw = match combine_unclamped_sorted(
-                    self.values[index].base,
-                    &self.modifiers[start..end],
-                ) {
-                    Ok(raw) => raw,
-                    Err(_) => {
-                        self.dirty.remove(index);
-                        continue;
-                    }
-                };
-                match clamp_value(&definition, raw, dynamic_max) {
-                    Ok(settled) => (settled, None),
-                    Err(_) => {
-                        self.dirty.remove(index);
-                        continue;
-                    }
-                }
+
+        // Phase 1: Stats. Snapshot the dirty bits so settlement can mutate
+        // `self.dirty` (removing settled bits and marking resource dependents).
+        let pending_stats = self.dirty.clone();
+        for index in pending_stats.ones() {
+            if !self.dirty.contains(index) {
+                continue;
+            }
+            let Some(definition) = self.registry.definition_at(index).copied() else {
+                self.dirty.remove(index);
+                continue;
             };
-            if let Some(base) = persist_base {
-                self.values[index].base = base;
+            if definition.kind != AttributeKind::Stat {
+                continue;
             }
-            self.values[index].current = settled;
-            self.dirty.remove(index);
-            if previous != settled {
-                changes.push(AttributeChange {
-                    attribute,
-                    previous,
-                    current: settled,
-                });
-                for &dependent in self.registry.dependents(attribute) {
-                    self.dirty.insert(dependent.index());
-                }
+            self.settle_stat(index, definition, &mut changes);
+        }
+
+        // Phase 2: Resources. Only resources may depend on stats, so no new
+        // stats can become dirty here; settle every remaining dirty bit once.
+        while let Some(index) = self.dirty.ones().next() {
+            let Some(definition) = self.registry.definition_at(index).copied() else {
+                self.dirty.remove(index);
+                continue;
+            };
+            if definition.kind != AttributeKind::Resource {
+                // Defensive: a stat dirtied after phase 1 settles on its own.
+                self.settle_stat(index, definition, &mut changes);
+                continue;
             }
+            self.settle_resource(index, definition, &mut changes);
         }
         changes
+    }
+
+    fn settle_stat(
+        &mut self,
+        index: usize,
+        definition: AttributeDefinition,
+        changes: &mut Vec<AttributeChange>,
+    ) {
+        let attribute = AttributeId(index as u32);
+        let dynamic_max = definition
+            .max_attribute
+            .map(|max_attribute| self.values[max_attribute.index()].current);
+        // Modifiers are stored sorted by (attribute, priority, source);
+        // find this attribute's contiguous range without allocating.
+        let start = self
+            .modifiers
+            .partition_point(|modifier| modifier.attribute < attribute);
+        let end = start
+            + self.modifiers[start..]
+                .iter()
+                .take_while(|modifier| modifier.attribute == attribute)
+                .count();
+        let raw =
+            match combine_unclamped_sorted(self.values[index].base, &self.modifiers[start..end]) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    self.dirty.remove(index);
+                    return;
+                }
+            };
+        let settled = match clamp_value(&definition, raw, dynamic_max) {
+            Ok(settled) => settled,
+            Err(_) => {
+                self.dirty.remove(index);
+                return;
+            }
+        };
+        self.commit_settlement(index, attribute, settled, false, changes);
+    }
+
+    fn settle_resource(
+        &mut self,
+        index: usize,
+        definition: AttributeDefinition,
+        changes: &mut Vec<AttributeChange>,
+    ) {
+        let attribute = AttributeId(index as u32);
+        let dynamic_max = definition
+            .max_attribute
+            .map(|max_attribute| self.values[max_attribute.index()].current);
+        // Resources are pools: consume/restore and clamping only.
+        let raw = self.values[index].base;
+        let settled = match clamp_value(&definition, raw, dynamic_max) {
+            Ok(settled) => settled,
+            Err(_) => {
+                self.dirty.remove(index);
+                return;
+            }
+        };
+        self.commit_settlement(index, attribute, settled, true, changes);
+    }
+
+    fn commit_settlement(
+        &mut self,
+        index: usize,
+        attribute: AttributeId,
+        settled: f32,
+        persist_base: bool,
+        changes: &mut Vec<AttributeChange>,
+    ) {
+        let previous = self.values[index].current;
+        if persist_base {
+            self.values[index].base = settled;
+        }
+        self.values[index].current = settled;
+        self.dirty.remove(index);
+        if previous != settled {
+            changes.push(AttributeChange {
+                attribute,
+                previous,
+                current: settled,
+            });
+            for &dependent in self.registry.dependents(attribute) {
+                self.dirty.insert(dependent.index());
+            }
+        }
     }
 
     fn definition(&self, attribute: AttributeId) -> Result<&AttributeDefinition, AttributeError> {

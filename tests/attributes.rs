@@ -643,3 +643,191 @@ fn settlement_visits_only_dirty_attributes_and_supports_clean_fast_path() {
     );
     assert!(!set.is_dirty());
 }
+
+#[test]
+fn same_tick_resource_operations_are_batched_and_clamped_once() {
+    let registry = demo_registry();
+    let (_, health, _, _) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+
+    // Heal over the cap, then take damage before settlement: pending base is
+    // 100 + 50 - 30 = 120 and settles to 100. Overflow healing is not
+    // converted into a shield until clamping runs at settlement.
+    set.restore(health, 50.0).unwrap();
+    set.consume(health, 30.0).unwrap();
+    assert_eq!(set.base(health), 120.0);
+    assert_eq!(set.get(health), 100.0);
+    set.recalculate();
+    assert_eq!(set.get(health), 100.0);
+    assert_eq!(set.base(health), 100.0);
+
+    // Net-negative pending pools clamp once at settlement rather than after
+    // each individual mutation.
+    set.set_base(health, 10.0).unwrap();
+    set.recalculate();
+    set.consume(health, 100.0).unwrap();
+    set.restore(health, 50.0).unwrap();
+    assert_eq!(set.base(health), -40.0);
+    set.recalculate();
+    assert_eq!(set.get(health), 0.0);
+    assert_eq!(set.base(health), 0.0);
+}
+
+#[test]
+fn try_consume_is_atomic_and_checks_pending_clamped_pool() {
+    let registry = demo_registry();
+    let (_, health, attack, _) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+
+    set.try_consume(health, 30.0).unwrap();
+    assert_eq!(set.base(health), 70.0);
+    assert_eq!(set.get(health), 100.0);
+    set.recalculate();
+    assert_eq!(set.get(health), 70.0);
+
+    // Insufficient amounts leave the pending base and dirty state untouched.
+    assert_eq!(
+        set.try_consume(health, 80.0),
+        Err(AttributeError::InsufficientResource(health))
+    );
+    assert_eq!(set.base(health), 70.0);
+    assert!(!set.is_dirty());
+
+    assert_eq!(
+        set.try_consume(attack, 1.0),
+        Err(AttributeError::NotResource(attack))
+    );
+    assert_eq!(
+        set.try_consume(health, -1.0),
+        Err(AttributeError::InvalidAmount)
+    );
+    assert_eq!(
+        set.try_consume(health, f32::NAN),
+        Err(AttributeError::InvalidAmount)
+    );
+
+    set.try_consume(health, 70.0).unwrap();
+    set.recalculate();
+    assert_eq!(set.get(health), 0.0);
+    assert_eq!(
+        set.try_consume(health, 1.0),
+        Err(AttributeError::InsufficientResource(health))
+    );
+
+    // Pending overflow is clamped before affordability is judged, so 100
+    // available can pay 100 but not 120.
+    set.restore(health, 150.0).unwrap();
+    assert_eq!(set.base(health), 150.0);
+    assert_eq!(
+        set.try_consume(health, 120.0),
+        Err(AttributeError::InsufficientResource(health))
+    );
+    assert_eq!(set.base(health), 150.0);
+    set.try_consume(health, 100.0).unwrap();
+    set.recalculate();
+    assert_eq!(set.get(health), 0.0);
+
+    // The lower bound is reserved: a resource with min 5 can only spend its
+    // headroom above 5.
+    let registry = AttributeRegistry::builder()
+        .stat("MaxEnergy", 10.0)
+        .attribute(
+            AttributeBuilder::resource("Energy", 10.0)
+                .min(5.0)
+                .max_attribute("MaxEnergy"),
+        )
+        .build()
+        .unwrap();
+    let energy = registry.id("Energy").unwrap();
+    let mut set = AttributeSet::new(&registry);
+    assert_eq!(
+        set.try_consume(energy, 6.0),
+        Err(AttributeError::InsufficientResource(energy))
+    );
+    set.try_consume(energy, 5.0).unwrap();
+    set.recalculate();
+    assert_eq!(set.get(energy), 5.0);
+    assert_eq!(
+        set.try_consume(energy, 0.5),
+        Err(AttributeError::InsufficientResource(energy))
+    );
+}
+
+#[test]
+fn settlement_visits_stats_before_resources_even_when_resource_id_comes_first() {
+    let registry = AttributeRegistry::builder()
+        .attribute(
+            AttributeBuilder::resource("Pool", 10.0)
+                .min(0.0)
+                .max_attribute("Cap"),
+        )
+        .stat("Cap", 10.0)
+        .build()
+        .unwrap();
+    let pool = registry.id("Pool").unwrap();
+    let cap = registry.id("Cap").unwrap();
+    let mut set = AttributeSet::new(&registry);
+
+    set.set_base(pool, 15.0).unwrap();
+    set.apply_modifier(AttributeModifier::new(
+        SourceToken(1),
+        cap,
+        ModifierOp::Add(-5.0),
+    ))
+    .unwrap();
+    // Bit order has Pool (0) before Cap (1), but the stat settles first so the
+    // resource is clamped against the new cap in one pass.
+    assert_eq!(
+        set.dirty().ones().collect::<Vec<_>>(),
+        vec![pool.index(), cap.index()]
+    );
+    let changes = set.recalculate();
+    assert_eq!(
+        changes,
+        vec![
+            AttributeChange {
+                attribute: cap,
+                previous: 10.0,
+                current: 5.0,
+            },
+            AttributeChange {
+                attribute: pool,
+                previous: 10.0,
+                current: 5.0,
+            },
+        ]
+    );
+    assert_eq!(set.base(pool), 5.0);
+    assert!(!set.is_dirty());
+}
+
+#[test]
+fn one_source_can_modify_multiple_attributes_but_one_modifier_per_attribute() {
+    let registry = demo_registry();
+    let (_, _, attack, move_speed) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+    let source = SourceToken(5);
+
+    set.apply_modifier(AttributeModifier::new(source, attack, ModifierOp::Add(5.0)))
+        .unwrap();
+    set.apply_modifier(AttributeModifier::new(
+        source,
+        move_speed,
+        ModifierOp::Add(2.0),
+    ))
+    .unwrap();
+    // Same (source, attribute) replaces instead of stacking.
+    set.apply_modifier(AttributeModifier::new(source, attack, ModifierOp::Add(8.0)))
+        .unwrap();
+    assert_eq!(set.modifiers_for(attack).count(), 1);
+    assert_eq!(set.modifiers_for(move_speed).count(), 1);
+    set.recalculate();
+    assert_eq!(set.get(attack), 18.0);
+    assert_eq!(set.get(move_speed), 7.0);
+
+    // Removing the source withdraws every attribute contribution at once.
+    assert!(set.remove_source(source));
+    set.recalculate();
+    assert_eq!(set.get(attack), 10.0);
+    assert_eq!(set.get(move_speed), 5.0);
+}

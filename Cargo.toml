@@ -50,6 +50,10 @@ required-features = ["assets-json"]
 name = "gameplay_data"
 required-features = ["assets-json", "attributes", "tags"]
 
+[[example]]
+name = "data_perf"
+required-features = ["attributes", "tags"]
+
 # plusthree 0.1.9 compiles on Rust 1.95, but its published manifests declare
 # MSRV 1.98. These local copies change only that metadata (and drop examples,
 # tests, and dev-dependencies that are not built downstream); kernel source is

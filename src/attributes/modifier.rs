@@ -34,8 +34,14 @@ impl ModifierOp {
 ///
 /// Within an [`AttributeSet`](super::AttributeSet) the pair
 /// `(source, attribute)` is unique: applying another modifier with the same
-/// pair replaces the earlier one. Removing a source removes all of its
-/// modifiers across attributes.
+/// pair replaces the earlier one. One source may therefore hold one modifier
+/// per attribute across any number of attributes, but not two modifiers for
+/// the same attribute. A future effect layer that needs several modifiers on
+/// one attribute from a single logical effect should express each separately
+/// (for example with a distinct child `SourceToken` per modifier, all tracked
+/// and removed by the effect), or combine the contribution into one
+/// operation. Removing a source removes all of its modifiers across
+/// attributes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttributeModifier {
     pub source: SourceToken,

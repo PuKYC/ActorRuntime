@@ -31,4 +31,6 @@ pub enum AttributeError {
     NonFinite,
     #[error("resource amount must be finite and non-negative")]
     InvalidAmount,
+    #[error("resource {0:?} does not have enough available value")]
+    InsufficientResource(AttributeId),
 }

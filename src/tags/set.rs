@@ -114,8 +114,7 @@ impl TagSet {
         if self.explicit_counts[index] == 1 {
             self.explicit.insert(index);
         }
-        let ancestors = self.registry.ancestors_inner(index).to_vec();
-        for ancestor in ancestors {
+        for &ancestor in self.registry.ancestors_inner(index) {
             let ancestor_index = ancestor.index();
             self.inherited_counts[ancestor_index] += 1;
             if self.inherited_counts[ancestor_index] == 1 {
@@ -169,8 +168,7 @@ impl TagSet {
                 self.explicit.remove(index);
             }
         }
-        let ancestors = self.registry.ancestors_inner(index).to_vec();
-        for ancestor in ancestors {
+        for &ancestor in self.registry.ancestors_inner(index) {
             let ancestor_index = ancestor.index();
             if self.inherited_counts[ancestor_index] > 0 {
                 self.inherited_counts[ancestor_index] -= 1;

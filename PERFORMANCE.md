@@ -36,6 +36,28 @@ cp target/release/examples/perf "$bins/allocation"
 python3 scripts/perf_ci.py --candidate-dir "$bins" --output-dir "$bins/results"
 ~~~
 
+## Gameplay Data 专项压测（v2.3.2，2026-12-21）
+
+在 ARM64 Linux（PRoot）、Rust 1.95.0 上运行 [data_perf.rs](<examples/data_perf.rs>) 的 Release 构建：10,000 个实体各自挂载 `AttributeSet`（32 个 Stat 与 8 个带动态 `max_attribute` 的 Resource）与 `TagSet`，标签注册表含 1,024 个层级标签（`Perf` + 32 个分支 + 991 个叶子），每个实体用一个来源授予 8 个标签。程序用计数全局分配器统计请求存活的堆字节，并测量各阶段耗时；排除首次冷启动运行后连续测得 3 次取中位数。复现命令：
+
+~~~sh
+cargo run --locked --release --example data_perf
+~~~
+
+| 指标 | 实测 |
+| --- | ---: |
+| 独立 `Vec<TagSet>` 存活堆字节 | 85,760,000 B（81.79 MiB） |
+| 每实体 `TagSet` 堆占用 | 8,576.0 B |
+| 挂载进 Bevy World 后的堆增量（TagSet + AttributeSet + ECS） | 92,297,104 B（88.02 MiB） |
+| 生成 10,000 实体 | 147.087 ms |
+| 每实体授予 8 个标签（单来源） | 6.276 ms |
+| 撤销全部来源标签 | 2.354 ms |
+| 应用 2 个修饰器 + 消耗资源 | 2.453 ms |
+| 两阶段结算并产出 2 条变更（每实体） | 1.621 ms |
+| 移除来源并重算恢复 | 2.301 ms |
+
+`TagSet` 当前保留稠密布局以保证查询与多来源计数为直接位运算/数组访问：每实体 8,448 B 载荷（两份 1,024 位位集共 256 B，两份 `u32` 计数数组共 8,192 B）加约 128 B 结构/容器开销，与评审估算一致；万实体单标签集约 82 MiB，`AttributeSet` 与 ECS 额外约 6 MiB。`TagSet::grant` / `withdraw_explicit` 已改为直接借用注册表祖先切片，压测中无临时祖先列表分配。若后续目标场景同时要求更多标签与更大实体规模，可评估按实体稀疏存储来源贡献/计数或压缩计数宽度，代价是查询与撤销的复杂度上升；当前数据层基准先固化该稠密方案的成本与速度基线。
+
 ## plusthree 0.1.9 升级回归（2026-12-21）
 
 在 ARM64 Linux（PRoot）、Rust 1.95.0 上，用 `scripts/perf_ci.py` 对 0.1.7 基线（`8a39e9b^`，即 `ed7e2b2`）与 0.1.9 候选（`8a39e9b`）做配对回归：10,000 Actor、2 个 Bevy 计算线程、外层单线程、串行/并行各测，延迟 3 轮 × 300 Tick，分配 3 轮 × 100 Tick。0.1.9 随身带来内核 `Hist`／状态输入更新等热路径改写以及 `Send + Sync` 约束，本项目代码无需改动；回归中所有功能测试（含 `parallel-dispatch`）通过。
