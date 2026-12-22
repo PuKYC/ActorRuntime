@@ -1,6 +1,6 @@
 //! Deterministic deadline buckets for active effect expiry and periods.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bevy::prelude::{Entity, Resource, World};
 
@@ -18,16 +18,32 @@ pub struct EffectDeadline {
     pub kind: DeadlineKind,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DeadlineKind {
     Expire,
     Period,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DeadlineKey {
+    target: Entity,
+    instance: EffectInstanceId,
+    kind: DeadlineKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveEntry {
+    deadline: EffectDeadline,
+    index: usize,
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct EffectSchedule {
     buckets: BTreeMap<u64, Vec<EffectDeadline>>,
+    live_index: HashMap<DeadlineKey, LiveEntry>,
     pending: usize,
+    live: usize,
+    stale: usize,
 }
 
 impl EffectSchedule {
@@ -35,16 +51,85 @@ impl EffectSchedule {
         Self::default()
     }
 
+    fn deadline_key(deadline: &EffectDeadline) -> DeadlineKey {
+        DeadlineKey {
+            target: deadline.target,
+            instance: deadline.instance,
+            kind: deadline.kind,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_accounting(&self) {
+        debug_assert_eq!(self.pending, self.live + self.stale);
+        debug_assert_eq!(self.live, self.live_index.len());
+    }
+
+    /// Remove one physical entry from a bucket via swap-remove and repair the
+    /// moved entry's live-index position. Caller adjusts accounting counters.
+    fn remove_bucket_entry(&mut self, tick: u64, index: usize) -> Option<EffectDeadline> {
+        let (removed, moved, empty) = {
+            let bucket = self.buckets.get_mut(&tick)?;
+            let removed = bucket.swap_remove(index);
+            let moved = if index < bucket.len() {
+                Some((index, bucket[index]))
+            } else {
+                None
+            };
+            (removed, moved, bucket.is_empty())
+        };
+        if empty {
+            self.buckets.remove(&tick);
+        }
+        if let Some((index, moved_deadline)) = moved {
+            let moved_key = Self::deadline_key(&moved_deadline);
+            if let Some(entry) = self.live_index.get_mut(&moved_key)
+                && entry.deadline == moved_deadline
+            {
+                entry.index = index;
+            }
+        }
+        Some(removed)
+    }
+
+    /// Insert a valid deadline. A previously live deadline with the same
+    /// target, instance, and kind is physically replaced, so refreshes do not
+    /// accumulate obsolete expiry records.
     pub fn insert(&mut self, deadline: EffectDeadline) {
-        self.buckets
-            .entry(deadline.tick)
-            .or_default()
-            .push(deadline);
+        let key = Self::deadline_key(&deadline);
+        if let Some(existing) = self.live_index.remove(&key)
+            && self
+                .remove_bucket_entry(existing.deadline.tick, existing.index)
+                .is_some()
+        {
+            self.pending -= 1;
+            self.live -= 1;
+        }
+        let index = {
+            let bucket = self.buckets.entry(deadline.tick).or_default();
+            let index = bucket.len();
+            bucket.push(deadline);
+            index
+        };
+        self.live_index.insert(key, LiveEntry { deadline, index });
         self.pending += 1;
+        self.live += 1;
+        #[cfg(debug_assertions)]
+        self.assert_accounting();
     }
 
     pub fn pending(&self) -> usize {
         self.pending
+    }
+
+    /// Number of live, valid deadline records physically queued.
+    pub fn live(&self) -> usize {
+        self.live
+    }
+
+    /// Number of invalid deadline records still physically queued.
+    pub fn stale(&self) -> usize {
+        self.stale
     }
 
     /// Remove and return all deadlines due at or before `now`, ordered by
@@ -59,16 +144,34 @@ impl EffectSchedule {
     /// The buffer is cleared first and keeps its capacity between ticks.
     pub(crate) fn take_due_into(&mut self, now: u64, out: &mut Vec<EffectDeadline>) {
         out.clear();
+        if self
+            .buckets
+            .first_key_value()
+            .is_none_or(|(&tick, _)| tick > now)
+        {
+            return;
+        }
         let rest = if now == u64::MAX {
             BTreeMap::new()
         } else {
             self.buckets.split_off(&(now + 1))
         };
         let due = std::mem::replace(&mut self.buckets, rest);
-        for (_, mut bucket) in due {
-            out.append(&mut bucket);
+        for (_, bucket) in due {
+            for deadline in &bucket {
+                let key = Self::deadline_key(deadline);
+                if let Some(entry) = self.live_index.get(&key)
+                    && entry.deadline == *deadline
+                {
+                    self.live_index.remove(&key);
+                    self.live -= 1;
+                } else {
+                    self.stale -= 1;
+                }
+            }
+            self.pending -= bucket.len();
+            out.extend(bucket);
         }
-        self.pending = self.buckets.values().map(Vec::len).sum();
         out.sort_by_key(|deadline| {
             (
                 deadline.tick,
@@ -77,31 +180,93 @@ impl EffectSchedule {
                 deadline.instance,
             )
         });
+        #[cfg(debug_assertions)]
+        self.assert_accounting();
+    }
+
+    fn retain_deadlines(&mut self, mut keep: impl FnMut(&EffectDeadline) -> bool) -> usize {
+        let before = self.pending;
+        let old_index = std::mem::take(&mut self.live_index);
+        let mut new_index = HashMap::with_capacity(old_index.len());
+        let mut live_removed = 0usize;
+        let mut stale_removed = 0usize;
+        self.buckets.retain(|_, bucket| {
+            let mut write = 0;
+            for read in 0..bucket.len() {
+                let deadline = bucket[read];
+                let key = Self::deadline_key(&deadline);
+                let was_live = old_index
+                    .get(&key)
+                    .is_some_and(|entry| entry.deadline == deadline);
+                if keep(&deadline) {
+                    if was_live {
+                        new_index.insert(
+                            key,
+                            LiveEntry {
+                                deadline,
+                                index: write,
+                            },
+                        );
+                    }
+                    bucket[write] = deadline;
+                    write += 1;
+                } else if was_live {
+                    live_removed += 1;
+                } else {
+                    stale_removed += 1;
+                }
+            }
+            bucket.truncate(write);
+            !bucket.is_empty()
+        });
+        self.live_index = new_index;
+        let removed = live_removed + stale_removed;
+        self.pending -= removed;
+        self.live -= live_removed;
+        self.stale -= stale_removed;
+        #[cfg(debug_assertions)]
+        self.assert_accounting();
+        before - self.pending
     }
 
     /// Retain only deadlines accepted by `keep`, removing empty buckets and
     /// returning the number of discarded deadlines.
-    pub fn compact(&mut self, mut keep: impl FnMut(&EffectDeadline) -> bool) -> usize {
-        let before = self.pending;
-        self.buckets.retain(|_, bucket| {
-            bucket.retain(|deadline| keep(deadline));
-            !bucket.is_empty()
-        });
-        self.pending = self.buckets.values().map(Vec::len).sum();
-        before - self.pending
+    pub fn compact(&mut self, keep: impl FnMut(&EffectDeadline) -> bool) -> usize {
+        self.retain_deadlines(keep)
+    }
+
+    /// Cancel the queued expiry and period deadlines for one instance. This is
+    /// a no-op for instances that only had an already-extracted deadline.
+    pub(crate) fn cancel_instance(&mut self, target: Entity, instance: EffectInstanceId) {
+        for kind in [DeadlineKind::Expire, DeadlineKind::Period] {
+            let key = DeadlineKey {
+                target,
+                instance,
+                kind,
+            };
+            if let Some(entry) = self.live_index.remove(&key)
+                && self
+                    .remove_bucket_entry(entry.deadline.tick, entry.index)
+                    .is_some()
+            {
+                self.pending -= 1;
+                self.live -= 1;
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_accounting();
     }
 
     pub fn remove_entity(&mut self, target: Entity) {
-        self.buckets.retain(|_, bucket| {
-            bucket.retain(|deadline| deadline.target != target);
-            !bucket.is_empty()
-        });
-        self.pending = self.buckets.values().map(Vec::len).sum();
+        self.retain_deadlines(|deadline| deadline.target != target);
     }
 
     pub fn clear(&mut self) {
         self.buckets.clear();
+        self.live_index.clear();
         self.pending = 0;
+        self.live = 0;
+        self.stale = 0;
     }
 }
 
@@ -150,39 +315,16 @@ pub(crate) fn schedule_all(
     }
 }
 
-fn live_deadline_count(world: &mut World) -> usize {
-    let mut count = 0;
-    let mut query = world.query::<&ActiveEffects>();
-    for active in query.iter(world) {
-        for effect in active.iter() {
-            if effect.expire_tick.is_some() {
-                count += 1;
-            }
-            if let Some(next) = effect.next_period_tick
-                && effect.expire_tick.is_none_or(|expire| next < expire)
-            {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
 pub(crate) fn compact_effect_schedule_if_needed(world: &mut World) {
     let mark = metrics::mark();
-    let Some(pending) = world
+    let Some((pending, live)) = world
         .get_resource::<EffectSchedule>()
-        .map(EffectSchedule::pending)
+        .map(|schedule| (schedule.pending(), schedule.live()))
     else {
         metrics::finish(world, mark, |stats| &mut stats.compact_ns);
         return;
     };
-    if pending <= 4096 {
-        metrics::finish(world, mark, |stats| &mut stats.compact_ns);
-        return;
-    }
-    let live = live_deadline_count(world);
-    if pending <= live.saturating_mul(4) {
+    if pending <= 4096 || pending <= live.saturating_mul(4) {
         metrics::finish(world, mark, |stats| &mut stats.compact_ns);
         return;
     }
