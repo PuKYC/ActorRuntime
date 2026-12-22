@@ -54,8 +54,8 @@ pub use effects::{
     EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId,
     EffectModifier, EffectPerfStats, EffectPermissions, EffectPlugin, EffectRegistry,
     EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule, EffectsPlugin,
-    ExecutionScaling, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy, RemovalReason, StackScope,
-    StackingPolicy,
+    ExecutionScaling, ModifierSources, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy,
+    RemovalReason, StackScope, StackingPolicy,
 };
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};

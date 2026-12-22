@@ -14,6 +14,7 @@ use super::{
     lifecycle::cleanup_lifecycle,
     periodic::handle_deadline,
     scheduler::compact_effect_schedule_if_needed,
+    scratch::EffectScratch,
 };
 
 #[derive(Resource)]
@@ -33,9 +34,6 @@ pub(crate) struct DeferredPermissionRemoval {
 
 #[derive(Resource)]
 pub(crate) struct EffectPermissionProducer(pub(crate) ActorProducer);
-
-#[derive(Resource, Default)]
-pub(crate) struct PendingEffectRequests(pub(crate) Vec<EffectRequest>);
 
 #[derive(Resource, Default)]
 pub(crate) struct EffectInstanceCounter(pub(crate) u64);
@@ -65,7 +63,7 @@ impl Plugin for EffectPlugin {
         app.init_resource::<ExtensionIdAllocator>()
             .init_resource::<EffectSchedule>()
             .init_resource::<DeferredPermissionRemovals>()
-            .init_resource::<PendingEffectRequests>()
+            .init_resource::<EffectScratch>()
             .init_resource::<EffectInstanceCounter>()
             .init_resource::<EffectPerfStats>()
             .init_resource::<EffectCounters>()
@@ -109,20 +107,23 @@ fn pre_collect_effects(world: &mut World) {
     let now = current_tick(world);
     // Same-tick order: cleanup invalid instances, then natural expiry, then
     // periodic execution. Deadlines are sorted Expire before Period.
-    cleanup_lifecycle(world);
-    let mark = metrics::mark();
-    let due = world
-        .get_resource_mut::<EffectSchedule>()
-        .map(|mut schedule| schedule.take_due(now))
-        .unwrap_or_default();
-    metrics::add_count(
-        world,
-        |counters| &mut counters.processed_deadlines,
-        due.len() as u64,
-    );
-    for deadline in due {
-        handle_deadline(world, deadline, now);
-    }
-    metrics::finish(world, mark, |stats| &mut stats.deadline_ns);
+    world.resource_scope::<EffectScratch, _>(|world, mut scratch| {
+        cleanup_lifecycle(world, &mut scratch);
+        let mark = metrics::mark();
+        if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
+            schedule.take_due_into(now, &mut scratch.deadlines);
+        }
+        metrics::add_count(
+            world,
+            |counters| &mut counters.processed_deadlines,
+            scratch.deadlines.len() as u64,
+        );
+        for index in 0..scratch.deadlines.len() {
+            let deadline = scratch.deadlines[index];
+            handle_deadline(world, deadline, now);
+        }
+        scratch.deadlines.clear();
+        metrics::finish(world, mark, |stats| &mut stats.deadline_ns);
+    });
     compact_effect_schedule_if_needed(world);
 }

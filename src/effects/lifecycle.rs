@@ -9,7 +9,8 @@ use super::plugin::{
     DeferredPermissionRemoval, DeferredPermissionRemovals, EffectPermissionProducer,
 };
 use super::{
-    ActiveEffect, ActiveEffects, EffectInstanceId, EffectPermissions, EffectSchedule, RemovalReason,
+    ActiveEffect, ActiveEffects, EffectInstanceId, EffectPermissions, EffectSchedule,
+    RemovalPolicy, RemovalReason, scratch::EffectScratch,
 };
 use crate::{
     ActorInstance, ActorOrder, ActorRuntime, AttributeSet, CapabilityMessage, CapabilityUpdate,
@@ -130,28 +131,53 @@ pub(crate) fn remove_instance(
     true
 }
 
-pub(crate) fn cleanup_lifecycle(world: &mut World) {
+pub(crate) fn cleanup_lifecycle(world: &mut World, scratch: &mut EffectScratch) {
     let mark = metrics::mark();
-    cleanup_lifecycle_inner(world);
+    cleanup_lifecycle_inner(world, scratch);
     metrics::finish(world, mark, |stats| &mut stats.lifecycle_ns);
 }
 
-fn cleanup_lifecycle_inner(world: &mut World) {
+fn lifecycle_removal_reason(
+    world: &World,
+    target: Entity,
+    instance: EffectInstanceId,
+    dead: bool,
+    registry: &EffectRegistry,
+) -> Option<RemovalReason> {
+    let effect = world.get::<ActiveEffects>(target)?.get(instance)?;
+    let Some(def) = registry.get(effect.definition) else {
+        return Some(RemovalReason::Cleanup);
+    };
+    if dead && def.cleanup.on_death == RemovalPolicy::Remove {
+        return Some(RemovalReason::TargetDied);
+    }
+    if def.cleanup.on_instigator_lost == RemovalPolicy::Remove
+        && let Some(instigator) = effect.instigator
+        && world.get_entity(instigator).is_err()
+    {
+        return Some(RemovalReason::InstigatorLost);
+    }
+    None
+}
+
+fn cleanup_lifecycle_inner(world: &mut World, scratch: &mut EffectScratch) {
     let now = current_tick(world);
     let Some(registry) = world.get_resource::<EffectRegistry>().cloned() else {
         return;
     };
-    let targets: Vec<Entity> = world
-        .query_filtered::<Entity, With<ActiveEffects>>()
-        .iter(world)
-        .collect();
-    let mut removals = Vec::new();
+    scratch.targets.clear();
+    scratch.targets.extend(
+        world
+            .query_filtered::<Entity, With<ActiveEffects>>()
+            .iter(world),
+    );
     metrics::add_count(
         world,
         |counters| &mut counters.scanned_entities,
-        targets.len() as u64,
+        scratch.targets.len() as u64,
     );
-    for target in targets {
+    for target_index in 0..scratch.targets.len() {
+        let target = scratch.targets[target_index];
         if world.get_entity(target).is_err() {
             continue;
         }
@@ -162,7 +188,7 @@ fn cleanup_lifecycle_inner(world: &mut World) {
             (Some(actor), Some(runtime)) => actor.is_dead(runtime),
             _ => false,
         };
-        removals.clear();
+        scratch.removals.clear();
         let active_len = world
             .get::<ActiveEffects>(target)
             .map_or(0, ActiveEffects::len);
@@ -173,24 +199,19 @@ fn cleanup_lifecycle_inner(world: &mut World) {
         );
         if let Some(active) = world.get::<ActiveEffects>(target) {
             for effect in active.iter() {
-                let Some(def) = registry.get(effect.definition) else {
-                    removals.push((effect.instance, RemovalReason::Cleanup));
-                    continue;
-                };
-                if dead && def.cleanup.on_death == super::RemovalPolicy::Remove {
-                    removals.push((effect.instance, RemovalReason::TargetDied));
-                    continue;
-                }
-                if def.cleanup.on_instigator_lost == super::RemovalPolicy::Remove
-                    && let Some(instigator) = effect.instigator
-                    && world.get_entity(instigator).is_err()
+                if lifecycle_removal_reason(world, target, effect.instance, dead, &registry)
+                    .is_some()
                 {
-                    removals.push((effect.instance, RemovalReason::InstigatorLost));
+                    scratch.removals.push(effect.instance);
                 }
             }
         }
-        for &(instance, reason) in &removals {
-            remove_instance(world, target, instance, reason, now, true);
+        for removal_index in 0..scratch.removals.len() {
+            let instance = scratch.removals[removal_index];
+            if let Some(reason) = lifecycle_removal_reason(world, target, instance, dead, &registry)
+            {
+                remove_instance(world, target, instance, reason, now, true);
+            }
         }
     }
 }

@@ -7,7 +7,7 @@ use bevy::prelude::*;
 
 use crate::ActorSet;
 
-use super::{AttributeId, AttributeSet};
+use super::{AttributeChange, AttributeId, AttributeSet};
 
 /// Emitted once per attribute per settlement when its settled value changes.
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
@@ -23,6 +23,7 @@ pub struct AttributeChanged {
 pub fn settle_attributes(
     mut query: Query<(Entity, &mut AttributeSet), Changed<AttributeSet>>,
     mut changed: MessageWriter<AttributeChanged>,
+    mut scratch: Local<Vec<AttributeChange>>,
     #[cfg(feature = "perf-effects")] mut stats: Option<ResMut<EffectPerfStats>>,
 ) {
     #[cfg(feature = "perf-effects")]
@@ -31,7 +32,9 @@ pub fn settle_attributes(
         if !attributes.is_dirty() {
             continue;
         }
-        for change in attributes.recalculate() {
+        scratch.clear();
+        attributes.recalculate_into(&mut scratch);
+        for change in scratch.iter().copied() {
             changed.write(AttributeChanged {
                 entity,
                 attribute: change.attribute,

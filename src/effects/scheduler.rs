@@ -50,13 +50,21 @@ impl EffectSchedule {
     /// Remove and return all deadlines due at or before `now`, ordered by
     /// expiry tick, kind (Expire before Period), target, and instance.
     pub fn take_due(&mut self, now: u64) -> Vec<EffectDeadline> {
+        let mut out = Vec::new();
+        self.take_due_into(now, &mut out);
+        out
+    }
+
+    /// Append all deadlines due at or before `now` into a reusable buffer.
+    /// The buffer is cleared first and keeps its capacity between ticks.
+    pub(crate) fn take_due_into(&mut self, now: u64, out: &mut Vec<EffectDeadline>) {
+        out.clear();
         let rest = if now == u64::MAX {
             BTreeMap::new()
         } else {
             self.buckets.split_off(&(now + 1))
         };
         let due = std::mem::replace(&mut self.buckets, rest);
-        let mut out = Vec::new();
         for (_, mut bucket) in due {
             out.append(&mut bucket);
         }
@@ -69,7 +77,6 @@ impl EffectSchedule {
                 deadline.instance,
             )
         });
-        out
     }
 
     /// Retain only deadlines accepted by `keep`, removing empty buckets and

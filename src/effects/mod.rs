@@ -18,6 +18,7 @@ mod plugin;
 mod registry;
 mod request;
 mod scheduler;
+mod scratch;
 mod stacking;
 mod validation;
 
@@ -27,7 +28,7 @@ pub use definition::{EffectDefinition, EffectModifier, EffectPermissions, Effect
 pub use error::{EffectBuildError, EffectError, RemovalReason};
 pub use execution::{EffectExecution, ExecutionScaling};
 pub use id::{EffectId, EffectInstanceId};
-pub use instance::ActiveEffect;
+pub use instance::{ActiveEffect, ModifierSources};
 pub use metrics::{EffectCounters, EffectPerfStats};
 pub use plugin::{EffectPlugin, EffectsPlugin};
 pub use registry::EffectRegistry;

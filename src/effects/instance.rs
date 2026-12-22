@@ -1,9 +1,15 @@
 //! Runtime instance data stored on an affected entity.
 
-use crate::SourceToken;
 use bevy::prelude::Entity;
+use smallvec::SmallVec;
+
+use crate::SourceToken;
 
 use super::{EffectId, EffectInstanceId};
+
+/// Inline storage for the modifier source tokens owned by one effect instance.
+/// Most effects have zero to two modifiers and avoid a heap allocation.
+pub type ModifierSources = SmallVec<[SourceToken; 2]>;
 
 /// One live application of an effect on one target. Only mutable runtime
 /// state is stored here; definition data stays in the shared registry.
@@ -18,5 +24,5 @@ pub struct ActiveEffect {
     pub stacks: u16,
     pub generation: u64,
     pub source: SourceToken,
-    pub modifier_sources: Vec<SourceToken>,
+    pub modifier_sources: ModifierSources,
 }

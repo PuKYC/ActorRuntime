@@ -13,7 +13,7 @@ use super::validation::{
 };
 use super::{
     ActiveEffect, ActiveEffects, DurationPolicy, EffectDefinition, EffectError, EffectEventKind,
-    EffectId, EffectInstanceId, EffectRegistry, StackingPolicy,
+    EffectId, EffectInstanceId, EffectRegistry, ModifierSources, StackingPolicy,
 };
 use crate::{
     AttributeModifier, AttributeSet, CapabilityUpdate, EffectPermissions, RemovalReason,
@@ -34,7 +34,7 @@ fn next_instance_id(world: &mut World) -> Result<EffectInstanceId, EffectError> 
 fn allocate_tokens(
     world: &mut World,
     count: usize,
-) -> Result<(SourceToken, Vec<SourceToken>), EffectError> {
+) -> Result<(SourceToken, ModifierSources), EffectError> {
     let Some(mut tokens) = world.get_resource_mut::<PluginSourceTokens>() else {
         return Err(EffectError::SourceTokensExhausted);
     };
@@ -45,7 +45,7 @@ fn allocate_tokens(
         .0
         .try_allocate()
         .ok_or(EffectError::SourceTokensExhausted)?;
-    let mut modifier_sources = Vec::with_capacity(count.saturating_sub(1));
+    let mut modifier_sources = ModifierSources::with_capacity(count.saturating_sub(1));
     for _ in 1..count {
         modifier_sources.push(
             tokens
@@ -351,27 +351,27 @@ fn apply_new_instance(
     expire_tick: Option<u64>,
     next_period_tick: Option<u64>,
     main_source: SourceToken,
-    modifier_sources: Vec<SourceToken>,
+    modifier_sources: ModifierSources,
 ) -> Result<(), EffectError> {
     prevalidate_modifiers(world, target, &def.modifiers, &modifier_sources, 1)?;
     prevalidate_executions(world, target, &def.executions, def.execution_scaling, 1)?;
     let execute_on_apply = def.period.is_some_and(|period| period.execute_on_apply);
     let instance_id = next_instance_id(world)?;
 
-    let mut applied_modifier_sources = Vec::with_capacity(modifier_sources.len());
     if let Some(mut attributes) = world.get_mut::<AttributeSet>(target) {
-        for (modifier, source) in def.modifiers.iter().zip(&modifier_sources) {
+        for (applied_count, (modifier, source)) in
+            def.modifiers.iter().zip(&modifier_sources).enumerate()
+        {
             let result = attributes.apply_modifier(
                 AttributeModifier::new(*source, modifier.attribute, modifier.operation)
                     .priority(modifier.priority),
             );
             if let Err(error) = result {
-                for applied in applied_modifier_sources {
-                    attributes.remove_source(applied);
+                for applied in &modifier_sources[..applied_count] {
+                    attributes.remove_source(*applied);
                 }
                 return Err(EffectError::Attribute(error));
             }
-            applied_modifier_sources.push(*source);
         }
     }
     if let Some(mut tags) = world.get_mut::<TagSet>(target) {

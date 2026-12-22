@@ -302,8 +302,16 @@ impl AttributeSet {
     /// bitset, without cloning dirty state or rescanning after every attribute.
     pub fn recalculate(&mut self) -> Vec<AttributeChange> {
         let mut changes = Vec::new();
+        self.recalculate_into(&mut changes);
+        changes
+    }
+
+    /// Recompute dirty attributes, appending each final previous/current pair
+    /// into a caller-provided buffer. The buffer is not cleared, allowing
+    /// callers to reuse its allocation across entities or ticks.
+    pub fn recalculate_into(&mut self, changes: &mut Vec<AttributeChange>) {
         if self.dirty.is_clear() {
-            return changes;
+            return;
         }
 
         // Phase 1: Stats. Move dirty bits to the reusable scratch set so
@@ -317,7 +325,7 @@ impl AttributeSet {
                 continue;
             };
             if definition.kind == AttributeKind::Stat {
-                self.settle_stat(index, definition, &mut changes);
+                self.settle_stat(index, definition, changes);
             } else {
                 self.dirty.insert(index);
             }
@@ -334,15 +342,14 @@ impl AttributeSet {
                     continue;
                 };
                 if definition.kind == AttributeKind::Resource {
-                    self.settle_resource(index, definition, &mut changes);
+                    self.settle_resource(index, definition, changes);
                 } else {
-                    self.settle_stat(index, definition, &mut changes);
+                    self.settle_stat(index, definition, changes);
                 }
             }
             pending.clear();
         }
         self.dirty_scratch = pending;
-        changes
     }
 
     fn settle_stat(

@@ -2,6 +2,7 @@
 
 use bevy::prelude::*;
 
+use super::scratch::{ExecutionScratch, ResourceWrite};
 use super::{
     EffectDefinition, EffectError, EffectExecution, EffectModifier, EffectPermissions,
     ExecutionScaling,
@@ -127,16 +128,54 @@ pub(crate) fn prevalidate_executions(
         }
         return Ok(());
     }
-    let mut scratch = attributes.clone();
+    let mut scratch = ExecutionScratch::default();
+    simulate_executions(attributes, executions, scaling, stacks, &mut scratch)
+}
+
+fn simulate_executions(
+    attributes: &AttributeSet,
+    executions: &[EffectExecution],
+    scaling: ExecutionScaling,
+    stacks: u16,
+    scratch: &mut ExecutionScratch,
+) -> Result<(), EffectError> {
+    scratch.writes.clear();
     for execution in executions {
-        match scale_execution(*execution, scaling, stacks)? {
-            EffectExecution::Consume { attribute, amount } => scratch
-                .consume(attribute, amount)
-                .map_err(EffectError::Attribute)?,
-            EffectExecution::Restore { attribute, amount } => scratch
-                .restore(attribute, amount)
-                .map_err(EffectError::Attribute)?,
+        let execution = scale_execution(*execution, scaling, stacks)?;
+        let attribute = execution.attribute();
+        let amount = execution.amount();
+        let Some(definition) = attributes.registry().get(attribute) else {
+            return Err(EffectError::Attribute(AttributeError::UnknownAttribute(
+                attribute,
+            )));
+        };
+        if definition.kind != AttributeKind::Resource {
+            return Err(EffectError::Attribute(AttributeError::NotResource(
+                attribute,
+            )));
         }
+        let write_index = if let Some(index) = scratch
+            .writes
+            .iter()
+            .position(|write| write.attribute == attribute)
+        {
+            index
+        } else {
+            scratch.writes.push(ResourceWrite {
+                attribute,
+                pending_value: attributes.base(attribute),
+            });
+            scratch.writes.len() - 1
+        };
+        let current = scratch.writes[write_index].pending_value;
+        let next = match execution {
+            EffectExecution::Consume { .. } => current - amount,
+            EffectExecution::Restore { .. } => current + amount,
+        };
+        if !next.is_finite() {
+            return Err(EffectError::Attribute(AttributeError::NonFinite));
+        }
+        scratch.writes[write_index].pending_value = next;
     }
     Ok(())
 }
@@ -165,18 +204,13 @@ pub(crate) fn commit_executions(
         }
         return Ok(());
     }
-    let mut scratch = attributes.clone();
-    for execution in executions {
-        match scale_execution(*execution, scaling, stacks)? {
-            EffectExecution::Consume { attribute, amount } => scratch
-                .consume(attribute, amount)
-                .map_err(EffectError::Attribute)?,
-            EffectExecution::Restore { attribute, amount } => scratch
-                .restore(attribute, amount)
-                .map_err(EffectError::Attribute)?,
-        }
+    let mut scratch = ExecutionScratch::default();
+    simulate_executions(&attributes, executions, scaling, stacks, &mut scratch)?;
+    for write in scratch.writes {
+        attributes
+            .set_base(write.attribute, write.pending_value)
+            .map_err(EffectError::Attribute)?;
     }
-    *attributes = scratch;
     Ok(())
 }
 
