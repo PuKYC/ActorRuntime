@@ -7,7 +7,7 @@ use super::dispatch::{current_tick, emit};
 use super::lifecycle::{register_instigator, remove_instance};
 use super::metrics;
 use super::plugin::{EffectInstanceCounter, PluginSourceTokens};
-use super::scheduler::schedule_all;
+use super::scheduler::{reschedule_all, schedule_all};
 use super::validation::{
     commit_executions, prevalidate_executions, prevalidate_modifiers, validate_target_state,
 };
@@ -91,7 +91,7 @@ fn refresh_expiry(
         live.generation = live.generation.wrapping_add(1);
         (live.definition, live.generation, live.next_period_tick)
     };
-    schedule_all(
+    reschedule_all(
         world,
         target,
         instance_id,

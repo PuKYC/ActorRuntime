@@ -2,6 +2,7 @@
 
 use bevy::prelude::Component;
 use fixedbitset::FixedBitSet;
+use smallvec::SmallVec;
 
 use crate::SourceToken;
 
@@ -12,7 +13,7 @@ use super::{TagId, TagQuery, TagRegistry};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TagContribution {
     pub source: SourceToken,
-    pub tags: Vec<TagId>,
+    pub tags: SmallVec<[TagId; 2]>,
 }
 
 /// Per-entity explicit and inherited gameplay tags.
@@ -100,7 +101,7 @@ impl TagSet {
             None => {
                 self.sources.push(TagContribution {
                     source,
-                    tags: Vec::new(),
+                    tags: SmallVec::new(),
                 });
                 self.sources.len() - 1
             }

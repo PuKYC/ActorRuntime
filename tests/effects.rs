@@ -2428,6 +2428,57 @@ fn high_frequency_refresh_compacts_deadlines_without_changing_effects() {
 }
 
 #[test]
+fn long_refresh_keeps_deadline_index_stable_for_ten_thousand_ticks() {
+    let mut app = custom_app(|attrs, tags| {
+        let speed = attrs.id("MoveSpeed").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("long_buff")
+                    .ticks(100_000)
+                    .stacking(StackingPolicy::Refresh)
+                    .modifier(EffectModifier {
+                        attribute: speed,
+                        operation: ModifierOp::Add(2.0),
+                        priority: 0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let actors = 8usize;
+    let targets: Vec<_> = (0..actors).map(|_| spawn_sets(&mut app)).collect();
+    let long_buff = effect_id(&app, "long_buff");
+    let speed = attr_id(&app, "MoveSpeed");
+    let mut order = ActorProducer::new(31);
+    for &target in &targets {
+        apply(&mut app, target, &mut order, long_buff, None);
+    }
+    tick(&mut app);
+    let mut max_pending = 0usize;
+    for _ in 0..10_000 {
+        for &target in &targets {
+            apply(&mut app, target, &mut order, long_buff, None);
+        }
+        tick(&mut app);
+        let schedule = app.world().resource::<EffectSchedule>();
+        assert_eq!(schedule.pending(), actors);
+        assert_eq!(schedule.live(), actors);
+        assert_eq!(schedule.stale(), 0);
+        max_pending = max_pending.max(schedule.pending());
+    }
+    assert_eq!(max_pending, actors);
+    for &target in &targets {
+        let active = app.world().get::<ActiveEffects>(target).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            app.world().get::<AttributeSet>(target).unwrap().get(speed),
+            7.0
+        );
+    }
+    assert_incremental_schedule_accounting(&app);
+}
+
+#[test]
 fn same_tick_apply_replace_dispel_requests_are_permutation_invariant() {
     fn run(permutation: &[usize]) -> (Vec<EffectEvent>, f32, bool, bool, usize) {
         let mut app = custom_app(|attrs, tags| {

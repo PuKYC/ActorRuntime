@@ -2,6 +2,14 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.4.8 — Dynamic Effect Scheduling Regression Fixes (crate `0.1.0`)
+
+- 调度器热路径重构：`EffectSchedule` 改用槽位索引（`slots: Vec<Option<LiveSlot>>` + 空闲槽复用）、`buckets: BTreeMap<u64, Vec<usize>>`、槽位化的 `live_index`/`by_target` 与非加密 `FastMap` 哈希；桶向量经 `bucket_pool` 复用，`take_due_into` 直接按槽位修复索引并归还桶缓冲，`by_target` 在上一个目标项移除后删除空条目。新增内部 `reschedule`/`reschedule_all` 快速路径，刷新只更新槽位内截止 Tick/代次并移动桶项，保持 `live_index` 键、`by_target` 顺序及 `pending/live/stale` 记账不变。
+- 刷新与权限校验去重：刷新路径改用 `reschedule_all`；权限校验改为借用 `EffectPermissions` 字段调用 `ActorRuntime::validate_permission_lists`，不再在验证阶段构造/克隆 `PermissionSource`，仅在提交 `CapabilityUpdate::Set` 时构造一次。
+- 内存与分配：`TagContribution.tags` 改为内联 `SmallVec<[TagId; 2]>`（公开字段语义与切片访问保持不变）；延迟权限移除缓冲条目容量在冲刷后归还；无施加者实例移除不再查询施加者索引。
+- 基准修正与配对测量：拆分 `poison_synchronized` 与 `poison_staggered`（不改变游戏周期定义）；修正原 `long_refresh` 只施加不刷新的缺陷，拆为真实刷新的 `long_refresh` 与空闲对照 `long_duration_idle`，长周期场景至少采样 10,000 Tick；CSV 增加基于 `EffectPerfStats` 的分阶段耗时列；新增 [scripts/effect_perf_ab.sh](scripts/effect_perf_ab.sh) 在同一主机交替执行 v2.4.6/v2.4.7/v2.4.8 Release 二进制并输出带 `rep,label` 前缀的配对 CSV。
+- 回归测试：新增调度器槽位/桶/目标顺序不变量与 `reschedule` 行为单元测试、`TagContribution` 两个标签内联且第三个溢出的测试，以及 10,000 Tick `long_refresh` 下截止索引与待处理数量稳定的集成测试。万实体配对结果与分阶段归因见 [PERFORMANCE.md](PERFORMANCE.md)。
+
 ## v2.4.7 — Gameplay Effect Performance & Runtime Hardening (crate `0.1.0`)
 
 - 性能观测：新增 `perf-effects = ["effects"]` feature、公开资源 `EffectPerfStats`（生命周期、截止处理、请求排序、校验、应用、移除、执行、权限、压缩与属性结算各阶段纳秒耗时）和 `EffectCounters`（应用/移除/刷新/叠层/周期/拒绝、生命周期扫描、截止处理与压缩次数）。未启用 `perf-effects` 时计时标记编译为空操作，资源类型仍可用于工具读取；示例压测可使用 `full` 或显式 feature 独立构建。

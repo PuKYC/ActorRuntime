@@ -133,6 +133,25 @@ fn overlapping_sources_keep_tags_until_last_source_is_removed() {
 }
 
 #[test]
+fn tag_contributions_inline_up_to_two_tags() {
+    let registry = registry();
+    let mut set = TagSet::new(&registry);
+    let source = SourceToken(1);
+    let magic = registry.id("Damage.Magic").unwrap();
+    let fire = registry.id("Damage.Magic.Fire").unwrap();
+    let ice = registry.id("Damage.Magic.Ice").unwrap();
+
+    set.grant(source, magic);
+    assert!(!set.sources()[0].tags.spilled());
+    set.grant(source, fire);
+    assert!(!set.sources()[0].tags.spilled());
+    assert_eq!(set.sources()[0].tags.as_slice(), &[magic, fire]);
+    set.grant(source, ice);
+    assert!(set.sources()[0].tags.spilled());
+    assert_eq!(set.sources()[0].tags.as_slice(), &[magic, fire, ice]);
+}
+
+#[test]
 #[cfg(feature = "assets-json")]
 fn json_loader_matches_builder() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/demo/tags.json");

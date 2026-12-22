@@ -1,15 +1,20 @@
 //! Gameplay Effect System benchmark harness.
 //!
-//! Scenarios cover an empty baseline, permanent gear, timed buffs, periodic
-//! poison, same-tick expirations, high-frequency refreshes, mixed combat, and
-//! v2.4.7 stress cases for idle storage, sparse updates, mass despawn/death,
-//! instigator loss, multi-execution, long refreshes, dispels, and component
-//! reinsertion. For each scenario the harness reports P50/P95/P99 tick latency,
-//! allocation calls/bytes per tick, active effect storage, pending deadlines,
-//! and stale deadlines left by refresh generations.
+//! Scenarios cover an empty baseline, permanent gear, timed buffs, synchronized
+//! and staggered periodic poison, same-tick expirations, high-frequency
+//! refreshes, mixed combat, and stress cases for idle storage, sparse updates,
+//! mass despawn/death, instigator loss, multi-execution, long-duration idle
+//! effects, long refreshes, dispels, and component reinsertion. For each scenario
+//! the harness reports P50/P95/P99 tick latency, allocation calls/bytes per tick,
+//! active effect storage, pending deadlines, stale deadlines left by refresh
+//! generations, and (when built with `perf-effects`) per-tick phase timing.
+//!
+//! Long-duration idle and long-refresh scenarios always run at least 10,000
+//! measured ticks so resident storage and scheduler index capacity can be
+//! observed over a long run.
 //!
 //! Run with:
-//! `cargo run --release --example effect_perf -- [actors] [samples]`
+//! `cargo run --release --example effect_perf --features perf-effects -- [actors] [samples]`
 //! Defaults: 500 actors and 100 measured samples (after 10 warmup samples).
 
 use std::{
@@ -77,6 +82,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 const DEFAULT_ACTORS: usize = 500;
 const DEFAULT_SAMPLES: usize = 100;
 const WARMUP: usize = 10;
+const LONG_RUN_SAMPLES: usize = 10_000;
 const STEP: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug)]
@@ -84,7 +90,8 @@ enum Scenario {
     Baseline,
     PermanentGear,
     Buffs,
-    Poison,
+    PoisonSynchronized,
+    PoisonStaggered,
     SameTickExpirations,
     HighFrequencyRefresh,
     MixedCombat,
@@ -94,17 +101,19 @@ enum Scenario {
     MassDeath,
     InstigatorLoss,
     MultiExecution,
+    LongDurationIdle,
     LongRefresh,
     MassDispel,
     ComponentReinsert,
 }
 
 impl Scenario {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Baseline,
         Self::PermanentGear,
         Self::Buffs,
-        Self::Poison,
+        Self::PoisonSynchronized,
+        Self::PoisonStaggered,
         Self::SameTickExpirations,
         Self::HighFrequencyRefresh,
         Self::MixedCombat,
@@ -114,6 +123,7 @@ impl Scenario {
         Self::MassDeath,
         Self::InstigatorLoss,
         Self::MultiExecution,
+        Self::LongDurationIdle,
         Self::LongRefresh,
         Self::MassDispel,
         Self::ComponentReinsert,
@@ -124,7 +134,8 @@ impl Scenario {
             Self::Baseline => "baseline",
             Self::PermanentGear => "permanent_gear",
             Self::Buffs => "buffs",
-            Self::Poison => "poison",
+            Self::PoisonSynchronized => "poison_synchronized",
+            Self::PoisonStaggered => "poison_staggered",
             Self::SameTickExpirations => "same_tick_expirations",
             Self::HighFrequencyRefresh => "high_frequency_refresh",
             Self::MixedCombat => "mixed_combat",
@@ -134,9 +145,17 @@ impl Scenario {
             Self::MassDeath => "mass_death",
             Self::InstigatorLoss => "instigator_loss",
             Self::MultiExecution => "multi_execution",
+            Self::LongDurationIdle => "long_duration_idle",
             Self::LongRefresh => "long_refresh",
             Self::MassDispel => "mass_dispel",
             Self::ComponentReinsert => "component_reinsert",
+        }
+    }
+
+    fn measured_samples(self, samples: usize) -> usize {
+        match self {
+            Self::LongDurationIdle | Self::LongRefresh => samples.max(LONG_RUN_SAMPLES),
+            _ => samples,
         }
     }
 
@@ -151,9 +170,11 @@ impl Scenario {
             Self::Baseline => Some(0),
             Self::PermanentGear
             | Self::Buffs
-            | Self::Poison
+            | Self::PoisonSynchronized
+            | Self::PoisonStaggered
             | Self::HighFrequencyRefresh
             | Self::IdlePermanent
+            | Self::LongDurationIdle
             | Self::LongRefresh
             | Self::ComponentReinsert => Some(actors),
             Self::SparseUpdates => Some(actors * 2),
@@ -530,8 +551,15 @@ fn setup_scenario(
             apply(app, order, actors, ids.buff, None);
             unmeasured_tick(app);
         }
-        Scenario::Poison => {
+        Scenario::PoisonSynchronized => {
             apply(app, order, actors, ids.poison, None);
+            unmeasured_tick(app);
+        }
+        Scenario::PoisonStaggered => {
+            let half = Scenario::batch(actors.len(), 2);
+            apply(app, order, &actors[..half], ids.poison, None);
+            unmeasured_tick(app);
+            apply(app, order, &actors[half..], ids.poison, None);
             unmeasured_tick(app);
         }
         Scenario::SameTickExpirations => {}
@@ -579,7 +607,7 @@ fn setup_scenario(
             unmeasured_tick(app);
         }
         Scenario::MultiExecution => {}
-        Scenario::LongRefresh => {
+        Scenario::LongDurationIdle | Scenario::LongRefresh => {
             apply(app, order, actors, ids.long_buff, None);
             unmeasured_tick(app);
         }
@@ -607,9 +635,16 @@ fn stage_sample(
         Scenario::Baseline
         | Scenario::PermanentGear
         | Scenario::Buffs
-        | Scenario::Poison
+        | Scenario::PoisonSynchronized
+        | Scenario::PoisonStaggered
         | Scenario::IdlePermanent
-        | Scenario::LongRefresh => {}
+        | Scenario::LongDurationIdle => {}
+        Scenario::LongRefresh => {
+            write_command(app, actors, order, || EffectCommand::Apply {
+                effect: ids.long_buff,
+                instigator: None,
+            });
+        }
         Scenario::SameTickExpirations => {
             write_command(app, actors, order, || EffectCommand::Apply {
                 effect: ids.temp,
@@ -777,17 +812,33 @@ fn stage_sample(
     }
 }
 
+fn accumulate_stats(total: &mut EffectPerfStats, sample: &EffectPerfStats) {
+    total.lifecycle_ns = total.lifecycle_ns.saturating_add(sample.lifecycle_ns);
+    total.deadline_ns = total.deadline_ns.saturating_add(sample.deadline_ns);
+    total.request_sort_ns = total.request_sort_ns.saturating_add(sample.request_sort_ns);
+    total.validation_ns = total.validation_ns.saturating_add(sample.validation_ns);
+    total.application_ns = total.application_ns.saturating_add(sample.application_ns);
+    total.removal_ns = total.removal_ns.saturating_add(sample.removal_ns);
+    total.execution_ns = total.execution_ns.saturating_add(sample.execution_ns);
+    total.permission_ns = total.permission_ns.saturating_add(sample.permission_ns);
+    total.compact_ns = total.compact_ns.saturating_add(sample.compact_ns);
+    total.settlement_ns = total.settlement_ns.saturating_add(sample.settlement_ns);
+}
+
 struct Row {
     scenario: &'static str,
+    samples: usize,
     p50_us: f64,
     p95_us: f64,
     p99_us: f64,
     calls_per_tick: f64,
     bytes_per_tick: f64,
     metrics: Metrics,
+    phases: EffectPerfStats,
 }
 
 fn run_scenario(scenario: Scenario, actors: usize, samples: usize) -> Row {
+    let samples = scenario.measured_samples(samples);
     let (mut app, entities, ids, mut order) = spawn_app(actors);
     let mut scenario_state = ScenarioState::default();
     setup_scenario(
@@ -803,6 +854,7 @@ fn run_scenario(scenario: Scenario, actors: usize, samples: usize) -> Row {
     let mut total_calls = 0u128;
     let mut total_bytes = 0u128;
     let mut metrics = Metrics::default();
+    let mut phases = EffectPerfStats::default();
     for iteration in 0..(WARMUP + samples) {
         stage_sample(
             scenario,
@@ -819,6 +871,7 @@ fn run_scenario(scenario: Scenario, actors: usize, samples: usize) -> Row {
             total_calls += u128::from(calls);
             total_bytes += u128::from(bytes);
             let snapshot = inspect(&app);
+            accumulate_stats(&mut phases, app.world().resource::<EffectPerfStats>());
             if let Some(expected) = scenario.expected_active(actors, iteration) {
                 assert_eq!(
                     snapshot.active_effects,
@@ -833,13 +886,19 @@ fn run_scenario(scenario: Scenario, actors: usize, samples: usize) -> Row {
     durations.sort_unstable();
     Row {
         scenario: scenario.name(),
+        samples,
         p50_us: percentile_us(&durations, 50),
         p95_us: percentile_us(&durations, 95),
         p99_us: percentile_us(&durations, 99),
         calls_per_tick: total_calls as f64 / samples as f64,
         bytes_per_tick: total_bytes as f64 / samples as f64,
         metrics,
+        phases,
     }
+}
+
+fn phase_us(total_ns: u64, samples: usize) -> f64 {
+    total_ns as f64 / 1_000.0 / samples as f64
 }
 
 fn main() {
@@ -855,13 +914,14 @@ fn main() {
     assert!(actors > 0 && samples > 0);
 
     println!(
-        "scenario,actors,samples,p50_us,p95_us,p99_us,allocs_per_tick,alloc_bytes_per_tick,active_effects,modifier_sources,effect_storage_bytes,pending_deadlines,stale_deadlines"
+        "scenario,actors,samples,p50_us,p95_us,p99_us,allocs_per_tick,alloc_bytes_per_tick,active_effects,modifier_sources,effect_storage_bytes,pending_deadlines,stale_deadlines,lifecycle_us,deadline_us,request_sort_us,validation_us,application_us,removal_us,execution_us,permission_us,compact_us,settlement_us"
     );
     for scenario in Scenario::ALL {
         let row = run_scenario(scenario, actors, samples);
         println!(
-            "{},{actors},{samples},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{},{}",
+            "{},{actors},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
             row.scenario,
+            row.samples,
             row.p50_us,
             row.p95_us,
             row.p99_us,
@@ -872,6 +932,16 @@ fn main() {
             row.metrics.storage_bytes,
             row.metrics.pending_deadlines,
             row.metrics.stale_deadlines,
+            phase_us(row.phases.lifecycle_ns, row.samples),
+            phase_us(row.phases.deadline_ns, row.samples),
+            phase_us(row.phases.request_sort_ns, row.samples),
+            phase_us(row.phases.validation_ns, row.samples),
+            phase_us(row.phases.application_ns, row.samples),
+            phase_us(row.phases.removal_ns, row.samples),
+            phase_us(row.phases.execution_ns, row.samples),
+            phase_us(row.phases.permission_ns, row.samples),
+            phase_us(row.phases.compact_ns, row.samples),
+            phase_us(row.phases.settlement_ns, row.samples),
         );
     }
 }

@@ -2,7 +2,95 @@
 
 > **基线说明**：文首 `v2.2.1 本机基线（2026-12-21）` 是当前 crate `0.1.0` 的参考采样，`plusthree 0.1.9 升级回归` 是同日版本间配对记录。其余表格为共享技能模板重构（提交 `1c201fa`）之前、Rust 1.98.0 下采集的历史数据，对应 `056f6bc` 及更早的实现，未在 Rust 1.95 与新的技能生命周期通知/Ability 注册表改动后重新测量。后续版本加入的 `ActionPhaseChanged` / `ActionExecuted` 通知、阶段策略重构和共享执行状态不在这些历史数字的覆盖范围内；比较新版本时应重新运行配对基准，不能直接把这些表格当作当前版本性能。
 
+## Gameplay Effect System 动态调度回归修复（v2.4.8，2026-12-22）
+
+v2.4.8 针对 v2.4.7 在动态负载上的回退做了三类改动：`EffectSchedule` 改为槽位索引 + 空闲槽/桶缓冲复用 + 内部非加密哈希，刷新通过 `reschedule` 原地更新截止 Tick/代次并只移动桶项；权限校验借用 `EffectPermissions` 字段，只在提交 `CapabilityUpdate::Set` 时构造一次 `PermissionSource`；`TagContribution.tags` 内联 `SmallVec<[TagId; 2]>`，延迟权限缓冲复用容量。同时修正压测口径：原 `long_refresh` 场景只施加长时效果而从未刷新，实际测的是空闲维护；现拆为 `long_refresh`（每 Tick 真实刷新全部 Actor）与 `long_duration_idle`（空闲对照），长周期场景强制至少采样 10,000 Tick；周期毒拆分为 `poison_synchronized`（全部 Actor 同 Tick 施加，周期同相位）与 `poison_staggered`（对半错峰施加，保持原周期定义），并新增 `EffectPerfStats` 分阶段耗时列。
+
+### 同主机配对 A/B（10,000 Actor）
+
+以下为 [scripts/effect_perf_ab.sh](scripts/effect_perf_ab.sh) 在同一 ARM64 Linux（PRoot）、Rust 1.95.0 主机上交替运行同一 Release 构建口径（`--features effects` 默认 feature，未启用 `perf-effects`）三个版本的中位数；每个版本完整跑 3 次，每次 30 采样（`long_refresh`/`long_duration_idle` 内部使用 10,000 采样），表中每行比较来自同一配对 CSV，以抵消共享主机绝对速度漂移。v2.4.6 对应提交 `a824cb5`，v2.4.7 对应 `70dd7d6`。
+
+~~~sh
+scripts/effect_perf_ab.sh out-v246.csv v248 target/release/examples/effect_perf v246 /tmp/target246/release/examples/effect_perf 10000 30 3
+scripts/effect_perf_ab.sh out-v247.csv v248 target/release/examples/effect_perf v247 /tmp/target247/release/examples/effect_perf 10000 30 3
+~~~
+
+| 场景 | v2.4.6 P50 µs | v2.4.8 P50 µs | 相对 v2.4.6 | v2.4.7 P50 µs | v2.4.8 P50 µs | 相对 v2.4.7 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline` | 20.78 | 20.10 | -3.3% | 18.34 | 18.44 | +0.5% |
+| `permanent_gear` | 1,431.41 | 21.72 | -98.5% | 19.20 | 19.27 | +0.4% |
+| `buffs` | 1,493.75 | 21.93 | -98.5% | 19.34 | 19.69 | +1.8% |
+| `high_frequency_refresh` | 5,430.10 | 4,212.60 | **-22.4%** | 8,689.40 | 4,784.48 | **-44.9%** |
+| `same_tick_expirations` | 21,506.10 | 16,484.10 | **-23.3%** | 24,887.90 | 15,754.53 | **-36.7%** |
+| `mixed_combat` | 50,448.50 | 39,899.30 | **-20.9%** | 61,271.20 | 38,877.97 | **-36.5%** |
+| `poison` / `poison_synchronized` | 1,625.20 | 39.10 | -97.6% | 36.90 | 43.70 | +18.4%（噪声） |
+
+关键计数（同一配对中位数）：
+
+| 指标（10,000 Actor） | v2.4.6 | v2.4.7 | v2.4.8 |
+| --- | ---: | ---: | ---: |
+| `high_frequency_refresh` 分配调用 / Tick | 74.00 | 14.07 | **1.07** |
+| `high_frequency_refresh` 待处理 / 失效截止 | 40,000 / 30,000 | 10,000 / 0 | **10,000 / 0** |
+| `same_tick_expirations` 分配调用 / Tick | 20,042.00 | 10,015.00 | **10,002.00** |
+| `mixed_combat` 分配调用 / Tick | 65,103.40 | 40,042.60 | **20,003.10** |
+| `mixed_combat` 待处理 / 失效截止 | 140,000 / 100,000 | 40,000 / 0 | **40,000 / 0** |
+| `poison_synchronized` P95 µs | 5,900.30 | 10,338.30 | **5,743.23** |
+
+- **先恢复动态负载到 v2.4.6 或更好**：同主机配对下 `high_frequency_refresh`、`same_tick_expirations`、`mixed_combat` 均比 v2.4.6 快约 21%–23%，相对 v2.4.7 快约 37%–45%；静态 `permanent_gear`/`buffs` 在 v2.4.7 起因事件驱动生命周期不再每 Tick 扫描，较 v2.4.6 约快两个数量级。此前把 v2.4.7 的 29→50 ms 仅归因于共享主机噪声并不成立：同一配对中 v2.4.7 的 `mixed_combat` 61.27 ms 仍显著高于 v2.4.8 的 38.88 ms。
+- **周期毒口径**：同步相位 `poison_synchronized` 的 P50 43.7 µs 是空闲 Tick，P95 5.74 ms 对应全部 10,000 个周期同时提交的 Tick；错峰 `poison_staggered` 把到期分散到每个 Tick，P50 2.65 ms、P95 2.87 ms，P95 更低但每个 Tick 都有稳定开销。两者使用相同游戏周期定义，仅施加相位不同。
+- **长时运行**：`long_duration_idle` 10,000 Tick P50 19.22 µs、0.00 次分配/Tick；真实每 Tick 刷新全部 10,000 实例的 `long_refresh` P50 4,826.35 µs、1.00 次分配/Tick，待处理截止始终 10,000、失效截止 0。v2.4.7 表中的 `long_refresh`（10.42 µs）是上述基准缺陷导致的空闲测量，不能作为刷新结果；对照应使用 `long_duration_idle`。
+- **目标差距（如实记录）**：万实体参考目标 `high_frequency_refresh < 3 ms`、`same_tick_expirations < 10 ms`、`mixed_combat < 25 ms` 与 `mixed_combat` 分配 `< 20,000` 在本轮配对中仍未全部达到（4.78 ms / 15.75 ms / 38.88 ms / 20,003.1 次）；其中分配已从 v2.4.7 的 40,043 次降至约 20,003 次，剩余开销与每次效果应用/移除相关的消息/贡献路径有关，继续优化需要单独处理消息缓冲与集中到期提交。
+
+### v2.4.8 完整场景（10,000 Actor，30 采样中位数）
+
+| 场景 | P50 µs | P95 µs | P99 µs | 分配调用 / Tick | 分配字节 / Tick | 活跃效果 | 修饰器来源 | 存储估算 B | 待处理截止 | 失效截止 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 18.44 | 19.17 | 19.38 | 0.07 | 102.40 | 0 | 0 | 0 | 0 | 0 |
+| permanent_gear | 19.27 | 20.42 | 22.97 | 0.07 | 102.40 | 10,000 | 20,000 | 1,440,000 | 0 | 0 |
+| buffs | 19.69 | 21.56 | 24.58 | 0.07 | 102.40 | 10,000 | 10,000 | 1,440,000 | 10,000 | 0 |
+| poison_synchronized | 43.70 | 5,743.23 | 5,989.64 | 1.07 | 200,286.40 | 10,000 | 0 | 1,440,000 | 20,000 | 0 |
+| poison_staggered | 2,649.48 | 2,872.76 | 3,248.44 | 2.07 | 200,470.40 | 10,000 | 0 | 1,440,000 | 20,000 | 0 |
+| same_tick_expirations | 15,754.53 | 16,976.77 | 17,452.81 | 10,002.00 | 440,368.00 | 0 | 0 | 240,000 | 0 | 0 |
+| high_frequency_refresh | 4,784.48 | 5,036.88 | 6,459.17 | 1.07 | 560,102.40 | 10,000 | 10,000 | 1,440,000 | 10,000 | 0 |
+| mixed_combat | 38,877.97 | 47,330.89 | 47,983.44 | 20,003.10 | 1,944,649.87 | 40,000 | 40,000 | 5,040,000 | 40,000 | 0 |
+| idle_permanent | 19.17 | 19.69 | 21.09 | 0.07 | 102.40 | 10,000 | 10,000 | 1,440,000 | 0 | 0 |
+| sparse_updates | 97.97 | 104.43 | 114.58 | 7.27 | 7,795.20 | 20,000 | 30,000 | 2,640,000 | 10,000 | 0 |
+| mass_despawn | 4,570.52 | 6,278.07 | 6,763.02 | 6,001.37 | 1,039,862.67 | 22,000 | 33,000 | 2,904,000 | 11,000 | 0 |
+| mass_death | 5,737.34 | 6,687.76 | 6,857.03 | 0.57 | 140,102.40 | 10,000 | 10,000 | 1,440,000 | 0 | 0 |
+| instigator_loss | 7,593.07 | 11,619.69 | 12,481.88 | 834.33 | 451,577.80 | 10,000 | 10,000 | 1,440,000 | 0 | 0 |
+| multi_execution | 5,214.90 | 6,786.61 | 6,801.61 | 1.07 | 560,102.40 | 0 | 0 | 0 | 0 | 0 |
+| long_duration_idle | 19.22 | 20.05 | 30.99 | 0.00 | 104.76 | 10,000 | 10,000 | 1,440,000 | 10,000 | 0 |
+| long_refresh | 4,826.35 | 5,411.35 | 6,695.83 | 1.00 | 560,104.76 | 10,000 | 10,000 | 1,440,000 | 10,000 | 0 |
+| mass_dispel | 4,639.58 | 5,462.29 | 5,548.28 | 5,001.10 | 416,147.47 | 10,000 | 10,000 | 1,440,000 | 10,000 | 0 |
+| component_reinsert | 2,095.47 | 2,344.01 | 3,779.06 | 2,001.13 | 220,531.20 | 10,000 | 20,000 | 1,440,000 | 0 | 0 |
+
+### 分阶段耗时归因（`perf-effects` 独立构建，500 Actor / 200 采样）
+
+分阶段列由 `EffectPerfStats` 导出（`cargo run --release --example effect_perf --features perf-effects -- 500 200`，日志留存于本次配对流程）；计时标记本身带来额外开销，绝对延迟不能与上表直接比较，只用于判断热点比例。注意 `application_us` 包裹整个应用/刷新提交，内部嵌套了 `validation_us` 与部分 `permission_us`（`send_capability`），各列存在包含关系，不能简单相加。
+
+| 场景 | P50 µs | 生命周期 µs | 截止处理 µs | 校验 µs | 应用 µs | 移除 µs | 权限 µs | 结算 µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 15.26 | 1.67 | 0.59 | 0.00 | 0.00 | 0.00 | 0.60 | 1.58 |
+| poison_synchronized | 16.15 | 1.33 | 99.14 | 0.00 | 0.00 | 0.00 | 0.49 | 19.15 |
+| same_tick_expirations | 1,796.93 | 1.80 | 814.71 | 0.00 | 0.00 | 246.26 | 789.24 | 34.29 |
+| high_frequency_refresh | 1,248.33 | 1.42 | 0.52 | 262.44 | 944.74 | 0.00 | 0.54 | 1.26 |
+| mixed_combat | 5,471.67 | 2.66 | 954.97 | 567.29 | 2,864.32 | 245.23 | 1,278.26 | 62.66 |
+| long_refresh | 1,258.59 | 1.48 | 0.55 | 266.13 | 954.40 | 0.00 | 0.56 | 1.31 |
+
+- 高频刷新仍以「校验 + 应用/刷新提交」为主（校验约占 P50 21%，应用提交约 76%）；调度桶操作本身在移除槽位化结构与缓冲复用后不再主导，截止处理列接近零。
+- 集中到期（`same_tick_expirations`）主要由截止取出、实例移除与权限/消息提交构成；`mixed_combat` 中截止处理约占 17%，应用提交约占 52%，权限提交（含延迟冲刷）约占 23%，后续若继续追求 <25 ms 目标应优先合并批次内的权限/事件消息与集中移除路径。
+
+### 复现命令
+
+~~~sh
+cargo run --release --locked --example effect_perf --features effects -- 500 1000
+cargo run --release --locked --example effect_perf --features effects -- 10000 500
+scripts/effect_perf_ab.sh paired.csv v248 target/release/examples/effect_perf v247 /path/to/old/effect_perf 10000 30 3
+~~~
+
 ## Gameplay Effect System 性能与运行时加固（v2.4.7，2026-12-22）
+
+> **历史口径修正（v2.4.8）**：下表及结论中的 `long_refresh` 当时只施加了长时效果而未写入刷新请求，实际测量的是空闲维护；v2.4.8 已拆分为 `long_duration_idle` 与真实每 Tick 刷新的 `long_refresh`，并补充 `poison_synchronized`/`poison_staggered` 与同主机配对数据，请以上一节为当前结论。原始表格保留用于历史对照。
 
 v2.4.7 将效果运行时按职责拆分并复用请求/截止/移除/目标与属性结算缓冲，截止项按 `(target, instance, kind)` 物理替换并增量维护 `pending/live/stale`，生命周期清理改为死亡队列 + 施加者反向索引 + 实例级校验，不再每 Tick 全扫 `ActiveEffects`。下列数据由 [examples/effect_perf.rs](examples/effect_perf.rs) 在 ARM64 Linux（PRoot）、Rust 1.95.0 共享主机上 Release 采样得到（与 v2.4.6 相同的 `--features effects` 口径，非固定 CPU 亲和性）；每个场景先预热 10 Tick，500 Actor 采 1,000 Tick、10,000 Actor 采 500 Tick。延迟绝对值会受主机抖动影响，性能目标仅作为指导而非硬发布门禁。
 

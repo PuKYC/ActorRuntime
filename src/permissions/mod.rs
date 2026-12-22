@@ -81,31 +81,46 @@ impl PermissionSource {
         state_count: usize,
         cap_count: usize,
     ) -> Result<(), &'static str> {
-        if self.grant_states.iter().any(|id| id.index() >= state_count) {
-            return Err("grant_states contains an out-of-range state key");
-        }
-        if self.block_states.iter().any(|id| id.index() >= state_count) {
-            return Err("block_states contains an out-of-range state key");
-        }
-        if self
-            .grant_capabilities
-            .iter()
-            .any(|id| id.index() >= cap_count)
-        {
-            return Err("grant_capabilities contains an out-of-range capability ID");
-        }
-        if self
-            .block_capabilities
-            .iter()
-            .any(|id| id.index() >= cap_count)
-        {
-            return Err("block_capabilities contains an out-of-range capability ID");
-        }
-        if !self.modifiers.valid() {
-            return Err("speed_multiplier must be finite and in 0..=8");
-        }
-        Ok(())
+        validate_permission_lists(
+            state_count,
+            cap_count,
+            &self.grant_states,
+            &self.block_states,
+            &self.grant_capabilities,
+            &self.block_capabilities,
+            self.modifiers,
+        )
     }
+}
+
+/// Validate borrowed permission lists without constructing a
+/// [`PermissionSource`]. This lets effect validation reject invalid definitions
+/// before the application path materializes its single owned source.
+pub(crate) fn validate_permission_lists(
+    state_count: usize,
+    cap_count: usize,
+    grant_states: &[StateKey],
+    block_states: &[StateKey],
+    grant_capabilities: &[CapabilityId],
+    block_capabilities: &[CapabilityId],
+    modifiers: MovementModifiers,
+) -> Result<(), &'static str> {
+    if grant_states.iter().any(|id| id.index() >= state_count) {
+        return Err("grant_states contains an out-of-range state key");
+    }
+    if block_states.iter().any(|id| id.index() >= state_count) {
+        return Err("block_states contains an out-of-range state key");
+    }
+    if grant_capabilities.iter().any(|id| id.index() >= cap_count) {
+        return Err("grant_capabilities contains an out-of-range capability ID");
+    }
+    if block_capabilities.iter().any(|id| id.index() >= cap_count) {
+        return Err("block_capabilities contains an out-of-range capability ID");
+    }
+    if !modifiers.valid() {
+        return Err("speed_multiplier must be finite and in 0..=8");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

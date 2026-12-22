@@ -16,7 +16,9 @@ use thiserror::Error;
 
 use crate::abilities::{AbilityDef, AbilityRegistry};
 use crate::adapter::{self, ActorContext, Kernel, KernelEvent, KernelEventKind};
-use crate::permissions::{PermissionScratch, PermissionView, StateContribution};
+use crate::permissions::{
+    PermissionScratch, PermissionView, StateContribution, validate_permission_lists,
+};
 use crate::{
     AbilityId, AbilitySpec, ActionIntent, ActorEvent, ArchetypeId, CapabilityId, EventId, GuardFn,
     MovementModifiers, PermissionSource, RegisteredAction, SourceToken, StateKey,
@@ -391,6 +393,25 @@ impl ActorRuntime {
 
     pub(crate) fn validate_source(&self, source: &PermissionSource) -> Result<(), &'static str> {
         source.validate(self.names.len(), self.capability_names.len())
+    }
+
+    pub(crate) fn validate_permission_lists(
+        &self,
+        grant_states: &[StateKey],
+        block_states: &[StateKey],
+        grant_capabilities: &[CapabilityId],
+        block_capabilities: &[CapabilityId],
+        modifiers: MovementModifiers,
+    ) -> Result<(), &'static str> {
+        validate_permission_lists(
+            self.names.len(),
+            self.capability_names.len(),
+            grant_states,
+            block_states,
+            grant_capabilities,
+            block_capabilities,
+            modifiers,
+        )
     }
 }
 

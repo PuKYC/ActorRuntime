@@ -244,7 +244,9 @@ pub(crate) fn remove_instance(
     };
     metrics::finish(world, mark, |stats| &mut stats.removal_ns);
     metrics::count(world, |counters| &mut counters.removed);
-    untrack_instigator(world, target, instance_id);
+    if effect.instigator.is_some() {
+        untrack_instigator(world, target, instance_id);
+    }
     if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
         schedule.cancel_instance(target, instance_id);
     }

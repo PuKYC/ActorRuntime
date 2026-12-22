@@ -251,12 +251,18 @@ pub(crate) fn validate_target_state(
         if !has_actor {
             return Err(EffectError::MissingActor);
         }
-        let source = def.permissions.as_ref().expect("checked above").to_source();
+        let permissions = def.permissions.as_ref().expect("checked above");
         let runtime = world
             .get_resource::<ActorRuntime>()
             .ok_or(EffectError::MissingActor)?;
         runtime
-            .validate_source(&source)
+            .validate_permission_lists(
+                &permissions.grant_states,
+                &permissions.block_states,
+                &permissions.grant_capabilities,
+                &permissions.block_capabilities,
+                permissions.modifiers,
+            )
             .map_err(EffectError::InvalidPermissions)?;
     }
     let needs_attributes = !def.modifiers.is_empty() || !def.executions.is_empty();

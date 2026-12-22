@@ -28,16 +28,20 @@ pub(crate) fn send_capability(world: &mut World, target: Entity, update: Capabil
 }
 
 pub(crate) fn flush_deferred_permissions(world: &mut World) {
-    let entries = {
+    let mut entries = {
         let Some(mut pending) = world.get_resource_mut::<DeferredPermissionRemovals>() else {
             return;
         };
         std::mem::take(&mut pending.entries)
     };
-    for entry in entries {
+    for entry in entries.drain(..) {
         if world.get_entity(entry.target).is_ok() {
             send_capability(world, entry.target, CapabilityUpdate::Remove(entry.source));
         }
+    }
+    // Keep the backing allocation for the next tick's deferred removals.
+    if let Some(mut pending) = world.get_resource_mut::<DeferredPermissionRemovals>() {
+        pending.entries = entries;
     }
 }
 
