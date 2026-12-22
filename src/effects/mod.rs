@@ -2,18 +2,24 @@
 //! attributes, tags, permissions, durations, periods, stacking, and requests.
 
 mod active;
+mod application;
 pub mod builder;
+mod contribution;
 mod definition;
+mod dispatch;
 mod error;
 mod execution;
 mod id;
 mod instance;
+mod lifecycle;
 mod metrics;
+mod periodic;
 mod plugin;
 mod registry;
 mod request;
 mod scheduler;
 mod stacking;
+mod validation;
 
 pub use active::ActiveEffects;
 pub use builder::{EffectDefinitionBuilder, EffectRegistryBuilder};

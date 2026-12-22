@@ -5,7 +5,7 @@ use bevy::{
     prelude::*,
 };
 
-use super::{instance::ActiveEffect, plugin::cleanup_discarded_active_effects};
+use super::{instance::ActiveEffect, lifecycle::cleanup_discarded_active_effects};
 
 fn active_effects_discarded(mut world: DeferredWorld, context: HookContext) {
     cleanup_discarded_active_effects(&mut world, context.entity);
