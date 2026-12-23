@@ -1,10 +1,12 @@
 //! Runtime state, request/event messages, and structured failure reasons.
 
+use std::collections::BTreeMap;
+
 use bevy::prelude::{Component, Entity, Message};
 
 use crate::{
-    AbilityId, AbilityPhase, ActionInstanceId, ActorOrder, AttributeId, CooldownKind, EffectEvent,
-    EffectId, EffectInstanceId,
+    AbilityId, AbilityPhase, ActionInstanceId, ActorOrder, AttributeId, CooldownKind, EffectId,
+    EffectInstanceId, EffectReceipt,
 };
 
 /// Public request for one gameplay ability cast or control action.
@@ -314,6 +316,7 @@ pub(crate) struct TrackedBinding {
     pub bound_index: usize,
     pub target: Entity,
     pub effect: EffectId,
+    pub order: ActorOrder,
     pub instance: Option<EffectInstanceId>,
 }
 
@@ -350,14 +353,27 @@ impl GameplayBindingIndex {
         self.bindings
             .retain(|binding| !(binding.actor == actor && binding.action == action));
     }
+
+    pub(crate) fn remove_binding(
+        &mut self,
+        actor: Entity,
+        action: ActionInstanceId,
+        bound_index: usize,
+    ) {
+        self.bindings.retain(|binding| {
+            !(binding.actor == actor
+                && binding.action == action
+                && binding.bound_index == bound_index)
+        });
+    }
 }
 
 /// Internal runtime structures used by the plugin's exclusive systems.
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct GameplayAbilityScratch {
     pub requests: Vec<GameplayAbilityRequest>,
-    pub pending_bindings: Vec<PendingEffectBinding>,
-    pub effect_cursor: bevy::ecs::message::MessageCursor<EffectEvent>,
+    pub pending_bindings: BTreeMap<(u64, ActorOrder), PendingEffectBinding>,
+    pub receipt_cursor: bevy::ecs::message::MessageCursor<EffectReceipt>,
     pub request_cursor: bevy::ecs::message::MessageCursor<GameplayAbilityRequest>,
 }
 

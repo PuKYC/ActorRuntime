@@ -18,7 +18,7 @@ pub enum EffectSet {
 
 use super::metrics;
 use super::{
-    EffectCounters, EffectEvent, EffectPerfStats, EffectRequest, EffectSchedule,
+    EffectCounters, EffectEvent, EffectPerfStats, EffectReceipt, EffectRequest, EffectSchedule,
     dispatch::{apply_effects, collect_effect_requests, current_tick},
     lifecycle::{InstigatorIndex, PendingEffectCleanup, cleanup_lifecycle},
     periodic::handle_deadline,
@@ -79,7 +79,8 @@ impl Plugin for EffectPlugin {
             .init_resource::<EffectPerfStats>()
             .init_resource::<EffectCounters>()
             .add_message::<EffectRequest>()
-            .add_message::<EffectEvent>();
+            .add_message::<EffectEvent>()
+            .add_message::<EffectReceipt>();
         if app.world().get_resource::<PluginSourceTokens>().is_none() {
             let allocator = app
                 .world_mut()

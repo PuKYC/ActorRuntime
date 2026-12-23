@@ -2,6 +2,12 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.5.3 修正版 — Effect Request Correlation & Receipts (crate `0.1.0`)
+
+- 新增独立 `EffectReceipt` / `EffectReceiptOutcome` / `EffectApplyChange` 消息：每个被 Effect 调度器处理的 `EffectRequest`（包括重复 `(target, ActorOrder)` 整组拒绝中的每个命令）都产生且只产生一条最终回执，携带 `target`、`order`、`tick`、`effect`、`instance` 与结果；`EffectEvent` 继续只表达生命周期变化，`EffectRequest` 与 `EffectEvent` 公开结构保持源码兼容。
+- Gameplay 技能绑定改用 `(target, ActorOrder)` 直接索引匹配 `EffectReceipt`，不再按 `(target, effect)` 线性猜测；同一目标上多个施法者或同一技能连续施加相同效果时绑定到各自的精确实例，请求被拒绝时清理待绑定记录，`remove_on_end` 的延迟移除仍精确绑定到对应实例。
+- 回归测试覆盖回执与请求一一对应、成功/拒绝/重复键/移除结果、双施法者同目标同效果独立归属、单方结束后另一方效果保留，以及同一技能重新释放绑定新实例。
+
 ## v2.5.3 — Deterministic Cooldowns and Protection (crate `0.1.0`)
 
 - 在既有 Gameplay Ability 运行时上完成 v2.5.3：新增独立、共享（按标签）、类别（按标签）与全局四类冷却，单技能可同时声明多条冷却规则，支持 `Start` / `Execute` / `End` 三种开始时机；打断保留已开始的冷却，未到时机不启动；`Global` 与其他技能的 `Global` 共享并以 `GlobalCooldown` 拒绝。

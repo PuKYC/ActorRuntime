@@ -55,3 +55,38 @@ pub enum EffectEventKind {
     Removed(RemovalReason),
     Rejected(EffectError),
 }
+
+/// Final outcome of one processed [`EffectRequest`].
+///
+/// Every request accepted by the dispatcher produces exactly one receipt,
+/// including requests rejected because of a duplicate `ActorOrder`. Lifecycle
+/// changes such as expiration, periodic execution, and stacking continue to be
+/// reported through [`EffectEvent`].
+#[derive(Message, Clone, Debug, PartialEq)]
+pub struct EffectReceipt {
+    pub target: Entity,
+    pub order: ActorOrder,
+    pub tick: u64,
+    pub effect: Option<EffectId>,
+    pub instance: Option<EffectInstanceId>,
+    pub outcome: EffectReceiptOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EffectReceiptOutcome {
+    Applied { change: EffectApplyChange },
+    Removed { removed: bool },
+    Dispelled { removed: u32 },
+    Cleared { removed: u32 },
+    Rejected(EffectError),
+}
+
+/// What an accepted Apply request did to the target's active state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EffectApplyChange {
+    Instant,
+    Created,
+    Refreshed,
+    StackChanged,
+    Unchanged,
+}

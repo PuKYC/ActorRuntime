@@ -2048,6 +2048,186 @@ fn duplicate_actor_order_groups_are_rejected_deterministically() {
 }
 
 #[test]
+fn effect_requests_emit_exactly_one_correlated_receipt() {
+    let mut app = custom_app(|attrs, tags| {
+        let attack = attrs.id("Attack").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("buff")
+                    .infinite()
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(1.0),
+                        priority: 0,
+                    }),
+            )
+            .build()
+            .unwrap()
+    });
+    let player = spawn_sets(&mut app);
+    let buff = effect_id(&app, "buff");
+    let mut producer = ActorProducer::new(31);
+    let first = producer.next_order();
+    let second = producer.next_order();
+    let remove_order = producer.next_order();
+    let duplicate = producer.next_order();
+
+    request(
+        &mut app,
+        player,
+        first,
+        EffectCommand::Apply {
+            effect: buff,
+            instigator: None,
+        },
+    );
+    request(
+        &mut app,
+        player,
+        second,
+        EffectCommand::Apply {
+            effect: buff,
+            instigator: None,
+        },
+    );
+    tick(&mut app);
+    let receipts: Vec<EffectReceipt> = app
+        .world_mut()
+        .resource_mut::<Messages<EffectReceipt>>()
+        .drain()
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for (receipt, order) in receipts.iter().zip([first, second]) {
+        assert_eq!(receipt.target, player);
+        assert_eq!(receipt.order, order);
+        assert_eq!(receipt.effect, Some(buff));
+        assert!(
+            matches!(
+                receipt.outcome,
+                EffectReceiptOutcome::Applied {
+                    change: EffectApplyChange::Created
+                }
+            ),
+            "{receipt:?}"
+        );
+    }
+    assert_ne!(receipts[0].instance, receipts[1].instance);
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(player)
+            .unwrap()
+            .get(attr_id(&app, "Attack")),
+        12.0
+    );
+
+    let first_instance = receipts[0].instance.unwrap();
+    request(
+        &mut app,
+        player,
+        remove_order,
+        EffectCommand::Remove {
+            instance: first_instance,
+        },
+    );
+    tick(&mut app);
+    let receipts: Vec<EffectReceipt> = app
+        .world_mut()
+        .resource_mut::<Messages<EffectReceipt>>()
+        .drain()
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].order, remove_order);
+    assert_eq!(receipts[0].instance, Some(first_instance));
+    assert_eq!(
+        receipts[0].outcome,
+        EffectReceiptOutcome::Removed { removed: true }
+    );
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(player)
+            .unwrap()
+            .get(attr_id(&app, "Attack")),
+        11.0
+    );
+
+    request(
+        &mut app,
+        player,
+        remove_order,
+        EffectCommand::Remove {
+            instance: first_instance,
+        },
+    );
+    tick(&mut app);
+    let receipts: Vec<EffectReceipt> = app
+        .world_mut()
+        .resource_mut::<Messages<EffectReceipt>>()
+        .drain()
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts[0].outcome,
+        EffectReceiptOutcome::Removed { removed: false }
+    );
+
+    request(
+        &mut app,
+        player,
+        duplicate,
+        EffectCommand::Apply {
+            effect: buff,
+            instigator: None,
+        },
+    );
+    request(&mut app, player, duplicate, EffectCommand::Clear);
+    tick(&mut app);
+    let receipts: Vec<EffectReceipt> = app
+        .world_mut()
+        .resource_mut::<Messages<EffectReceipt>>()
+        .drain()
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|receipt| {
+        receipt.order == duplicate
+            && receipt.outcome == EffectReceiptOutcome::Rejected(EffectError::DuplicateOrder)
+    }));
+    assert_eq!(
+        app.world()
+            .get::<AttributeSet>(player)
+            .unwrap()
+            .get(attr_id(&app, "Attack")),
+        11.0
+    );
+
+    // A rejected apply still produces exactly one correlated receipt.
+    let bare = spawn_bare(&mut app);
+    let rejected_order = producer.next_order();
+    request(
+        &mut app,
+        bare,
+        rejected_order,
+        EffectCommand::Apply {
+            effect: buff,
+            instigator: None,
+        },
+    );
+    tick(&mut app);
+    let receipts: Vec<EffectReceipt> = app
+        .world_mut()
+        .resource_mut::<Messages<EffectReceipt>>()
+        .drain()
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].target, bare);
+    assert_eq!(receipts[0].order, rejected_order);
+    assert_eq!(receipts[0].effect, Some(buff));
+    assert_eq!(
+        receipts[0].outcome,
+        EffectReceiptOutcome::Rejected(EffectError::MissingAttributeSet)
+    );
+}
+
+#[test]
 fn period_failure_policy_removes_or_skips_and_continues() {
     let mut app = custom_app(|attrs, tags| {
         let health = attrs.id("Health").unwrap();

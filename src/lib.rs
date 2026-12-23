@@ -62,13 +62,14 @@ pub use dispatcher::{
 };
 #[cfg(feature = "effects")]
 pub use effects::{
-    ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectBuildError, EffectCleanup,
-    EffectCommand, EffectCounters, EffectDeadline, EffectDefinition, EffectDefinitionBuilder,
-    EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId,
-    EffectModifier, EffectOwnership, EffectPerfStats, EffectPermissions, EffectPlugin,
-    EffectRegistry, EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule,
-    EffectSet, EffectsPlugin, ExecutionScaling, ModifierSources, PeriodFailurePolicy, PeriodPolicy,
-    RemovalPolicy, RemovalReason, StackScope, StackingPolicy,
+    ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectApplyChange, EffectBuildError,
+    EffectCleanup, EffectCommand, EffectCounters, EffectDeadline, EffectDefinition,
+    EffectDefinitionBuilder, EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId,
+    EffectInstanceId, EffectModifier, EffectOwnership, EffectPerfStats, EffectPermissions,
+    EffectPlugin, EffectReceipt, EffectReceiptOutcome, EffectRegistry, EffectRegistryBuilder,
+    EffectRequest, EffectRequirements, EffectSchedule, EffectSet, EffectsPlugin, ExecutionScaling,
+    ModifierSources, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy, RemovalReason, StackScope,
+    StackingPolicy,
 };
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};

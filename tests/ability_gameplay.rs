@@ -2086,3 +2086,91 @@ fn charge_release_toggle_stop_and_control_bypass_checks() {
             .any(|kind| matches!(kind, GameplayAbilityEventKind::Finished { .. }))
     );
 }
+
+#[test]
+fn concurrent_identical_effect_bindings_keep_exact_instance_ownership() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime(vec![GameplayAbilityBuilder::new("channel").effect_binding(
+        AbilityEffectBinding::new(
+            AbilityEffectTrigger::Execute,
+            fixture.target_buff(),
+            AbilityEffectTarget::Target,
+        ),
+    )]);
+    let mut h = Harness::new(runtime);
+    let caster_a = h.spawn("actor");
+    let caster_b = h.spawn("actor");
+    let target = h.spawn("actor");
+
+    h.request_target(caster_a, "channel", target);
+    h.request_target(caster_b, "channel", target);
+    h.tick();
+    assert_eq!(
+        h.effects(target)
+            .unwrap()
+            .iter()
+            .filter(|effect| effect.definition == fixture.target_buff())
+            .count(),
+        2
+    );
+    assert_eq!(h.attributes(target).get(fixture.attack()), 14.0);
+
+    let bound_instance = |h: &Harness, caster: Entity| {
+        h.state(caster)
+            .unwrap()
+            .active()
+            .unwrap()
+            .bound_effects
+            .iter()
+            .find(|bound| bound.effect == fixture.target_buff())
+            .and_then(|bound| bound.instance)
+            .unwrap()
+    };
+    let instance_a = bound_instance(&h, caster_a);
+    let instance_b = bound_instance(&h, caster_b);
+    assert_ne!(instance_a, instance_b);
+
+    // Stopping caster A removes only A's instance; caster B's effect stays.
+    h.request(caster_a, "channel");
+    h.tick();
+    h.tick();
+    assert!(h.action(caster_a).is_none());
+    assert_eq!(
+        h.effects(target)
+            .unwrap()
+            .iter()
+            .filter(|effect| effect.definition == fixture.target_buff())
+            .map(|effect| effect.instance)
+            .collect::<Vec<_>>(),
+        vec![instance_b]
+    );
+    assert_eq!(h.attributes(target).get(fixture.attack()), 12.0);
+
+    // Stopping caster B removes the remaining instance.
+    h.request(caster_b, "channel");
+    h.tick();
+    h.tick();
+    assert!(h.action(caster_b).is_none());
+    assert!(!h.effects(target).is_some_and(|effects| {
+        effects
+            .iter()
+            .any(|effect| effect.definition == fixture.target_buff())
+    }));
+    assert_eq!(h.attributes(target).get(fixture.attack()), 10.0);
+
+    // Reusing the same skill binds a fresh instance to the new action.
+    h.request_target(caster_a, "channel", target);
+    h.tick();
+    let rebound = h
+        .state(caster_a)
+        .unwrap()
+        .active()
+        .unwrap()
+        .bound_effects
+        .iter()
+        .find(|bound| bound.effect == fixture.target_buff())
+        .and_then(|bound| bound.instance)
+        .unwrap();
+    assert_ne!(rebound, instance_a);
+    assert_eq!(h.attributes(target).get(fixture.attack()), 12.0);
+}

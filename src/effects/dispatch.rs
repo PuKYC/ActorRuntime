@@ -12,8 +12,8 @@ use super::{
     scratch::EffectScratch,
 };
 use crate::{
-    ActiveEffects, ActorEffects, EffectEvent, EffectEventKind, EffectRegistry, EffectRequest,
-    TagQuery,
+    ActiveEffects, ActorEffects, EffectEvent, EffectEventKind, EffectReceipt, EffectReceiptOutcome,
+    EffectRegistry, EffectRequest, TagQuery,
 };
 
 pub(crate) fn current_tick(world: &World) -> u64 {
@@ -35,6 +35,42 @@ pub(crate) fn emit(
         instance,
         kind,
     });
+}
+
+pub(crate) fn emit_receipt(
+    world: &mut World,
+    target: Entity,
+    order: crate::ActorOrder,
+    effect: Option<EffectId>,
+    instance: Option<EffectInstanceId>,
+    outcome: EffectReceiptOutcome,
+) {
+    let tick = current_tick(world);
+    let _ = world.write_message(EffectReceipt {
+        target,
+        order,
+        tick,
+        effect,
+        instance,
+        outcome,
+    });
+}
+
+fn command_identity(
+    world: &World,
+    request: &EffectRequest,
+) -> (Option<EffectId>, Option<EffectInstanceId>) {
+    match &request.command {
+        EffectCommand::Apply { effect, .. } => (Some(*effect), None),
+        EffectCommand::Remove { instance } => {
+            let effect = world
+                .get::<ActiveEffects>(request.target)
+                .and_then(|active| active.get(*instance))
+                .map(|effect| effect.definition);
+            (effect, Some(*instance))
+        }
+        EffectCommand::Dispel { .. } | EffectCommand::Clear => (None, None),
+    }
 }
 
 pub(crate) fn collect_effect_requests(
@@ -62,21 +98,30 @@ pub(crate) fn apply_effects(world: &mut World) {
                     .peek()
                     .is_some_and(|next| next.target == target && next.order == order)
                 {
-                    let mut rejected = Vec::new();
-                    if let EffectCommand::Apply { effect, instigator } = first.command {
-                        rejected.push((effect, instigator));
-                    }
+                    let mut group = vec![first];
                     while requests_iter
                         .peek()
                         .is_some_and(|next| next.target == target && next.order == order)
                     {
-                        let next = requests_iter.next().expect("peeked request exists");
-                        if let EffectCommand::Apply { effect, instigator } = next.command {
-                            rejected.push((effect, instigator));
-                        }
+                        group.push(requests_iter.next().expect("peeked request exists"));
                     }
-                    rejected.sort();
-                    for (effect, _instigator) in rejected {
+                    let mut rejected_effects = Vec::new();
+                    for request in &group {
+                        let (effect, instance) = command_identity(world, request);
+                        if let EffectCommand::Apply { effect, instigator } = &request.command {
+                            rejected_effects.push((*effect, *instigator));
+                        }
+                        emit_receipt(
+                            world,
+                            target,
+                            order,
+                            effect,
+                            instance,
+                            EffectReceiptOutcome::Rejected(EffectError::DuplicateOrder),
+                        );
+                    }
+                    rejected_effects.sort();
+                    for (effect, _instigator) in rejected_effects {
                         emit(
                             world,
                             target,
@@ -109,23 +154,64 @@ pub(crate) fn execute_command(
             let application_mark = metrics::mark();
             let result = apply_effect(world, target, effect, instigator);
             metrics::finish(world, application_mark, |stats| &mut stats.application_ns);
-            if let Err(error) = result {
-                emit(
+            match result {
+                Ok(applied) => emit_receipt(
                     world,
                     target,
-                    effect,
-                    None,
-                    EffectEventKind::Rejected(error),
-                );
-                metrics::count(world, |counters| &mut counters.rejected);
+                    request.order,
+                    Some(effect),
+                    applied.instance,
+                    EffectReceiptOutcome::Applied {
+                        change: applied.change,
+                    },
+                ),
+                Err(error) => {
+                    emit(
+                        world,
+                        target,
+                        effect,
+                        None,
+                        EffectEventKind::Rejected(error.clone()),
+                    );
+                    emit_receipt(
+                        world,
+                        target,
+                        request.order,
+                        Some(effect),
+                        None,
+                        EffectReceiptOutcome::Rejected(error),
+                    );
+                    metrics::count(world, |counters| &mut counters.rejected);
+                }
             }
         }
         EffectCommand::Remove { instance } => {
             let now = current_tick(world);
-            remove_instance(world, target, instance, RemovalReason::Removed, now, false);
+            let effect = world
+                .get::<ActiveEffects>(target)
+                .and_then(|active| active.get(instance))
+                .map(|effect| effect.definition);
+            let removed =
+                remove_instance(world, target, instance, RemovalReason::Removed, now, false);
+            emit_receipt(
+                world,
+                target,
+                request.order,
+                effect,
+                Some(instance),
+                EffectReceiptOutcome::Removed { removed },
+            );
         }
         EffectCommand::Dispel { query } => {
-            dispel(world, target, &query, scratch);
+            let removed = dispel(world, target, &query, scratch);
+            emit_receipt(
+                world,
+                target,
+                request.order,
+                None,
+                None,
+                EffectReceiptOutcome::Dispelled { removed },
+            );
         }
         EffectCommand::Clear => {
             let now = current_tick(world);
@@ -145,11 +231,22 @@ pub(crate) fn execute_command(
                         .map(|effect| effect.instance),
                 );
             }
+            let mut removed = 0u32;
             for index in 0..scratch.removals.len() {
                 let instance = scratch.removals[index];
-                remove_instance(world, target, instance, RemovalReason::Cleared, now, false);
+                if remove_instance(world, target, instance, RemovalReason::Cleared, now, false) {
+                    removed += 1;
+                }
             }
             scratch.removals.clear();
+            emit_receipt(
+                world,
+                target,
+                request.order,
+                None,
+                None,
+                EffectReceiptOutcome::Cleared { removed },
+            );
         }
     }
 }
@@ -159,13 +256,13 @@ pub(crate) fn dispel(
     target: Entity,
     query: &TagQuery,
     scratch: &mut EffectScratch,
-) {
+) -> u32 {
     if query.is_empty() {
-        return;
+        return 0;
     }
     let now = current_tick(world);
     let Some(registry) = world.get_resource::<EffectRegistry>().cloned() else {
-        return;
+        return 0;
     };
     let tags = registry.tags();
     scratch.removals.clear();
@@ -188,9 +285,13 @@ pub(crate) fn dispel(
                 .map(|effect| effect.instance),
         );
     }
+    let mut removed = 0u32;
     for index in 0..scratch.removals.len() {
         let instance = scratch.removals[index];
-        remove_instance(world, target, instance, RemovalReason::Dispel, now, false);
+        if remove_instance(world, target, instance, RemovalReason::Dispel, now, false) {
+            removed += 1;
+        }
     }
     scratch.removals.clear();
+    removed
 }

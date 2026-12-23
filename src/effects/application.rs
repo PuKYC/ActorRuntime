@@ -12,8 +12,8 @@ use super::validation::{
     commit_executions, prevalidate_executions, prevalidate_modifiers, validate_target_state,
 };
 use super::{
-    ActiveEffect, ActiveEffects, DurationPolicy, EffectDefinition, EffectError, EffectEventKind,
-    EffectId, EffectInstanceId, EffectRegistry, ModifierSources, StackingPolicy,
+    ActiveEffect, ActiveEffects, DurationPolicy, EffectApplyChange, EffectDefinition, EffectError,
+    EffectEventKind, EffectId, EffectInstanceId, EffectRegistry, ModifierSources, StackingPolicy,
 };
 use crate::{
     AttributeModifier, AttributeSet, CapabilityUpdate, EffectPermissions, RemovalReason,
@@ -103,12 +103,17 @@ fn refresh_expiry(
     true
 }
 
+pub(crate) struct AppliedEffect {
+    pub(crate) instance: Option<EffectInstanceId>,
+    pub(crate) change: EffectApplyChange,
+}
+
 pub(crate) fn apply_effect(
     world: &mut World,
     target: Entity,
     effect_id: EffectId,
     instigator: Option<Entity>,
-) -> Result<(), EffectError> {
+) -> Result<AppliedEffect, EffectError> {
     let now = current_tick(world);
     let registry = world
         .get_resource::<EffectRegistry>()
@@ -146,7 +151,10 @@ pub(crate) fn apply_effect(
         prevalidate_executions(world, target, &def.executions, def.execution_scaling, 1)?;
         commit_executions(world, target, &def.executions, def.execution_scaling, 1)?;
         emit(world, target, effect_id, None, EffectEventKind::Executed);
-        return Ok(());
+        return Ok(AppliedEffect {
+            instance: None,
+            change: EffectApplyChange::Instant,
+        });
     }
 
     match def.stacking {
@@ -170,7 +178,10 @@ pub(crate) fn apply_effect(
                     EffectEventKind::Refreshed,
                 );
                 metrics::count(world, |counters| &mut counters.refreshed);
-                return Ok(());
+                return Ok(AppliedEffect {
+                    instance: Some(instance_id),
+                    change: EffectApplyChange::Refreshed,
+                });
             }
         }
         StackingPolicy::Replace => {
@@ -224,7 +235,10 @@ pub(crate) fn apply_effect(
                     .and_then(|active| active.get(instance_id))
                     .cloned()
                 else {
-                    return Ok(());
+                    return Ok(AppliedEffect {
+                        instance: Some(instance_id),
+                        change: EffectApplyChange::Unchanged,
+                    });
                 };
                 let next_stacks = stacks.saturating_add(1).min(max_stacks);
                 let stack_changed = next_stacks != stacks;
@@ -322,7 +336,17 @@ pub(crate) fn apply_effect(
                         EffectEventKind::PeriodExecuted,
                     );
                 }
-                return Ok(());
+                let change = if stack_changed {
+                    EffectApplyChange::StackChanged
+                } else if refresh_duration && duration_ticks.is_some() {
+                    EffectApplyChange::Refreshed
+                } else {
+                    EffectApplyChange::Unchanged
+                };
+                return Ok(AppliedEffect {
+                    instance: Some(instance_id),
+                    change,
+                });
             }
         }
     }
@@ -352,7 +376,7 @@ fn apply_new_instance(
     next_period_tick: Option<u64>,
     main_source: SourceToken,
     modifier_sources: ModifierSources,
-) -> Result<(), EffectError> {
+) -> Result<AppliedEffect, EffectError> {
     prevalidate_modifiers(world, target, &def.modifiers, &modifier_sources, 1)?;
     prevalidate_executions(world, target, &def.executions, def.execution_scaling, 1)?;
     let execute_on_apply = def.period.is_some_and(|period| period.execute_on_apply);
@@ -450,5 +474,8 @@ fn apply_new_instance(
             EffectEventKind::PeriodExecuted,
         );
     }
-    Ok(())
+    Ok(AppliedEffect {
+        instance: Some(instance_id),
+        change: EffectApplyChange::Created,
+    })
 }

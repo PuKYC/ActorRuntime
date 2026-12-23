@@ -34,7 +34,10 @@ pub use instance::{ActiveEffect, ModifierSources};
 pub use metrics::{EffectCounters, EffectPerfStats};
 pub use plugin::{EffectPlugin, EffectSet, EffectsPlugin};
 pub use registry::EffectRegistry;
-pub use request::{EffectCommand, EffectEvent, EffectEventKind, EffectRequest};
+pub use request::{
+    EffectApplyChange, EffectCommand, EffectEvent, EffectEventKind, EffectReceipt,
+    EffectReceiptOutcome, EffectRequest,
+};
 pub use scheduler::{DeadlineKind, EffectDeadline, EffectSchedule};
 pub use stacking::{
     DurationPolicy, EffectCleanup, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy, StackScope,

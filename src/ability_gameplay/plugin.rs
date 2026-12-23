@@ -7,8 +7,8 @@ use bevy::{ecs::message::Messages, prelude::*};
 use crate::{
     AbilityTemplate, ActiveEffects, ActorEffect, ActorEffects, ActorEvent, ActorInstance,
     ActorMessage, ActorOrder, ActorProducer, ActorRuntime, ActorSet, AttributeId, AttributeSet,
-    EffectCommand, EffectEvent, EffectEventKind, EffectId, EffectInstanceId, EffectPlugin,
-    EffectRequest, EffectSet, ExtensionIdAllocator, TagSet,
+    EffectCommand, EffectId, EffectInstanceId, EffectPlugin, EffectReceiptOutcome, EffectRequest,
+    EffectSet, ExtensionIdAllocator, TagSet,
 };
 
 use super::{
@@ -683,13 +683,17 @@ fn cleanup_orphaned_bindings(world: &mut World) {
             }
         } else {
             let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
-            if let Some(pending) = scratch.pending_bindings.iter_mut().find(|pending| {
-                pending.actor == binding.actor
-                    && pending.action == binding.action
-                    && pending.bound_index == binding.bound_index
-                    && pending.effect == binding.effect
-                    && pending.target == binding.target
-            }) {
+            if let Some(pending) = scratch
+                .pending_bindings
+                .get_mut(&(binding.target.to_bits(), binding.order))
+                .filter(|pending| {
+                    pending.actor == binding.actor
+                        && pending.action == binding.action
+                        && pending.bound_index == binding.bound_index
+                        && pending.effect == binding.effect
+                        && pending.target == binding.target
+                })
+            {
                 pending.remove_when_applied = true;
             }
         }
@@ -1284,16 +1288,20 @@ fn apply_binding(
         active.bound_effects = bound.into_boxed_slice();
         index
     };
+    let order = next_order(world);
     {
         let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
-        scratch.pending_bindings.push(PendingEffectBinding {
-            actor,
-            action,
-            target,
-            effect: binding.effect,
-            bound_index,
-            remove_when_applied: false,
-        });
+        scratch.pending_bindings.insert(
+            (target.to_bits(), order),
+            PendingEffectBinding {
+                actor,
+                action,
+                target,
+                effect: binding.effect,
+                bound_index,
+                remove_when_applied: false,
+            },
+        );
     }
     if binding.remove_on_end {
         world
@@ -1304,10 +1312,10 @@ fn apply_binding(
                 bound_index,
                 target,
                 effect: binding.effect,
+                order,
                 instance: None,
             });
     }
-    let order = next_order(world);
     let _ = world.write_message(EffectRequest {
         target,
         order,
@@ -1350,7 +1358,7 @@ fn cleanup_bound_effects(world: &mut World, actor: Entity, action: crate::Action
             });
         } else {
             let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
-            if let Some(pending) = scratch.pending_bindings.iter_mut().find(|pending| {
+            if let Some(pending) = scratch.pending_bindings.values_mut().find(|pending| {
                 pending.actor == actor
                     && pending.action == action
                     && pending.bound_index == bound_index
@@ -1429,55 +1437,62 @@ fn capture_effects(world: &mut World) {
     let mut scratch = world
         .remove_resource::<GameplayAbilityScratch>()
         .unwrap_or_default();
-    let events: Vec<EffectEvent> = {
-        let Some(messages) = world.get_resource::<Messages<EffectEvent>>() else {
+    let receipts: Vec<crate::EffectReceipt> = {
+        if world
+            .get_resource::<Messages<crate::EffectReceipt>>()
+            .is_none()
+        {
             world.insert_resource(scratch);
             return;
-        };
-        let _ = messages;
-        let messages = world.resource::<Messages<EffectEvent>>();
-        scratch
-            .effect_cursor
-            .read(messages)
-            .filter(|event| {
-                matches!(
-                    event.kind,
-                    EffectEventKind::Applied
-                        | EffectEventKind::Refreshed
-                        | EffectEventKind::StackChanged
-                )
-            })
-            .cloned()
-            .collect()
-    };
-    let mut pending = std::mem::take(&mut scratch.pending_bindings);
-    let mut removals: Vec<(Entity, EffectInstanceId)> = Vec::new();
-    for event in events {
-        let Some(instance) = event.instance else {
-            continue;
-        };
-        let Some(index) = pending
-            .iter()
-            .position(|binding| binding.target == event.target && binding.effect == event.effect)
-        else {
-            continue;
-        };
-        let binding = pending.remove(index);
-        world
-            .resource_mut::<GameplayBindingIndex>()
-            .record_instance(binding.actor, binding.action, binding.bound_index, instance);
-        if let Some(mut state) = world.get_mut::<GameplayAbilityState>(binding.actor)
-            && let Some(active) = state
-                .active
-                .iter_mut()
-                .find(|active| active.action == binding.action)
-            && let Some(bound) = active.bound_effects.get_mut(binding.bound_index)
-        {
-            bound.applied = true;
-            bound.instance = Some(instance);
         }
-        if binding.remove_when_applied {
-            removals.push((binding.target, instance));
+        let messages = world.resource::<Messages<crate::EffectReceipt>>();
+        scratch.receipt_cursor.read(messages).cloned().collect()
+    };
+    let mut removals: Vec<(Entity, EffectInstanceId)> = Vec::new();
+    for receipt in receipts {
+        let key = (receipt.target.to_bits(), receipt.order);
+        let Some(binding) = scratch.pending_bindings.remove(&key) else {
+            continue;
+        };
+        match receipt.outcome {
+            EffectReceiptOutcome::Applied { .. } => {
+                let instance = receipt.instance;
+                if let Some(instance) = instance {
+                    world
+                        .resource_mut::<GameplayBindingIndex>()
+                        .record_instance(
+                            binding.actor,
+                            binding.action,
+                            binding.bound_index,
+                            instance,
+                        );
+                }
+                if let Some(mut state) = world.get_mut::<GameplayAbilityState>(binding.actor)
+                    && let Some(active) = state
+                        .active
+                        .iter_mut()
+                        .find(|active| active.action == binding.action)
+                    && let Some(bound) = active.bound_effects.get_mut(binding.bound_index)
+                {
+                    bound.applied = true;
+                    bound.instance = instance;
+                }
+                if binding.remove_when_applied
+                    && let Some(instance) = instance
+                {
+                    removals.push((binding.target, instance));
+                }
+            }
+            EffectReceiptOutcome::Rejected(_) => {
+                world.resource_mut::<GameplayBindingIndex>().remove_binding(
+                    binding.actor,
+                    binding.action,
+                    binding.bound_index,
+                );
+            }
+            EffectReceiptOutcome::Removed { .. }
+            | EffectReceiptOutcome::Dispelled { .. }
+            | EffectReceiptOutcome::Cleared { .. } => {}
         }
     }
     for (target, instance) in removals {
@@ -1488,6 +1503,5 @@ fn capture_effects(world: &mut World) {
             command: EffectCommand::Remove { instance },
         });
     }
-    scratch.pending_bindings = pending;
     world.insert_resource(scratch);
 }
