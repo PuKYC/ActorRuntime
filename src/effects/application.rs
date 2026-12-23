@@ -73,6 +73,7 @@ fn matches_scope(
 
 /// Update an active effect's expiry deadline in place and reschedule its
 /// expiry entry while preserving the existing instance identity and period.
+#[cfg(feature = "ability-gameplay")]
 pub(crate) fn retime_effect_expiry(
     world: &mut World,
     target: Entity,

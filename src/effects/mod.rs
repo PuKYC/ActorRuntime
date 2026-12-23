@@ -23,6 +23,7 @@ mod stacking;
 mod validation;
 
 pub use active::ActiveEffects;
+#[cfg(feature = "ability-gameplay")]
 pub(crate) use application::retime_effect_expiry;
 pub use builder::{EffectDefinitionBuilder, EffectRegistryBuilder};
 pub use definition::{
