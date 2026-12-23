@@ -894,12 +894,41 @@ enum RawCooldownTiming {
 }
 
 #[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawTargetKind {
+    #[default]
+    Entity,
+    SelfTarget,
+    Entities,
+    Position,
+    Direction,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawTargetInvalidation {
+    #[default]
+    Cancel,
+    SkipInvalid,
+    AllowEmpty,
+    KeepPosition,
+}
+
+#[cfg(feature = "ability-gameplay")]
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawTargetPolicy {
     required: bool,
     allow_self: bool,
     require_alive: bool,
+    kind: RawTargetKind,
+    min_targets: Option<usize>,
+    max_targets: Option<usize>,
+    required_tags: Vec<String>,
+    blocked_tags: Vec<String>,
+    invalidation: RawTargetInvalidation,
 }
 
 #[cfg(feature = "ability-gameplay")]
@@ -909,6 +938,12 @@ impl Default for RawTargetPolicy {
             required: false,
             allow_self: true,
             require_alive: true,
+            kind: RawTargetKind::Entity,
+            min_targets: None,
+            max_targets: None,
+            required_tags: Vec::new(),
+            blocked_tags: Vec::new(),
+            invalidation: RawTargetInvalidation::Cancel,
         }
     }
 }
@@ -939,6 +974,7 @@ enum RawEffectTrigger {
     Recover,
     End,
     Stop,
+    Interrupt,
     Periodic,
 }
 
@@ -1067,6 +1103,35 @@ impl RawGameplayAbility {
             builder = builder.cooldown_at(timing, kind, ticks);
         }
 
+        let target_at = at.field("target");
+        let kind = match self.target.kind {
+            RawTargetKind::Entity => crate::AbilityTargetKind::Entity,
+            RawTargetKind::SelfTarget => crate::AbilityTargetKind::SelfTarget,
+            RawTargetKind::Entities => crate::AbilityTargetKind::Entities,
+            RawTargetKind::Position => crate::AbilityTargetKind::Position,
+            RawTargetKind::Direction => crate::AbilityTargetKind::Direction,
+        };
+        builder = builder.target_kind(kind);
+        if let Some(min) = self.target.min_targets {
+            builder = builder.min_targets(min);
+        }
+        if let Some(max) = self.target.max_targets {
+            builder = builder.max_targets(max);
+        }
+        let invalidation = match self.target.invalidation {
+            RawTargetInvalidation::Cancel => crate::AbilityTargetInvalidation::Cancel,
+            RawTargetInvalidation::SkipInvalid => crate::AbilityTargetInvalidation::SkipInvalid,
+            RawTargetInvalidation::AllowEmpty => crate::AbilityTargetInvalidation::AllowEmpty,
+            RawTargetInvalidation::KeepPosition => crate::AbilityTargetInvalidation::KeepPosition,
+        };
+        builder = builder.target_invalidation(invalidation);
+        let required_tags = crate::TagQuery::from_tags(tags, &self.target.required_tags)
+            .map_err(|error| target_at.field("required_tags").error(error.to_string()))?;
+        let blocked_tags = crate::TagQuery::from_tags(tags, &self.target.blocked_tags)
+            .map_err(|error| target_at.field("blocked_tags").error(error.to_string()))?;
+        builder = builder
+            .require_target_tags(required_tags)
+            .block_target_tags(blocked_tags);
         builder = builder.target_policy(crate::AbilityTargetPolicy {
             required: self.target.required,
             allow_self: self.target.allow_self,
@@ -1097,6 +1162,7 @@ fn bind_raw_effect_binding(
         RawEffectTrigger::Recover => crate::AbilityEffectTrigger::Recover,
         RawEffectTrigger::End => crate::AbilityEffectTrigger::End,
         RawEffectTrigger::Stop => crate::AbilityEffectTrigger::Stop,
+        RawEffectTrigger::Interrupt => crate::AbilityEffectTrigger::Interrupt,
         RawEffectTrigger::Periodic => crate::AbilityEffectTrigger::Periodic,
     };
     let target = match raw.target {

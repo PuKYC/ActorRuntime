@@ -23,6 +23,7 @@ mod stacking;
 mod validation;
 
 pub use active::ActiveEffects;
+pub(crate) use application::retime_effect_expiry;
 pub use builder::{EffectDefinitionBuilder, EffectRegistryBuilder};
 pub use definition::{
     EffectDefinition, EffectModifier, EffectOwnership, EffectPermissions, EffectRequirements,

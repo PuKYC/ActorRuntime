@@ -71,6 +71,17 @@ fn matches_scope(
     }
 }
 
+/// Update an active effect's expiry deadline in place and reschedule its
+/// expiry entry while preserving the existing instance identity and period.
+pub(crate) fn retime_effect_expiry(
+    world: &mut World,
+    target: Entity,
+    instance_id: EffectInstanceId,
+    new_expire: Option<u64>,
+) -> bool {
+    refresh_expiry(world, target, instance_id, new_expire)
+}
+
 fn refresh_expiry(
     world: &mut World,
     target: Entity,

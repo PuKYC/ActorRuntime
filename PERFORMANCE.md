@@ -627,3 +627,36 @@ python3 scripts/perf_ci.py --candidate-dir "$bins" --output-dir "$bins/results"
 ~~~
 
 配对时额外传入 --baseline-dir 和 --baseline-manifest，指向同机编译的基线二进制目录及其演示图。仅检查流水线连通性时，可以用 --repetitions 1 --latency-samples 5 --allocation-samples 5 缩短运行；这些样本不适合判断尾延迟。
+
+## Gameplay Ability 专项基准（v2.5.8 / v2.5.9）
+
+专项基准位于 [examples/gameplay_perf.rs](examples/gameplay_perf.rs)，测量口径与 `effect_perf` 一致：使用全局计数分配器统计每 Tick 分配调用/字节与 live bytes 变化，使用 `Instant` 统计前 2 Tick 预热后的延迟；每 Tick 结束后显式调用已登记消息的 `Messages::update()`（与真实每帧驱动一致，避免消息缓冲无限增长干扰内存口径）。同一主机、同一 Release 构建、相同参数才可比较；当前结果来自 Linux aarch64 Cortex-A510/A710/X2 8 核容器，Rust 1.95.0，`--release --features ability-gameplay`。未做跨主机比较，也未以 Debug 数据作为性能结论。
+
+复现命令：
+
+```sh
+cargo run --locked --release --example gameplay_perf --features ability-gameplay -- 10000 5
+```
+
+优化后（v2.5.9）10,000 Actor / 5 采样结果：
+
+| 场景 | P50 | P95 | P99 | Max | 分配调用/Tick | 分配字节/Tick | Active | Pending | Stale | Live delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unused_actors | 29.8 µs | 34.3 µs | 34.3 µs | 34.3 µs | 1 | 80,000 B | 0 | 0 | 0 | +2,368 B |
+| idle_after_use | 24.2 µs | 28.1 µs | 28.1 µs | 28.1 µs | 1 | 80,000 B | 0 | 0 | 0 | 0 B |
+| cooldown_expiry | 28.2 µs | 55.2 µs | 55.2 µs | 55.2 µs | 1 | 80,000 B | 0 | 0 | 0 | 0 B |
+| instant_burst | 377.6 ms | 444.1 ms | 444.1 ms | 444.1 ms | 123,348 | 10,644,256 B | 0 | 0 | 0 | 0 B |
+| preparing_cancel | 24.1 µs | 26.0 µs | 46.8 µs | 4.16 ms | 1 | 80,000 B | 0 | 0 | 0 | 0 B |
+| continuous_channel | 49.1 ms | 58.3 ms | 84.7 ms | 118.4 ms | 86,674 | 8,810,111 B | 10,000 | 0 | 0 | -1.8 KB |
+| cooldown_refresh | 8.90 ms | 14.9 ms | 24.2 ms | 25.3 ms | 10,003 | 1,680,051 B | 0 | 0 | 0 | 0 B |
+| repeated_interrupt | 1.17 s | 1.19 s | 1.19 s | 1.19 s | 163,350 | 21,338,120 B | 0 | 0 | 0 | 0 B |
+| mixed_combat | 161.9 ms | 259.9 ms | 259.9 ms | 259.9 ms | 96,910 | 18,687,941 B | 6,031 | 0 | 0 | +23.7 MB（活动实例/效果保留） |
+| long_channel_100k（100,000 Tick） | 8.8 µs | 10.7 µs | 10.7 µs | 10.7 µs | 15 | 1,700 B | 1 | 0 | 0 | 0 B |
+
+关键观测与优化对照：
+
+- 10,000 个未使用技能角色没有 `GameplayAbilityState` 组件或额外实例存储（`unused_actors` active=0）；曾经使用技能后完全空闲的角色不再进入维护集合（`idle_after_use` active=0/pending=0），每 Tick 开销与未使用角色接近。
+- 冷却到期场景仅处理实际到期工作，全部冷却完成后查询/索引为空；失效截止项始终为 0。
+- 100,000 Tick 持续引导场景在修复 scratch 资源每 Tick 移除/重插后 `live_delta = 0 B`（同机 Release、100 Actor/5 采样优化前对照：`long_channel_100k` live delta 曾为 8,388,352 B；优化后同参数 0 B）。`continuous_channel` 的 active 数量稳定为 Actor 数，`bound_effects` 与待处理记录保持有界。
+- `mixed_combat` 是持续新增活动实例/效果/冷却的混合负载，live delta 来自结束时仍存在的活动状态而非空闲增长；待处理回执为 0。
+- 专项基准需在 Release 构建运行；`--features perf-effects`/`--features perf-sections` 只用于单独归因，未开启时不影响延迟口径。原有 Effect 基准在同一提交上未做完整配对 A/B 重跑，因此此处不宣称 Effect 回退数值；共享改动仅为 Effect scratch 资源从每 Tick `resource_scope` 改为资源内取/还缓冲及 `ActiveEffects` 丢弃清理事件，现有 Effect 回归测试全部通过。

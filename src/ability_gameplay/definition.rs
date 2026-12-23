@@ -2,6 +2,10 @@
 
 use crate::{AbilityId, AttributeId, EffectId, TagId, TagQuery};
 
+use super::targeting::{
+    AbilityTargetInvalidation, AbilityTargetKind, AbilityTargetValidator, AbilityTargeting,
+};
+
 /// When one resource cost is reserved and committed.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum CostTiming {
@@ -232,6 +236,8 @@ pub enum AbilityEffectTrigger {
     Recover,
     End,
     Stop,
+    /// Fires once when an active ability ends without normal completion.
+    Interrupt,
     Periodic,
 }
 
@@ -324,6 +330,7 @@ pub struct GameplayAbilityBuilder {
     periodic: Option<PeriodicAbility>,
     cooldowns: Vec<CooldownSpec>,
     target: AbilityTargetPolicy,
+    targeting: AbilityTargeting,
     effects: Vec<AbilityEffectBinding>,
 }
 
@@ -337,6 +344,7 @@ impl GameplayAbilityBuilder {
             periodic: None,
             cooldowns: Vec::new(),
             target: AbilityTargetPolicy::default(),
+            targeting: AbilityTargeting::default(),
             effects: Vec::new(),
         }
     }
@@ -492,21 +500,91 @@ impl GameplayAbilityBuilder {
 
     pub fn target_policy(mut self, policy: AbilityTargetPolicy) -> Self {
         self.target = policy;
+        self.targeting.required = policy.required;
+        self.targeting.allow_self = policy.allow_self;
+        self.targeting.require_alive = policy.require_alive;
         self
     }
 
     pub fn requires_target(mut self, required: bool) -> Self {
         self.target.required = required;
+        self.targeting.required = required;
         self
     }
 
     pub fn allow_self_target(mut self, allowed: bool) -> Self {
         self.target.allow_self = allowed;
+        self.targeting.allow_self = allowed;
         self
     }
 
     pub fn require_alive_target(mut self, required: bool) -> Self {
         self.target.require_alive = required;
+        self.targeting.require_alive = required;
+        self
+    }
+
+    /// Select the ability's target data class. Existing single-target calls
+    /// remain valid; the default kind is [`AbilityTargetKind::Entity`].
+    pub fn target_kind(mut self, kind: AbilityTargetKind) -> Self {
+        self.targeting.kind = kind;
+        if matches!(
+            kind,
+            AbilityTargetKind::Position | AbilityTargetKind::Direction
+        ) {
+            self.targeting.required = true;
+            self.target.required = true;
+        }
+        self
+    }
+
+    pub fn target_config(mut self, targeting: AbilityTargeting) -> Self {
+        self.target = AbilityTargetPolicy {
+            required: targeting.required,
+            allow_self: targeting.allow_self,
+            require_alive: targeting.require_alive,
+        };
+        self.targeting = targeting;
+        self
+    }
+
+    pub fn min_targets(mut self, min: usize) -> Self {
+        self.targeting.min_targets = min;
+        self
+    }
+
+    pub fn max_targets(mut self, max: usize) -> Self {
+        self.targeting.max_targets = Some(max);
+        self
+    }
+
+    pub fn target_invalidation(mut self, invalidation: AbilityTargetInvalidation) -> Self {
+        self.targeting.invalidation = invalidation;
+        self
+    }
+
+    /// Require an arbitrary ECS component on every entity target.
+    pub fn require_target_component<T: 'static>(mut self) -> Self {
+        let mut components = self.targeting.required_components.into_vec();
+        components.push(std::any::TypeId::of::<T>());
+        self.targeting.required_components = components.into_boxed_slice();
+        self
+    }
+
+    pub fn require_target_tags(mut self, query: TagQuery) -> Self {
+        self.targeting.required_tags = query;
+        self
+    }
+
+    pub fn block_target_tags(mut self, query: TagQuery) -> Self {
+        self.targeting.blocked_tags = query;
+        self
+    }
+
+    pub fn target_validator(mut self, validator: AbilityTargetValidator) -> Self {
+        let mut validators = self.targeting.validators.into_vec();
+        validators.push(validator);
+        self.targeting.validators = validators.into_boxed_slice();
         self
     }
 
@@ -535,6 +613,7 @@ impl GameplayAbilityBuilder {
             periodic: self.periodic,
             cooldowns: self.cooldowns,
             target: self.target,
+            targeting: self.targeting,
             effects: self.effects,
         }
     }
@@ -548,5 +627,6 @@ pub(crate) struct GameplayAbilityBuilderParts {
     pub periodic: Option<PeriodicAbility>,
     pub cooldowns: Vec<CooldownSpec>,
     pub target: AbilityTargetPolicy,
+    pub targeting: AbilityTargeting,
     pub effects: Vec<AbilityEffectBinding>,
 }

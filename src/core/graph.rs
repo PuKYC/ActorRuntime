@@ -277,6 +277,12 @@ impl ActorRuntime {
         self.abilities.supports_repeat(id)
     }
 
+    /// Whether starting or repeating `id` requires a gameplay activation grant.
+    #[cfg(feature = "ability-gameplay")]
+    pub(crate) fn ability_requires_gameplay_activation(&self, id: AbilityId) -> bool {
+        self.gameplay.contains(id)
+    }
+
     /// Resolve an ability name once at an API boundary into a public request.
     pub fn request_ability(&self, name: &str) -> Option<ActorEvent> {
         self.ability_id(name).map(ActorEvent::RequestAbility)
@@ -1041,6 +1047,7 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
             std::mem::take(&mut def.gameplay_abilities),
             &ability_names,
             abilities.len(),
+            &abilities,
             &def.attributes,
             &def.tags,
             &def.effects,

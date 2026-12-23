@@ -901,6 +901,12 @@ fn json_and_builder_gameplay_declarations_match() {
                 CooldownKind::Category(fixture.category()),
                 9,
             )
+            .target_kind(AbilityTargetKind::Entities)
+            .min_targets(1)
+            .max_targets(3)
+            .target_invalidation(AbilityTargetInvalidation::AllowEmpty)
+            .require_target_tags(TagQuery::new().with(ready))
+            .block_target_tags(TagQuery::new().with(fixture.blocked()))
             .target_policy(AbilityTargetPolicy {
                 required: true,
                 allow_self: false,
@@ -1010,7 +1016,17 @@ fn json_and_builder_gameplay_declarations_match() {
                 {"kind":"shared", "tag":"Cooldown.Shared", "ticks":7},
                 {"kind":"category", "tag":"Cooldown.Category", "ticks":9, "timing":"start"}
             ],
-            "target": {"required":true, "allow_self":false, "require_alive":false},
+            "target": {
+                "required":true,
+                "allow_self":false,
+                "require_alive":false,
+                "kind":"entities",
+                "min_targets":1,
+                "max_targets":3,
+                "invalidation":"allow_empty",
+                "required_tags":["State.Ready"],
+                "blocked_tags":["State.Blocked"]
+            },
             "effects": [
                 {"trigger":"start", "effect":"buff", "target":"caster"},
                 {"trigger":"end", "effect":"target_buff", "target":"target", "remove_on_end":false}
@@ -1049,6 +1065,23 @@ fn json_and_builder_gameplay_declarations_match() {
     assert_eq!(builder_def.periodic, json_def.periodic);
     assert_eq!(builder_def.cooldowns, json_def.cooldowns);
     assert_eq!(builder_def.target, json_def.target);
+    let builder_targeting = builder_registry.targeting(builder_ability).unwrap();
+    let json_targeting = json_registry.targeting(name).unwrap();
+    assert_eq!(builder_targeting.kind, json_targeting.kind);
+    assert_eq!(builder_targeting.required, json_targeting.required);
+    assert_eq!(builder_targeting.allow_self, json_targeting.allow_self);
+    assert_eq!(
+        builder_targeting.require_alive,
+        json_targeting.require_alive
+    );
+    assert_eq!(builder_targeting.min_targets, json_targeting.min_targets);
+    assert_eq!(builder_targeting.max_targets, json_targeting.max_targets);
+    assert_eq!(builder_targeting.invalidation, json_targeting.invalidation);
+    assert_eq!(
+        builder_targeting.required_tags,
+        json_targeting.required_tags
+    );
+    assert_eq!(builder_targeting.blocked_tags, json_targeting.blocked_tags);
     assert_eq!(builder_def.effects.len(), json_def.effects.len());
     for (builder, json) in builder_def.effects.iter().zip(json_def.effects.iter()) {
         assert_eq!(builder.trigger, json.trigger);
@@ -2855,4 +2888,1877 @@ fn five_existing_templates_remain_compatible_with_commit_consistency() {
             "{name} should release reservations"
         );
     }
+}
+
+#[test]
+fn raw_requests_cannot_bypass_validation_or_steal_activation_grants() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let ready = fixture.ready();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .require_all_tags(TagQuery::new().with(ready))
+            .cost(mana, 10.0)
+            .cooldown(5),
+        GameplayAbilityBuilder::new("toggle")
+            .cost(mana, 10.0)
+            .cooldown(3),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    let instant = h.ability("instant");
+
+    // Direct raw request without a gameplay grant is ignored and does not
+    // attach gameplay runtime state.
+    let raw_order = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: actor,
+        order: raw_order,
+        event: ActorEvent::RequestAbility(instant),
+    });
+    h.tick();
+    assert!(h.state(actor).is_none());
+    assert!(h.action(actor).is_none());
+    assert_eq!(h.attributes(actor).get(mana), 100.0);
+    assert!(h.effects(actor).is_none_or(ActiveEffects::is_empty));
+
+    // Even when requirements are satisfied, a raw request still needs the
+    // exact authoritative grant emitted by a validated GameplayAbilityRequest.
+    {
+        let mut tags = h.app.world_mut().get_mut::<TagSet>(actor).unwrap();
+        tags.grant(SourceToken(1), ready);
+    }
+    let raw_order = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: actor,
+        order: raw_order,
+        event: ActorEvent::RequestAbility(instant),
+    });
+    h.tick();
+    assert!(h.action(actor).is_none());
+    assert_eq!(h.attributes(actor).get(mana), 100.0);
+    assert!(h.effects(actor).is_none_or(ActiveEffects::is_empty));
+
+    // A raw request that sorts before a valid request cannot consume the valid
+    // grant; the exact ordered request starts normally.
+    let valid_order = ActorOrder {
+        producer: h.producer.id(),
+        sequence: 10,
+    };
+    let ability = h.ability("instant");
+    h.app.world_mut().write_message(GameplayAbilityRequest {
+        actor,
+        ability,
+        order: valid_order,
+        target: None,
+        expires_tick: None,
+    });
+    h.app.world_mut().write_message(ActorMessage {
+        target: actor,
+        order: ActorOrder {
+            producer: valid_order.producer,
+            sequence: valid_order.sequence - 5,
+        },
+        event: ActorEvent::RequestAbility(ability),
+    });
+    h.tick();
+    assert!(
+        h.kinds(actor)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Started { .. }))
+    );
+    assert_eq!(h.attributes(actor).get(mana), 90.0);
+    assert_eq!(h.effects(actor).unwrap().len(), 1);
+
+    // A raw message sharing the exact order rejects the whole group with
+    // DuplicateOrder and leaves no reservation, cost, cooldown, or effect.
+    let collision = h.spawn("actor");
+    {
+        let mut tags = h.app.world_mut().get_mut::<TagSet>(collision).unwrap();
+        tags.grant(SourceToken(1), ready);
+    }
+    let collision_order = h.producer.next_order();
+    h.app.world_mut().write_message(GameplayAbilityRequest {
+        actor: collision,
+        ability: instant,
+        order: collision_order,
+        target: None,
+        expires_tick: None,
+    });
+    h.app.world_mut().write_message(ActorMessage {
+        target: collision,
+        order: collision_order,
+        event: ActorEvent::RequestAbility(instant),
+    });
+    h.tick();
+    assert!(rejected(
+        &h.events,
+        collision,
+        AbilityFailureReason::DuplicateOrder
+    ));
+    assert!(h.action(collision).is_none());
+    assert_eq!(h.attributes(collision).get(mana), 100.0);
+    assert!(h.effects(collision).is_none_or(ActiveEffects::is_empty));
+    if let Some(state) = h.state(collision) {
+        assert!(state.is_idle());
+        assert_eq!(state.reserved(mana), 0.0);
+    }
+
+    // Direct raw repeat requests cannot stop an active toggle; only a
+    // validated control request with its own grant may do so.
+    let toggler = h.spawn("actor");
+    h.request(toggler, "toggle");
+    h.tick();
+    assert_eq!(h.action(toggler).unwrap().phase, AbilityPhase::Executing);
+    assert_eq!(h.attributes(toggler).get(mana), 90.0);
+    let toggle = h.ability("toggle");
+    let raw_order = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: toggler,
+        order: raw_order,
+        event: ActorEvent::RequestAbility(toggle),
+    });
+    h.tick();
+    assert_eq!(h.action(toggler).unwrap().phase, AbilityPhase::Executing);
+    assert_eq!(h.attributes(toggler).get(mana), 90.0);
+    h.request(toggler, "toggle");
+    h.tick();
+    assert_eq!(h.action(toggler).unwrap().phase, AbilityPhase::Recovering);
+    assert_eq!(h.attributes(toggler).get(mana), 90.0);
+}
+
+#[test]
+fn duplicate_orders_reject_the_whole_group_atomically_in_any_input_order() {
+    type Outcome = (Vec<(u64, AbilityId, GameplayAbilityEventKind)>, f32, usize);
+    fn run(order: [&str; 2]) -> Outcome {
+        let fixture = Fixture::new();
+        let mana = fixture.mana();
+        let runtime = fixture.runtime(vec![
+            GameplayAbilityBuilder::new("instant")
+                .cost(mana, 10.0)
+                .cooldown(3),
+            GameplayAbilityBuilder::new("alt")
+                .cost(mana, 10.0)
+                .cooldown(3),
+        ]);
+        let mut h = Harness::new(runtime);
+        let actor = h.spawn("actor");
+        let duplicate_order = h.producer.next_order();
+        // Keep producer sequence advancing so the valid actor request has a
+        // distinct order.
+        let valid_actor = h.spawn("actor");
+        for name in order {
+            let ability = h.ability(name);
+            h.app.world_mut().write_message(GameplayAbilityRequest {
+                actor,
+                ability,
+                order: duplicate_order,
+                target: None,
+                expires_tick: None,
+            });
+        }
+        h.request(valid_actor, "instant");
+        h.tick();
+        let rejected_count = h
+            .events
+            .iter()
+            .filter(|event| {
+                event.actor == actor
+                    && matches!(
+                        event.kind,
+                        GameplayAbilityEventKind::Rejected(AbilityFailureReason::DuplicateOrder)
+                    )
+            })
+            .count();
+        assert_eq!(rejected_count, 2);
+        assert!(
+            !h.kinds(actor)
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::Started { .. }))
+        );
+        assert_eq!(h.attributes(actor).get(mana), 100.0);
+        assert!(h.effects(actor).is_none_or(ActiveEffects::is_empty));
+        if let Some(state) = h.state(actor) {
+            assert!(state.is_idle());
+            assert_eq!(state.reserved(mana), 0.0);
+        }
+        assert!(
+            h.kinds(valid_actor)
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::Started { .. }))
+        );
+        let events = h
+            .events
+            .iter()
+            .filter(|event| event.actor == actor)
+            .map(|event| (event.actor.to_bits(), event.ability, event.kind.clone()))
+            .collect();
+        (events, h.attributes(valid_actor).get(mana), rejected_count)
+    }
+
+    let forward = run(["instant", "alt"]);
+    let reversed = run(["alt", "instant"]);
+    assert_eq!(forward.0, reversed.0);
+    assert_eq!(forward.1, 90.0);
+    assert_eq!(reversed.1, 90.0);
+    assert_eq!(forward.2, 2);
+}
+
+#[test]
+fn shared_stacking_remove_on_end_bindings_are_rejected_at_build_time() {
+    use actor_runtime::StackingPolicy;
+    let fixture = Fixture::new();
+    let attack = fixture.attack();
+    for stacking in [
+        StackingPolicy::Refresh,
+        StackingPolicy::Replace,
+        StackingPolicy::Stack {
+            max_stacks: 3,
+            refresh_duration: true,
+        },
+    ] {
+        let effects = EffectRegistry::builder(&fixture.attributes, &fixture.tags)
+            .effect(
+                EffectDefinitionBuilder::new("shared")
+                    .infinite()
+                    .stacking(stacking)
+                    .modifier(EffectModifier {
+                        attribute: attack,
+                        operation: ModifierOp::Add(1.0),
+                        priority: 0,
+                    }),
+            )
+            .build()
+            .unwrap();
+        let shared = effects.id("shared").unwrap();
+        let error = match fixture
+            .builder_with_effects(
+                effects.clone(),
+                vec![GameplayAbilityBuilder::new("channel").effect_binding(
+                    AbilityEffectBinding::new(
+                        AbilityEffectTrigger::Execute,
+                        shared,
+                        AbilityEffectTarget::Target,
+                    ),
+                )],
+            )
+            .build()
+        {
+            Ok(_) => panic!("shared remove_on_end binding should fail validation"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("Independent stacking"),
+            "unexpected build error: {error}"
+        );
+        fixture
+            .builder_with_effects(
+                effects,
+                vec![
+                    GameplayAbilityBuilder::new("channel").effect_binding(
+                        AbilityEffectBinding::new(
+                            AbilityEffectTrigger::Execute,
+                            shared,
+                            AbilityEffectTarget::Target,
+                        )
+                        .remove_on_end(false),
+                    ),
+                ],
+            )
+            .build()
+            .unwrap();
+    }
+}
+
+#[test]
+fn instant_and_rejected_effects_do_not_leave_binding_records() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("channel")
+            .periodic(1)
+            .periodic_effect(fixture.restore_mana(), AbilityEffectTarget::Caster),
+        GameplayAbilityBuilder::new("cast").effect_binding(AbilityEffectBinding::new(
+            AbilityEffectTrigger::Execute,
+            fixture.buff(),
+            AbilityEffectTarget::Target,
+        )),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.request(actor, "channel");
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Executing);
+    // The execute-triggered path has no bindings; each periodic instant
+    // result is unbound as soon as its receipt arrives.
+    for _ in 0..20 {
+        h.tick();
+        let state = h.state(actor).unwrap();
+        assert_eq!(state.active().unwrap().bound_effects.len(), 0);
+    }
+    let cancel = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: actor,
+        order: cancel,
+        event: ActorEvent::CancelAbility,
+    });
+    h.tick();
+    assert!(h.state(actor).unwrap().is_idle());
+
+    // A rejected lifecycle effect leaves no bound record or removal request.
+    let blocked = fixture.blocked();
+    let actor = h.spawn("actor");
+    let target = h.spawn("actor");
+    {
+        let mut tags = h.app.world_mut().get_mut::<TagSet>(target).unwrap();
+        tags.grant(SourceToken(1), blocked);
+    }
+    let effects = EffectRegistry::builder(&fixture.attributes, &fixture.tags)
+        .effect(
+            EffectDefinitionBuilder::new("immune")
+                .infinite()
+                .requirements(EffectRequirements {
+                    required_tags: TagQuery::new(),
+                    blocked_tags: TagQuery::new().with(blocked),
+                }),
+        )
+        .build()
+        .unwrap();
+    let immune = effects.id("immune").unwrap();
+    let runtime = fixture
+        .builder_with_effects(
+            effects,
+            vec![
+                GameplayAbilityBuilder::new("channel").effect_binding(AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    immune,
+                    AbilityEffectTarget::Target,
+                )),
+            ],
+        )
+        .build()
+        .unwrap();
+    let mut h = Harness::new(runtime);
+    let actor2 = h.spawn("actor");
+    let target2 = h.spawn("actor");
+    {
+        let mut tags = h.app.world_mut().get_mut::<TagSet>(target2).unwrap();
+        tags.grant(SourceToken(1), blocked);
+    }
+    let _ = (actor, target);
+    h.request_target(actor2, "channel", target2);
+    h.tick();
+    assert_eq!(h.action(actor2).unwrap().phase, AbilityPhase::Executing);
+    let state = h.state(actor2).unwrap();
+    assert_eq!(state.active().unwrap().bound_effects.len(), 0);
+    assert_eq!(h.effects(target2).map_or(0, ActiveEffects::len), 0);
+    // Ending the ability does not emit a stale removal for the rejected effect.
+    h.take_events();
+    let cancel = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: actor2,
+        order: cancel,
+        event: ActorEvent::CancelAbility,
+    });
+    h.tick();
+    assert!(h.state(actor2).unwrap().is_idle());
+    let requests = h
+        .app
+        .world_mut()
+        .resource_mut::<Messages<EffectRequest>>()
+        .drain()
+        .collect::<Vec<_>>();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !matches!(request.command, EffectCommand::Remove { .. }))
+    );
+}
+
+#[test]
+fn effect_lifecycle_changes_release_bindings_without_touching_new_instances() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime(vec![GameplayAbilityBuilder::new("channel").effect_binding(
+        AbilityEffectBinding::new(
+            AbilityEffectTrigger::Execute,
+            fixture.target_buff(),
+            AbilityEffectTarget::Target,
+        ),
+    )]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let target = h.spawn("actor");
+    h.request_target(caster, "channel", target);
+    h.tick();
+    assert_eq!(h.attributes(target).get(fixture.attack()), 12.0);
+    let old_instance = h
+        .state(caster)
+        .unwrap()
+        .active()
+        .unwrap()
+        .bound_effects
+        .first()
+        .unwrap()
+        .instance
+        .unwrap();
+
+    // External removal releases the owning binding immediately.
+    let remove_order = h.producer.next_order();
+    h.app.world_mut().write_message(EffectRequest {
+        target,
+        order: remove_order,
+        command: EffectCommand::Remove {
+            instance: old_instance,
+        },
+    });
+    h.tick();
+    assert_eq!(
+        h.state(caster)
+            .unwrap()
+            .active()
+            .unwrap()
+            .bound_effects
+            .len(),
+        0
+    );
+    assert_eq!(h.attributes(target).get(fixture.attack()), 10.0);
+
+    // A new instance of the same definition is independent of the old cast.
+    let apply_order = h.producer.next_order();
+    h.app.world_mut().write_message(EffectRequest {
+        target,
+        order: apply_order,
+        command: EffectCommand::Apply {
+            effect: fixture.target_buff(),
+            instigator: None,
+        },
+    });
+    h.tick();
+    let new_instance = h
+        .effects(target)
+        .unwrap()
+        .iter()
+        .find(|effect| effect.definition == fixture.target_buff())
+        .unwrap()
+        .instance;
+    assert_ne!(new_instance, old_instance);
+    let cancel = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: caster,
+        order: cancel,
+        event: ActorEvent::CancelAbility,
+    });
+    h.tick();
+    h.tick();
+    assert!(h.state(caster).unwrap().is_idle());
+    assert_eq!(
+        h.effects(target)
+            .unwrap()
+            .iter()
+            .find(|effect| effect.definition == fixture.target_buff())
+            .map(|effect| effect.instance),
+        Some(new_instance)
+    );
+    assert_eq!(h.attributes(target).get(fixture.attack()), 12.0);
+}
+
+#[test]
+fn long_periodic_effects_keep_binding_records_bounded() {
+    let fixture = Fixture::new();
+    let attack = fixture.attack();
+    let mana = fixture.mana();
+    let effects = EffectRegistry::builder(&fixture.attributes, &fixture.tags)
+        .effect(
+            EffectDefinitionBuilder::new("restore_mana")
+                .instant()
+                .execution(EffectExecution::Restore {
+                    attribute: mana,
+                    amount: 5.0,
+                }),
+        )
+        .effect(
+            EffectDefinitionBuilder::new("short_buff")
+                .ticks(2)
+                .modifier(EffectModifier {
+                    attribute: attack,
+                    operation: ModifierOp::Add(1.0),
+                    priority: 0,
+                }),
+        )
+        .build()
+        .unwrap();
+    let restore = effects.id("restore_mana").unwrap();
+    let short = effects.id("short_buff").unwrap();
+    let runtime = fixture
+        .builder_with_effects(
+            effects,
+            vec![
+                GameplayAbilityBuilder::new("channel")
+                    .periodic(1)
+                    .periodic_effect(restore, AbilityEffectTarget::Caster)
+                    .periodic_binding(AbilityEffectBinding::new(
+                        AbilityEffectTrigger::Periodic,
+                        short,
+                        AbilityEffectTarget::Caster,
+                    )),
+            ],
+        )
+        .build()
+        .unwrap();
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.request(actor, "channel");
+    h.tick();
+    let mut max_bound = 0;
+    for _ in 0..100 {
+        h.tick();
+        let state = h.state(actor).unwrap();
+        let bound = state
+            .active()
+            .map_or(0, |active| active.bound_effects.len());
+        max_bound = max_bound.max(bound);
+        assert!(bound <= 4, "binding records grew to {bound}");
+    }
+    assert!(max_bound >= 1);
+    let cancel = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: actor,
+        order: cancel,
+        event: ActorEvent::CancelAbility,
+    });
+    for _ in 0..6 {
+        h.tick();
+        if h.action(actor).is_none() {
+            break;
+        }
+    }
+    // A periodic request that raced with the stop tick is removed as soon as
+    // its receipt arrives on the following tick.
+    h.tick();
+    h.tick();
+    // Periodic effects still live at the end are removed; expired ones were
+    // already unbound.
+    assert_eq!(h.effects(actor).map_or(0, ActiveEffects::len), 0);
+    assert!(h.state(actor).unwrap().is_idle());
+}
+
+#[derive(Component)]
+struct TargetMarker;
+
+#[derive(Component)]
+struct ApprovedTarget;
+
+fn approved_target_validator(world: &World, _caster: Entity, target: Entity) -> bool {
+    world.get::<ApprovedTarget>(target).is_some()
+}
+
+fn send_targets(
+    h: &mut Harness,
+    actor: Entity,
+    ability: &str,
+    targets: AbilityTargets,
+) -> ActorOrder {
+    let ability = h.ability(ability);
+    let order = h.producer.next_order();
+    h.app
+        .world_mut()
+        .write_message(GameplayAbilityTargetRequest {
+            actor,
+            ability,
+            order,
+            targets,
+            expires_tick: None,
+        });
+    order
+}
+
+#[test]
+fn multi_target_requests_are_deterministic_deduplicated_and_pay_once() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .target_kind(AbilityTargetKind::Entities)
+            .requires_target(true)
+            .max_targets(2)
+            .cost(mana, 10.0)
+            .cooldown(4)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let target_a = h.spawn("actor");
+    let target_b = h.spawn("actor");
+    let target_c = h.spawn("actor");
+
+    // Duplicate and out-of-order targets are deduplicated and sorted by
+    // Entity bits before filtering/truncation, and only the first max_targets
+    // valid targets receive effects.
+    let mut expected = [target_a, target_b, target_c];
+    expected.sort_by_key(|entity| entity.to_bits());
+    send_targets(
+        &mut h,
+        caster,
+        "instant",
+        AbilityTargets::entities([target_c, target_a, target_c, target_b, target_a]),
+    );
+    h.tick();
+
+    assert_eq!(h.attributes(caster).get(mana), 90.0, "resource paid once");
+    let cooldown_effects = h
+        .effects(caster)
+        .map_or(0, |effects| effects.iter().count());
+    assert_eq!(cooldown_effects, 1, "cooldown started once");
+    let triggered = h
+        .kinds(caster)
+        .into_iter()
+        .filter_map(|kind| match kind {
+            GameplayAbilityEventKind::EffectTriggered { target, .. } => Some(target),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(triggered, expected[..2].to_vec());
+    for target in &expected[..2] {
+        assert_eq!(h.attributes(*target).get(fixture.attack()), 12.0);
+    }
+    assert_eq!(h.attributes(expected[2]).get(fixture.attack()), 10.0);
+}
+
+#[test]
+fn target_invalidation_policies_filter_cancel_or_allow_empty() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+
+    // SkipInvalid drops dead targets deterministically and still pays once.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .target_kind(AbilityTargetKind::Entities)
+            .requires_target(true)
+            .target_invalidation(AbilityTargetInvalidation::SkipInvalid)
+            .cost(mana, 10.0)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let alive = h.spawn("actor");
+    let dead = h.spawn("actor");
+    let death = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: dead,
+        order: death,
+        event: ActorEvent::Die,
+    });
+    h.tick();
+    send_targets(
+        &mut h,
+        caster,
+        "instant",
+        AbilityTargets::entities([dead, alive]),
+    );
+    h.tick();
+    assert_eq!(h.attributes(caster).get(mana), 90.0);
+    assert_eq!(h.attributes(alive).get(fixture.attack()), 12.0);
+    assert_eq!(h.attributes(dead).get(fixture.attack()), 10.0);
+    assert!(
+        h.kinds(caster)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+
+    // AllowEmpty lets a required multi-target ability execute with zero valid
+    // targets without applying target effects.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .target_kind(AbilityTargetKind::Entities)
+            .requires_target(true)
+            .target_invalidation(AbilityTargetInvalidation::AllowEmpty)
+            .cost(mana, 10.0)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let dead = h.spawn("actor");
+    let death = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: dead,
+        order: death,
+        event: ActorEvent::Die,
+    });
+    h.tick();
+    send_targets(&mut h, caster, "instant", AbilityTargets::entities([dead]));
+    h.tick();
+    assert_eq!(h.attributes(caster).get(mana), 90.0);
+    assert_eq!(h.attributes(dead).get(fixture.attack()), 10.0);
+    assert!(
+        h.kinds(caster)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+
+    // Cancel rejects a request with a dead target before reserving anything.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .target_kind(AbilityTargetKind::Entities)
+            .requires_target(true)
+            .cost(mana, 10.0),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let dead = h.spawn("actor");
+    let death = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: dead,
+        order: death,
+        event: ActorEvent::Die,
+    });
+    h.tick();
+    h.take_events();
+    send_targets(&mut h, caster, "instant", AbilityTargets::entities([dead]));
+    h.tick();
+    assert!(rejected(
+        &h.events,
+        caster,
+        AbilityFailureReason::TargetExpired
+    ));
+    assert_eq!(h.attributes(caster).get(mana), 100.0);
+    assert!(h.state(caster).is_none_or(GameplayAbilityState::is_idle));
+}
+
+#[test]
+fn target_revalidation_during_preparation_and_reuse_safety() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .target_kind(AbilityTargetKind::Entities)
+            .requires_target(true)
+            .target_invalidation(AbilityTargetInvalidation::SkipInvalid)
+            .cost(mana, 10.0)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let lost = h.spawn("actor");
+    let survivor = h.spawn("actor");
+    send_targets(
+        &mut h,
+        caster,
+        "cast",
+        AbilityTargets::entities([lost, survivor]),
+    );
+    h.tick();
+    assert_eq!(h.action(caster).unwrap().phase, AbilityPhase::Preparing);
+    h.app.world_mut().entity_mut(lost).despawn();
+    // Spawn a new entity that could occupy a recycled index; generational
+    // entity identity must keep the old target separate.
+    let replacement = h.spawn("actor");
+    for _ in 0..8 {
+        if h.action(caster).is_none() {
+            break;
+        }
+        h.tick();
+    }
+    assert_eq!(h.attributes(caster).get(mana), 90.0);
+    assert_eq!(h.attributes(survivor).get(fixture.attack()), 12.0);
+    assert_eq!(h.attributes(replacement).get(fixture.attack()), 10.0);
+    assert!(
+        !h.kinds(caster)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Interrupted { .. }))
+    );
+
+    // Cancel policy interrupts execution when a target is lost during cast
+    // preparation and commits no Execute cost.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .target_kind(AbilityTargetKind::Entities)
+            .requires_target(true)
+            .cost(mana, 10.0)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let lost = h.spawn("actor");
+    send_targets(&mut h, caster, "cast", AbilityTargets::entities([lost]));
+    h.tick();
+    h.app.world_mut().entity_mut(lost).despawn();
+    for _ in 0..8 {
+        if h.action(caster).is_none() {
+            break;
+        }
+        h.tick();
+    }
+    assert_eq!(h.attributes(caster).get(mana), 100.0);
+    assert!(h.kinds(caster).iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::TargetLost,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn self_position_and_direction_targets_support_filters_and_validation() {
+    let fixture = Fixture::new();
+
+    // SelfTarget preserves the single-target convenience path.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .target_kind(AbilityTargetKind::SelfTarget)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    h.request(caster, "instant");
+    h.tick();
+    assert_eq!(h.attributes(caster).get(fixture.attack()), 15.0);
+
+    // Position data is stored on the active instance; non-finite values are
+    // rejected deterministically.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("channel")
+            .target_kind(AbilityTargetKind::Position)
+            .target_invalidation(AbilityTargetInvalidation::AllowEmpty)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    send_targets(
+        &mut h,
+        caster,
+        "channel",
+        AbilityTargets::position([1.0, 2.5, -3.0]),
+    );
+    h.tick();
+    assert_eq!(h.action(caster).unwrap().phase, AbilityPhase::Executing);
+    let active = h.state(caster).unwrap().active().unwrap();
+    assert_eq!(active.position, Some([1.0, 2.5, -3.0]));
+    assert!(active.targets.is_empty());
+
+    let bad = h.spawn("actor");
+    send_targets(
+        &mut h,
+        bad,
+        "channel",
+        AbilityTargets::position([f32::NAN, 0.0, 0.0]),
+    );
+    h.tick();
+    assert!(rejected(
+        &h.events,
+        bad,
+        AbilityFailureReason::InvalidTarget
+    ));
+
+    // Direction requires a finite non-zero vector.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("channel").target_kind(AbilityTargetKind::Direction),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    send_targets(
+        &mut h,
+        caster,
+        "channel",
+        AbilityTargets::direction([0.0, 1.0, 0.0]),
+    );
+    h.tick();
+    assert_eq!(
+        h.state(caster).unwrap().active().unwrap().direction,
+        Some([0.0, 1.0, 0.0])
+    );
+    let zero = h.spawn("actor");
+    send_targets(
+        &mut h,
+        zero,
+        "channel",
+        AbilityTargets::direction([0.0, 0.0, 0.0]),
+    );
+    h.tick();
+    assert!(rejected(
+        &h.events,
+        zero,
+        AbilityFailureReason::InvalidTarget
+    ));
+
+    // Components, target tags, and custom validators compose deterministically.
+    let fixture = Fixture::new();
+    let ready = fixture.ready();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .target_kind(AbilityTargetKind::Entities)
+            .target_invalidation(AbilityTargetInvalidation::SkipInvalid)
+            .require_target_component::<TargetMarker>()
+            .require_target_tags(TagQuery::new().with(ready))
+            .target_validator(approved_target_validator)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let valid = h.spawn("actor");
+    let missing_component = h.spawn("actor");
+    let missing_validator = h.spawn("actor");
+    h.app.world_mut().entity_mut(valid).insert(TargetMarker);
+    h.app.world_mut().entity_mut(valid).insert(ApprovedTarget);
+    h.app
+        .world_mut()
+        .entity_mut(missing_validator)
+        .insert(TargetMarker);
+    h.app
+        .world_mut()
+        .entity_mut(missing_component)
+        .insert(ApprovedTarget);
+    for entity in [valid, missing_component, missing_validator] {
+        let mut tags = h.app.world_mut().get_mut::<TagSet>(entity).unwrap();
+        tags.grant(SourceToken(1), ready);
+    }
+    send_targets(
+        &mut h,
+        caster,
+        "instant",
+        AbilityTargets::entities([missing_component, valid, missing_validator]),
+    );
+    h.tick();
+    assert_eq!(h.attributes(valid).get(fixture.attack()), 12.0);
+    assert_eq!(h.attributes(missing_component).get(fixture.attack()), 10.0);
+    assert_eq!(h.attributes(missing_validator).get(fixture.attack()), 10.0);
+}
+
+#[test]
+fn invalid_targeting_combinations_are_rejected_at_build_time() {
+    let fixture = Fixture::new();
+    let cases = vec![
+        (
+            GameplayAbilityBuilder::new("instant")
+                .target_kind(AbilityTargetKind::SelfTarget)
+                .target_invalidation(AbilityTargetInvalidation::SkipInvalid),
+            "SelfTarget only supports",
+        ),
+        (
+            GameplayAbilityBuilder::new("instant")
+                .target_kind(AbilityTargetKind::Entity)
+                .max_targets(2),
+            "at most one target",
+        ),
+        (
+            GameplayAbilityBuilder::new("instant")
+                .target_kind(AbilityTargetKind::Entities)
+                .min_targets(3)
+                .max_targets(2),
+            "max_targets must be greater",
+        ),
+        (
+            GameplayAbilityBuilder::new("instant")
+                .target_kind(AbilityTargetKind::Position)
+                .min_targets(1),
+            "Position target kind does not use entity",
+        ),
+        (
+            GameplayAbilityBuilder::new("instant")
+                .target_kind(AbilityTargetKind::Direction)
+                .target_invalidation(AbilityTargetInvalidation::KeepPosition),
+            "Direction target kind supports",
+        ),
+        (
+            GameplayAbilityBuilder::new("instant")
+                .target_kind(AbilityTargetKind::Entity)
+                .target_invalidation(AbilityTargetInvalidation::KeepPosition),
+            "KeepPosition is only valid",
+        ),
+    ];
+    for (builder, expected) in cases {
+        let error = match fixture.builder(vec![builder]).build() {
+            Ok(_) => panic!("expected build failure for {expected:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains(expected),
+            "expected {expected:?} in {error:?}"
+        );
+    }
+}
+
+#[test]
+fn ability_queries_are_read_only_and_match_actual_runtime_state() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .cost(mana, 10.0)
+            .cooldown(5),
+        GameplayAbilityBuilder::new("channel")
+            .cost(mana, 10.0)
+            .effect_binding(AbilityEffectBinding::new(
+                AbilityEffectTrigger::Execute,
+                fixture.buff(),
+                AbilityEffectTarget::Caster,
+            )),
+        GameplayAbilityBuilder::new("charge").cost(mana, 10.0),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    let instant = h.ability("instant");
+    let channel = h.ability("channel");
+    let charge = h.ability("charge");
+
+    // Before casting: availability succeeds, resources are projected without
+    // reserving anything, and no cooldown is active.
+    {
+        let world = h.app.world();
+        let query = GameplayAbilityQuery::new(world);
+        assert_eq!(query.can_cast(actor, instant, None), Ok(()));
+        let resources = query.resources(actor, instant);
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].attribute, mana);
+        assert_eq!(resources[0].expected_cost, 10.0);
+        assert_eq!(resources[0].current, 100.0);
+        assert_eq!(resources[0].reserved, 0.0);
+        assert_eq!(resources[0].available, 100.0);
+        assert!(resources[0].sufficient);
+        let cooldown = query.cooldowns().status(actor, instant);
+        assert!(!cooldown.on_cooldown);
+        assert_eq!(cooldown.completion_ratio, 1.0);
+        assert_eq!(
+            query.cooldowns().earliest_usable_tick(actor, instant),
+            world.resource::<ActorEffects>().tick()
+        );
+    }
+    assert!(
+        h.state(actor).is_none(),
+        "queries must not lazily attach gameplay state"
+    );
+
+    let order = h.request(actor, "instant");
+    assert!(order.sequence == 0);
+    h.tick();
+    let tick = h.app.world().resource::<ActorEffects>().tick();
+    {
+        let world = h.app.world();
+        let query = GameplayAbilityQuery::new(world);
+        assert_eq!(
+            query.can_cast(actor, instant, None),
+            Err(AbilityFailureReason::OnCooldown(CooldownKind::Independent))
+        );
+        let cooldown = query.cooldowns();
+        assert_eq!(cooldown.independent_remaining(actor, instant), 5);
+        assert_eq!(
+            cooldown.remaining_for_key(actor, ResolvedCooldownKey::Ability(instant)),
+            5
+        );
+        let status = cooldown.status(actor, instant);
+        assert!(status.on_cooldown);
+        assert_eq!(status.independent_remaining, 5);
+        assert_eq!(status.total_remaining, 5);
+        assert_eq!(status.total_ticks, 5);
+        assert_eq!(status.completion_ratio, 0.0);
+        assert_eq!(status.earliest_usable_tick, tick + 5);
+        let resources = query.resources(actor, instant);
+        assert_eq!(resources[0].current, 90.0);
+        assert_eq!(resources[0].reserved, 0.0);
+        assert!(resources[0].sufficient);
+        assert!(query.active_abilities(actor).is_empty());
+    }
+
+    // Active status exposes phase, elapsed time, charge progress, targets and
+    // bound effect instances without mutating anything.
+    let channel_actor = h.spawn("actor");
+    h.request(channel_actor, "channel");
+    h.tick();
+    let first_tick = h.app.world().resource::<ActorEffects>().tick();
+    for _ in 0..2 {
+        h.tick();
+    }
+    {
+        let world = h.app.world();
+        let query = GameplayAbilityQuery::new(world);
+        let status = query.status(channel_actor, channel).unwrap();
+        assert_eq!(status.phase, AbilityPhase::Executing);
+        assert_eq!(status.started_tick, first_tick);
+        assert_eq!(status.elapsed_ticks, 2);
+        assert!(status.executed_tick.is_some());
+        assert_eq!(
+            status.action,
+            query.active_for(channel_actor, channel).unwrap().action
+        );
+        assert_eq!(query.active_abilities(channel_actor).len(), 1);
+        let bound = query.bound_effect_instances(channel_actor, channel);
+        assert_eq!(bound.len(), 1);
+        assert_eq!(status.bound_effects.len(), 1);
+        assert_eq!(query.resources(channel_actor, channel)[0].available, 90.0);
+    }
+    let events_before = h.events.len();
+    {
+        let world = h.app.world();
+        let query = GameplayAbilityQuery::new(world);
+        let _ = query.can_cast(channel_actor, charge, None);
+        let _ = query.resources(channel_actor, charge);
+        let _ = query.status(channel_actor, channel);
+    }
+    assert_eq!(
+        h.events.len(),
+        events_before,
+        "read-only queries must not emit gameplay events"
+    );
+
+    let charger = h.spawn("actor");
+    h.request(charger, "charge");
+    h.tick();
+    h.tick();
+    {
+        let world = h.app.world();
+        let query = GameplayAbilityQuery::new(world);
+        let status = query.status(charger, charge).unwrap();
+        assert_eq!(status.phase, AbilityPhase::Preparing);
+        assert_eq!(status.charged_ticks, Some(1));
+        assert_eq!(status.elapsed_ticks, 1);
+        assert_eq!(query.resources(charger, charge)[0].reserved, 10.0);
+    }
+}
+
+#[test]
+fn cooldown_queries_and_deterministic_controls_cover_all_types() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let shared = fixture.shared();
+    let category = fixture.category();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .cost(mana, 10.0)
+            .cooldown(10)
+            .shared_cooldown(shared, 8)
+            .category_cooldown(category, 12)
+            .global_cooldown(30),
+        GameplayAbilityBuilder::new("alt").shared_cooldown(shared, 8),
+        GameplayAbilityBuilder::new("cast").category_cooldown(category, 12),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    let instant = h.ability("instant");
+    let alt = h.ability("alt");
+    let cast = h.ability("cast");
+
+    h.request(actor, "instant");
+    h.tick();
+    {
+        let world = h.app.world();
+        let cooldown = GameplayAbilityQuery::new(world).cooldowns();
+        assert_eq!(cooldown.independent_remaining(actor, instant), 10);
+        assert_eq!(cooldown.shared_remaining(actor, shared), 8);
+        assert_eq!(cooldown.category_remaining(actor, category), 12);
+        assert_eq!(cooldown.global_remaining(actor), 30);
+        assert!(cooldown.is_on_cooldown(actor, alt));
+        assert!(cooldown.is_on_cooldown(actor, cast));
+        let status = cooldown.status(actor, instant);
+        assert_eq!(status.independent_remaining, 10);
+        assert_eq!(status.shared_remaining, 8);
+        assert_eq!(status.category_remaining, 12);
+        assert_eq!(status.global_remaining, 30);
+        assert_eq!(status.total_remaining, 30);
+        assert_eq!(
+            status.earliest_usable_tick,
+            world.resource::<ActorEffects>().tick() + 30
+        );
+        let entries = cooldown.entries(actor, instant);
+        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().all(|entry| entry.remaining_ticks > 0));
+    }
+
+    let command = |h: &mut Harness, command: CooldownCommand| {
+        let order = h.producer.next_order();
+        h.app.world_mut().write_message(GameplayCooldownRequest {
+            actor,
+            order,
+            command,
+        });
+    };
+
+    // Shorten the independent cooldown.
+    command(
+        &mut h,
+        CooldownCommand::AdjustRemaining {
+            target: CooldownTarget::Ability(instant),
+            delta: -4,
+        },
+    );
+    h.tick();
+    {
+        let world = h.app.world();
+        let cooldown = GameplayAbilityQuery::new(world).cooldowns();
+        // One tick elapsed (remaining 9) then -4 => 5 remaining.
+        assert_eq!(cooldown.independent_remaining(actor, instant), 5);
+    }
+    // Set a new remaining duration and then extend it.
+    command(
+        &mut h,
+        CooldownCommand::SetRemaining {
+            target: CooldownTarget::Ability(instant),
+            ticks: 20,
+        },
+    );
+    h.tick();
+    command(
+        &mut h,
+        CooldownCommand::AdjustRemaining {
+            target: CooldownTarget::Ability(instant),
+            delta: 5,
+        },
+    );
+    h.tick();
+    {
+        let world = h.app.world();
+        let cooldown = GameplayAbilityQuery::new(world).cooldowns();
+        // 20 set, then one tick passes before +5 => 24 remaining.
+        assert_eq!(cooldown.independent_remaining(actor, instant), 24);
+    }
+    // Reset shared group removes the shared cooldown for every ability, while
+    // category/global/independent entries remain.
+    command(
+        &mut h,
+        CooldownCommand::Reset {
+            target: CooldownTarget::Shared(shared),
+        },
+    );
+    h.tick();
+    {
+        let world = h.app.world();
+        let cooldown = GameplayAbilityQuery::new(world).cooldowns();
+        assert_eq!(cooldown.shared_remaining(actor, shared), 0);
+        assert!(cooldown.category_remaining(actor, category) > 0);
+        assert!(cooldown.global_remaining(actor) > 0);
+        assert!(cooldown.independent_remaining(actor, instant) > 0);
+    }
+    // Batch category modification affects every category cooldown key.
+    command(
+        &mut h,
+        CooldownCommand::SetRemaining {
+            target: CooldownTarget::Category(category),
+            ticks: 2,
+        },
+    );
+    h.tick();
+    command(
+        &mut h,
+        CooldownCommand::Reset {
+            target: CooldownTarget::Category(category),
+        },
+    );
+    h.tick();
+    command(
+        &mut h,
+        CooldownCommand::Reset {
+            target: CooldownTarget::Global,
+        },
+    );
+    h.tick();
+    command(
+        &mut h,
+        CooldownCommand::Reset {
+            target: CooldownTarget::Ability(instant),
+        },
+    );
+    h.tick();
+    {
+        let world = h.app.world();
+        let cooldown = GameplayAbilityQuery::new(world).cooldowns();
+        assert_eq!(cooldown.category_remaining(actor, category), 0);
+        assert_eq!(cooldown.global_remaining(actor), 0);
+        assert_eq!(cooldown.independent_remaining(actor, instant), 0);
+        assert!(!cooldown.is_on_cooldown(actor, instant));
+    }
+    h.request(actor, "instant");
+    h.tick();
+    assert!(
+        h.kinds(actor)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Started { .. }))
+    );
+    assert!(
+        h.kinds(actor)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownChanged { .. }))
+    );
+    assert!(
+        h.kinds(actor)
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+}
+
+#[test]
+fn randomized_gameplay_operations_preserve_runtime_invariants() {
+    let seed: u64 = 0x5eed_1234_abcd_0001;
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let health = fixture.health();
+    let ready = fixture.ready();
+    let shared = fixture.shared();
+    let category = fixture.category();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .cost(mana, 5.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 6)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+        GameplayAbilityBuilder::new("cast")
+            .require_all_tags(TagQuery::new().with(ready))
+            .cost_at(CostTiming::Start, mana, 3.0)
+            .cost_at(CostTiming::Execute, mana, 4.0)
+            .cooldown_at(CooldownStartTiming::Start, CooldownKind::Shared(shared), 5)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(false),
+            ),
+        GameplayAbilityBuilder::new("charge")
+            .cost(mana, 6.0)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Interrupt,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(false),
+            ),
+        GameplayAbilityBuilder::new("channel")
+            .cost_at(CostTiming::Periodic, mana, 1.0)
+            .periodic(1)
+            .cooldown_at(
+                CooldownStartTiming::Execute,
+                CooldownKind::Category(category),
+                4,
+            )
+            .periodic_effect(fixture.restore_mana(), AbilityEffectTarget::Caster),
+        GameplayAbilityBuilder::new("toggle")
+            .cost(mana, 2.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Global, 3)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Start,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(true),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let mut actors = (0..6).map(|_| h.spawn("actor")).collect::<Vec<_>>();
+    let abilities = ["instant", "cast", "charge", "channel", "toggle"];
+    let instant_ability = h.ability("instant");
+    let mut state = seed;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+
+    for step in 0..80u64 {
+        let actor = actors[(next() as usize) % actors.len()];
+        let target = actors[(next() as usize) % actors.len()];
+        match next() % 12 {
+            0..=3 => {
+                let name = abilities[(next() as usize) % abilities.len()];
+                let ability = h.ability(name);
+                let order = h.producer.next_order();
+                if next().is_multiple_of(2) {
+                    h.request_target(actor, name, target);
+                } else {
+                    h.app.world_mut().write_message(GameplayAbilityRequest {
+                        actor,
+                        ability,
+                        order,
+                        target: None,
+                        expires_tick: None,
+                    });
+                }
+            }
+            4 => {
+                let order = h.producer.next_order();
+                h.app.world_mut().write_message(ActorMessage {
+                    target: actor,
+                    order,
+                    event: ActorEvent::CancelAbility,
+                });
+            }
+            5 => {
+                let order = h.producer.next_order();
+                h.app.world_mut().write_message(GameplayCooldownRequest {
+                    actor,
+                    order,
+                    command: CooldownCommand::Reset {
+                        target: CooldownTarget::Category(category),
+                    },
+                });
+            }
+            6 => {
+                let order = h.producer.next_order();
+                h.app.world_mut().write_message(GameplayCooldownRequest {
+                    actor,
+                    order,
+                    command: CooldownCommand::AdjustRemaining {
+                        target: CooldownTarget::Ability(instant_ability),
+                        delta: if next().is_multiple_of(2) { -2 } else { 3 },
+                    },
+                });
+            }
+            7 => {
+                if let Some(mut attrs) = h.app.world_mut().get_mut::<AttributeSet>(actor) {
+                    let value = (next() % 50) as f32 + 30.0;
+                    attrs.set_base(mana, value).unwrap();
+                    attrs.recalculate();
+                }
+            }
+            8 => {
+                let mut tags = h.app.world_mut().get_mut::<TagSet>(actor).unwrap();
+                tags.grant(SourceToken(1), ready);
+            }
+            9 => {
+                let mut tags = h.app.world_mut().get_mut::<TagSet>(actor).unwrap();
+                tags.remove_source(SourceToken(1));
+            }
+            10 => {
+                let order = h.producer.next_order();
+                h.app.world_mut().write_message(EffectRequest {
+                    target,
+                    order,
+                    command: EffectCommand::Apply {
+                        effect: fixture.target_buff(),
+                        instigator: Some(actor),
+                    },
+                });
+            }
+            _ => {
+                let fresh = h.spawn("actor");
+                let slot = (next() as usize) % actors.len();
+                actors[slot] = fresh;
+            }
+        }
+        h.tick();
+        h.take_events();
+        for &current in &actors {
+            let Some(state) = h.state(current) else {
+                continue;
+            };
+            // Unique action identities and phase/target consistency.
+            let mut seen = std::collections::HashSet::new();
+            for active in state.active_abilities() {
+                assert!(
+                    seen.insert(active.action),
+                    "seed={seed} step={step}: duplicate active action"
+                );
+                let intent = h.action(current);
+                assert_eq!(
+                    intent.map(|intent| intent.instance),
+                    Some(active.action),
+                    "seed={seed} step={step}: active runtime out of sync with state machine"
+                );
+                assert_eq!(intent.map(|intent| intent.ability), Some(active.ability));
+                if state.is_idle() {
+                    assert_eq!(state.reserved(mana), 0.0);
+                    assert_eq!(state.reserved(health), 0.0);
+                    for attr in [mana, health] {
+                        assert_eq!(active.reserved(attr), 0.0);
+                    }
+                }
+                for bound in active.bound_effects.iter() {
+                    if let Some(instance) = bound.instance {
+                        assert!(
+                            h.app
+                                .world()
+                                .get::<ActiveEffects>(bound.target)
+                                .is_some_and(|effects| effects.get(instance).is_some()),
+                            "seed={seed} step={step}: bound effect missing from target"
+                        );
+                        let has_record = h
+                            .state(current)
+                            .unwrap()
+                            .active_by_action(active.action)
+                            .unwrap()
+                            .bound_effects
+                            .iter()
+                            .any(|candidate| candidate.instance == Some(instance));
+                        assert!(has_record);
+                    }
+                }
+            }
+            // Cooldown query entries must correspond to live cooldown effects.
+            let query = GameplayAbilityQuery::new(h.app.world());
+            let cooldowns = query.cooldowns();
+            let active_cooldown_effects = h.effects(current).map_or(0, |effects| {
+                effects
+                    .iter()
+                    .filter(|effect| {
+                        h.runtime()
+                            .effect_registry()
+                            .name(effect.definition)
+                            .is_some_and(|name| {
+                                name.starts_with("__actor_runtime.ability_gameplay.cooldown.")
+                            })
+                    })
+                    .count()
+            });
+            let mut queried = 0;
+            for ability_name in abilities {
+                let ability = h.runtime().ability_id(ability_name).unwrap();
+                queried = queried.max(
+                    cooldowns
+                        .entries(current, ability)
+                        .iter()
+                        .filter(|entry| entry.remaining_ticks > 0)
+                        .count(),
+                );
+            }
+            assert!(
+                queried <= active_cooldown_effects.max(1),
+                "seed={seed} step={step}: cooldown query out of sync ({queried} vs {active_cooldown_effects})"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
+#[test]
+fn randomized_serial_and_parallel_gameplay_differential() {
+    type Snapshot = (
+        Vec<(u64, AbilityId, GameplayAbilityEventKind)>,
+        Vec<(f32, f32, f32, usize, usize)>,
+        Vec<(Option<AbilityPhase>, usize, u64)>,
+    );
+
+    fn run(mode: ActorDispatchMode) -> Snapshot {
+        let fixture = Fixture::new();
+        let mana = fixture.mana();
+        let health = fixture.health();
+        let ready = fixture.ready();
+        let runtime = fixture.runtime(vec![
+            GameplayAbilityBuilder::new("instant")
+                .cost(mana, 4.0)
+                .cooldown(5)
+                .effect_binding(
+                    AbilityEffectBinding::new(
+                        AbilityEffectTrigger::Execute,
+                        fixture.target_buff(),
+                        AbilityEffectTarget::Target,
+                    )
+                    .remove_on_end(false),
+                ),
+            GameplayAbilityBuilder::new("cast")
+                .require_all_tags(TagQuery::new().with(ready))
+                .cost_at(CostTiming::Start, mana, 2.0)
+                .cost_at(CostTiming::Execute, mana, 3.0)
+                .cooldown_at(
+                    CooldownStartTiming::Execute,
+                    CooldownKind::Category(fixture.category()),
+                    4,
+                ),
+            GameplayAbilityBuilder::new("charge")
+                .cost(mana, 5.0)
+                .effect_binding(AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Interrupt,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Caster,
+                )),
+            GameplayAbilityBuilder::new("channel")
+                .periodic(2)
+                .cost_at(CostTiming::Periodic, mana, 1.0)
+                .periodic_effect(fixture.restore_mana(), AbilityEffectTarget::Caster),
+            GameplayAbilityBuilder::new("toggle")
+                .cost(mana, 2.0)
+                .effect_binding(AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Start,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )),
+        ]);
+        let mut h = Harness::new(runtime);
+        h.app.insert_resource(mode);
+        let actors = (0..8).map(|_| h.spawn("actor")).collect::<Vec<_>>();
+        for &actor in &actors {
+            let mut tags = h.app.world_mut().get_mut::<TagSet>(actor).unwrap();
+            tags.grant(SourceToken(1), ready);
+        }
+        let abilities = ["instant", "cast", "charge", "channel", "toggle"];
+        let instant_ability = h.ability("instant");
+        let mut state: u64 = 0xfeed_beef_1234_5678;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        for tick in 0..48u64 {
+            for (index, &actor) in actors.iter().enumerate() {
+                let selector = (next() + index as u64 + tick) % 10;
+                match selector {
+                    0..=3 => {
+                        let name = abilities[(next() as usize) % abilities.len()];
+                        let _ = h.producer.next_order();
+                        h.request_target(actor, name, actors[(index + 1) % actors.len()]);
+                    }
+                    4 => {
+                        h.request(actor, "instant");
+                    }
+                    5 => {
+                        let order = h.producer.next_order();
+                        h.app.world_mut().write_message(ActorMessage {
+                            target: actor,
+                            order,
+                            event: ActorEvent::CancelAbility,
+                        });
+                    }
+                    6 => {
+                        let order = h.producer.next_order();
+                        h.app.world_mut().write_message(GameplayCooldownRequest {
+                            actor,
+                            order,
+                            command: CooldownCommand::SetRemaining {
+                                target: CooldownTarget::Ability(instant_ability),
+                                ticks: 3,
+                            },
+                        });
+                    }
+                    7 => {
+                        let order = h.producer.next_order();
+                        h.app.world_mut().write_message(EffectRequest {
+                            target: actors[(index + 2) % actors.len()],
+                            order,
+                            command: EffectCommand::Apply {
+                                effect: fixture.target_buff(),
+                                instigator: Some(actor),
+                            },
+                        });
+                    }
+                    8 => {
+                        let mut tags = h.app.world_mut().get_mut::<TagSet>(actor).unwrap();
+                        if next().is_multiple_of(2) {
+                            tags.grant(SourceToken(1), ready);
+                        } else {
+                            tags.remove_source(SourceToken(1));
+                        }
+                    }
+                    _ => {
+                        if let Some(mut attrs) = h.app.world_mut().get_mut::<AttributeSet>(actor) {
+                            attrs.set_base(mana, 40.0 + (next() % 50) as f32).unwrap();
+                            attrs.recalculate();
+                        }
+                    }
+                }
+            }
+            h.tick();
+            h.take_events();
+        }
+        let events = h
+            .events
+            .iter()
+            .map(|event| (event.actor.to_bits(), event.ability, event.kind.clone()))
+            .collect();
+        let values = actors
+            .iter()
+            .map(|&actor| {
+                let state = h.state(actor);
+                (
+                    h.attributes(actor).get(mana),
+                    h.attributes(actor).get(health),
+                    h.attributes(actor).get(fixture.attack()),
+                    state.map_or(0, GameplayAbilityState::active_count),
+                    h.effects(actor).map_or(0, ActiveEffects::len),
+                )
+            })
+            .collect();
+        let cooldowns = actors
+            .iter()
+            .map(|&actor| {
+                let query = GameplayAbilityQuery::new(h.app.world());
+                let status = query.cooldowns().status(actor, h.ability("instant"));
+                (
+                    h.action(actor).map(|action| action.phase),
+                    query.active_abilities(actor).len(),
+                    status.total_remaining,
+                )
+            })
+            .collect();
+        (events, values, cooldowns)
+    }
+
+    let serial = run(ActorDispatchMode::Serial);
+    let parallel = run(ActorDispatchMode::Parallel { min_actors: 2 });
+    assert_eq!(serial.0, parallel.0);
+    assert_eq!(serial.1, parallel.1);
+    assert_eq!(serial.2, parallel.2);
+}
+
+#[test]
+fn interrupt_trigger_is_independent_and_target_despawn_releases_bindings() {
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("channel")
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Interrupt,
+                    fixture.mark(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(false),
+            )
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::End,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(false),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let interrupted = h.spawn("actor");
+    h.request(interrupted, "channel");
+    h.tick();
+    let cancel = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: interrupted,
+        order: cancel,
+        event: ActorEvent::CancelAbility,
+    });
+    h.tick();
+    assert!(h.tags(interrupted).has(fixture.marked()));
+    assert_eq!(
+        h.attributes(interrupted).get(fixture.attack()),
+        10.0,
+        "End trigger must not fire on interruption"
+    );
+    let interrupt_count = h
+        .kinds(interrupted)
+        .into_iter()
+        .filter(|kind| {
+            matches!(
+                kind,
+                GameplayAbilityEventKind::EffectTriggered { effect, .. } if *effect == fixture.mark()
+            )
+        })
+        .count();
+    assert_eq!(interrupt_count, 1);
+    // A second cancel/tick must not repeat the Interrupt trigger.
+    let second = h.spawn("actor");
+    h.request(second, "channel");
+    h.tick();
+    let normal = h.producer.next_order();
+    h.app.world_mut().write_message(ActorMessage {
+        target: second,
+        order: normal,
+        event: ActorEvent::CancelAbility,
+    });
+    h.tick();
+    let second_interrupts = h
+        .kinds(second)
+        .into_iter()
+        .filter(|kind| {
+            matches!(
+                kind,
+                GameplayAbilityEventKind::EffectTriggered { effect, .. } if *effect == fixture.mark()
+            )
+        })
+        .count();
+    assert_eq!(second_interrupts, 1);
+    assert_eq!(h.attributes(second).get(fixture.attack()), 10.0);
+
+    // A bound target effect is released when its target despawns without
+    // waiting for ability end.
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime(vec![GameplayAbilityBuilder::new("channel").effect_binding(
+        AbilityEffectBinding::new(
+            AbilityEffectTrigger::Execute,
+            fixture.target_buff(),
+            AbilityEffectTarget::Target,
+        ),
+    )]);
+    let mut h = Harness::new(runtime);
+    let caster = h.spawn("actor");
+    let target = h.spawn("actor");
+    h.request_target(caster, "channel", target);
+    h.tick();
+    assert_eq!(
+        h.state(caster)
+            .unwrap()
+            .active()
+            .unwrap()
+            .bound_effects
+            .len(),
+        1
+    );
+    h.app.world_mut().entity_mut(target).despawn();
+    h.tick();
+    assert_eq!(
+        h.state(caster)
+            .unwrap()
+            .active()
+            .unwrap()
+            .bound_effects
+            .len(),
+        0
+    );
+    assert_eq!(h.state(caster).unwrap().active_count(), 1);
 }

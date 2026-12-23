@@ -2,6 +2,52 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.5.9 — Stability, Randomized Models & Final Acceptance (crate `0.1.0`)
+
+- 新增随机操作不变量测试（技能启动/取消、资源变化、冷却修改、标签变化、效果施加、实体销毁与重建）与串行/并行随机差分测试，比较 Snapshot 阶段、事件、属性、效果数量、冷却剩余与活动技能；失败输出随机种子与步骤。
+- 完成 feature 组合、文档测试、Clippy 与示例回归；新增/更新可运行示例 `gameplay_showcase` 与专项性能基准 `gameplay_perf`，文档、JSON 示例与公开行为对齐。
+- 测试补充 Interrupt 触发只触发一次且与 End 独立、目标 despawn 后绑定即时释放、多目标确定性与失效策略、冷却查询/修改、权威激活与重复订单无副作用。
+
+## v2.5.8 — Sparse Scheduling, Allocation & Memory Stabilization (crate `0.1.0`)
+
+- 新增 `GameplayActivityIndex`：只维护存在活跃/待处理/本 Tick 已花费状态的 Actor 集合，周期任务进入按 `(due_tick, actor_bits, action)` 排序的截止队列；消除每 Tick 全量扫描 `GameplayAbilityState`、全量周期遍历、全量冷却 Effect 扫描与全量绑定扫描（改为 `GameplayAbilityState` 丢弃钩子）。
+- 冷却校验与查询改用增量 `GameplayCooldownIndex`（由 `EffectReceipt` / `EffectEvent` 更新），避免请求与查询遍历全部 `ActiveEffects`。
+- 修复长期运行内存增长：Effect 与 Gameplay 独占系统不再每 Tick `remove_resource`/`insert_resource` scratch 资源，改为在资源内取/还缓冲；100,000 Tick 持续引导场景观测 `live_delta=0B`。
+- 新增 `examples/gameplay_perf.rs`，覆盖 10 类场景（未使用角色、使用后空闲、冷却到期、瞬发爆发、准备取消、持续引导、高频冷却刷新、反复打断、混合战斗、100,000 Tick 长引导），报告 P50/P95/P99/max、每 Tick 分配调用/字节、活跃实例、待处理、失效截止与 live heap delta。测量条件与结果见 [PERFORMANCE.md](PERFORMANCE.md)。
+
+## v2.5.7 — Queries, Cooldown Controls & Data-Driven Examples (crate `0.1.0`)
+
+- 新增公开只读 `GameplayAbilityQuery`（`availability` / `can_cast` / `resources` / `status` / `active_abilities` / `active_for` / `bound_effect_instances` / `cooldowns`）与 `AbilityResourceQuery`、`AbilityStatusView`；查询复用正式校验但无预留、消耗、冷却或消息副作用。
+- 新增 `CooldownQuery`（`entries` / `status` / `is_on_cooldown` / `independent_remaining` / `shared_remaining` / `category_remaining` / `global_remaining` / `total_remaining` / `earliest_usable_tick`）及 `CooldownInfo`、`CooldownStatus`。
+- 新增 `GameplayCooldownRequest` / `CooldownCommand::{Reset, SetRemaining, AdjustRemaining}` / `CooldownTarget::{Ability, Shared, Category, Global}` 与 `GameplayAbilityEventKind::CooldownChanged`；修改通过 `effects::retime_effect_expiry` 原地重排受保护 Effect，`Dispel`/`Clear` 保护不变。
+- 配置校验完善：未知属性/标签/效果引用、非有限浮点、非法消耗/周期、重复冷却键、Instant 不兼容周期或 Recover 触发、共享 `remove_on_end` 不可安全撤销、非法目标类型/失效策略/数量组合，均带技能与原因。
+- 新增 `examples/gameplay_showcase.rs`（火球术、冲刺、持续治疗、格挡、蓄力攻击）与 JSON target/`interrupt` 字段支持。
+
+## v2.5.6 — Unified Lifecycle & Commit Coordination (crate `0.1.0`)
+
+- 统一提交边界与失败语义：提交前失败只打断并释放未提交预留；提交后目标免疫或效果拒绝保留已提交消耗与冷却；重复/过期动作通知幂等。
+- 补齐独立的 `AbilityEffectTrigger::Interrupt`（非正常结束时与 `Stop` 独立触发一次，JSON `interrupt`）；扩充 `AbilityInterruptReason::{PermissionRevoked, Isolation, Despawned}` 并区分死亡、despawn、运行时隔离、状态丢失、权限撤销与替换；正常结束仍只发布 `Finished`。
+- 明确五类模板控制语义：Instant 同 Tick 完整生命周期；Cast 准备期打断回滚预留；Charge 释放复用同一实例；Channel 周期先付费后效果；Toggle 关闭绕过冷却/普通释放条件并完整清理依附效果与周期任务。
+
+## v2.5.5 — Deterministic Gameplay Ability Targeting (crate `0.1.0`)
+
+- 新增 `AbilityTargetKind::{SelfTarget, Entity, Entities, Position, Direction}`、`AbilityTargeting`、`AbilityTargetInvalidation::{Cancel, SkipInvalid, AllowEmpty, KeepPosition}`、`AbilityTargetValidator`、`AbilityTargets` 与独立消息 `GameplayAbilityTargetRequest`；原 `GameplayAbilityRequest` 单目标路径保持兼容，`GameplayAbilityDefinition` 保持原字段并通过 `GameplayAbilityRegistry::targeting()` 访问扩展配置。
+- 支持目标组件（`TypeId`）、必需/禁止标签、存活/隔离/自身策略、最小/最大数量、自定义校验；多目标按 Entity bits 排序去重、先过滤后截断、一次资源/冷却支付、每目标独立效果与回执；请求、执行、充能释放、周期阶段均复核目标（升级 P0-2 逻辑）。位置/方向仅校验有限值与非零方向，不引入物理/渲染依赖。
+- `ActiveAbilityRuntime` 新增 `targets`/`position`/`direction`（保留 `target` 主目标兼容字段）；构建期拒绝非法目标策略组合；JSON `target` 与 Builder 等价校验。
+- 目标在准备期间丢失时技能按 `Cancel` 打断或按 `SkipInvalid`/`AllowEmpty` 继续，实体代次变化/ID 复用不会误命中旧目标。
+
+## v2.5.4 — Effect Ownership & Binding Lifecycle (crate `0.1.0`)
+
+- `remove_on_end` 仅允许 `Independent` 叠加策略，构建期拒绝 `Refresh`/`Replace`/`Stack` 共享实例（贡献级撤销未实现前禁止不安全的撤销）；每绑定实例基于稳定 `BindingId` 精确跟踪，不误删其他施法者/技能/外部实例。
+- `ActiveAbilityRuntime::bound_effects` 改为 `Vec<BoundEffectRuntime>` 并移除追加时的整片复制；不要求结束时撤销的绑定不再长期保存，Instant 效果、被拒绝效果、自然到期/外部移除/驱散/替换/层数变化/目标销毁都通过 `EffectReceipt` / `EffectEvent` 及时解除绑定，长时间周期技能绑定记录有界；`GameplayBindingIndex` 改为有序正向 + 实例反向索引并幂等清理。
+- `ActiveEffects` 丢弃钩子发出 `EffectEvent::Removed(Cleanup)`，使目标 despawn/组件移除后绑定可立即释放；`GameplayAbilityState` 丢弃钩子清理该 Actor 的绑定/冷却/活动索引。
+
+## v2.5.3 P0-3/P1-1 修正版 — Authoritative Activation & Atomic Duplicate Orders (crate `0.1.0`)
+
+- 新增一次性 `AbilityActivationGrant`：经 Gameplay 完整校验的 `(actor, ActorOrder, ability, tick)` 授权在核心底层 `RequestAbility` 启动边界消费（串行/并行共用），`Start` 要求无当前动作，`Control` 绑定当前 `ActionInstanceId`；直接 `ActorMessage` 无法绕过资源、冷却、标签、目标校验，也无法抢占/冒用同 Tick 合法授权；授权仅可消费一次，未消费/过期/失败后清除。
+- 重复 `(actor, order)` Gameplay 请求（含 legacy 与扩展目标消息混合）整组拒绝为 `DuplicateOrder`，不保留第一条、不依赖输入/能力/目标/线程顺序；与直接 `ActorMessage` 共享排序空间撞键时整组拒绝并回传 `DuplicateOrder`，确认无预留、消耗、冷却、效果、周期或成功事件副作用。
+- 未消费启动失败只释放预留；控制请求不重复创建授权预记录或支付；未声明 Gameplay 定义的基础技能行为不变。
+
 ## v2.5.3 P0-2 修正版 — Gameplay Ability Execution Commit Consistency (crate `0.1.0`)
 
 - 新增 `AttributeSet::try_consume_batch`：先按与 `try_consume` 相同的待结算截断池/下界规则校验全部资源并合并重复属性，再一次性写入所有 `base` 与 dirty 位；任一资源不足、非资源或非法数量时完全不修改状态。`Start` / `Execute` / `Periodic` / `End` 技能消耗统一改为聚合、预检并原子提交，不再逐项写入后失败留下部分扣减。

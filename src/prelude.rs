@@ -51,12 +51,16 @@ pub use crate::{
 pub use crate::{
     AbilityCost, AbilityEffectBinding, AbilityEffectTarget, AbilityEffectTrigger,
     AbilityFailureReason, AbilityInternalError, AbilityInterruptReason, AbilityRequirements,
-    AbilityTagRequirements, AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison,
-    AttributeRequirement, BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec,
-    CooldownStartTiming, CostTiming, GameplayAbilityBuildError, GameplayAbilityBuilder,
-    GameplayAbilityDefinition, GameplayAbilityEvent, GameplayAbilityEventKind,
-    GameplayAbilityPlugin, GameplayAbilityRegistry, GameplayAbilityRequest, GameplayAbilityState,
-    PeriodicAbility, ReservedCost, ResolvedCooldownKey,
+    AbilityResourceQuery, AbilityStatusView, AbilityTagRequirements, AbilityTargetInvalidation,
+    AbilityTargetKind, AbilityTargetPolicy, AbilityTargetValidator, AbilityTargeting,
+    AbilityTargets, ActiveAbilityRuntime, AttributeComparison, AttributeRequirement,
+    BoundEffectRuntime, CooldownCommand, CooldownInfo, CooldownKind, CooldownQuery, CooldownRule,
+    CooldownSpec, CooldownStartTiming, CooldownStatus, CooldownTarget, CostTiming,
+    GameplayAbilityBuildError, GameplayAbilityBuilder, GameplayAbilityDefinition,
+    GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityPlugin, GameplayAbilityQuery,
+    GameplayAbilityRegistry, GameplayAbilityRequest, GameplayAbilityState,
+    GameplayAbilityTargetRequest, GameplayCooldownRequest, PeriodicAbility, ReservedCost,
+    ResolvedCooldownKey,
 };
 
 #[cfg(feature = "tags")]

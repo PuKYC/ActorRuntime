@@ -81,7 +81,8 @@ pub(crate) fn collect_effect_requests(
 }
 
 pub(crate) fn apply_effects(world: &mut World) {
-    world.resource_scope::<EffectScratch, _>(|world, mut scratch| {
+    {
+        let mut scratch = std::mem::take(&mut *world.resource_mut::<EffectScratch>());
         let mut requests = std::mem::take(&mut scratch.requests);
         let sort_mark = metrics::mark();
         requests.sort_by_key(|request| (request.target, request.order));
@@ -139,7 +140,8 @@ pub(crate) fn apply_effects(world: &mut World) {
         requests.clear();
         scratch.requests = requests;
         cleanup_lifecycle(world, &mut scratch);
-    });
+        *world.resource_mut::<EffectScratch>() = scratch;
+    }
     compact_effect_schedule_if_needed(world);
 }
 

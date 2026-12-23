@@ -3,7 +3,9 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::{
-    AbilityId, AttributeKind, AttributeRegistry, EffectId, EffectRegistry, TagId, TagRegistry,
+    AbilityId, AbilityTemplate, AttributeKind, AttributeRegistry, EffectId, EffectRegistry, TagId,
+    TagRegistry,
+    abilities::AbilityRegistry,
     effects::{
         EffectCleanup, EffectDefinitionBuilder, EffectOwnership, EffectRegistryBuilder, StackScope,
         StackingPolicy,
@@ -15,6 +17,7 @@ use super::definition::{
     AbilityTargetPolicy, CooldownKind, CooldownSpec, CooldownStartTiming, CostTiming,
     GameplayAbilityBuilder, GameplayAbilityDefinition, PeriodicAbility,
 };
+use super::targeting::{AbilityTargetInvalidation, AbilityTargetKind, AbilityTargeting};
 
 /// Build-time error for gameplay ability declarations.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,6 +80,7 @@ pub struct CooldownRule {
 #[derive(Clone, Debug, Default)]
 struct GameplayAbilityRegistryInner {
     definitions: Vec<Option<GameplayAbilityDefinition>>,
+    targeting: Vec<Option<AbilityTargeting>>,
     rules: Vec<CooldownRule>,
     rules_by_ability: Vec<Vec<usize>>,
 }
@@ -98,6 +102,11 @@ impl GameplayAbilityRegistry {
 
     pub fn contains(&self, ability: AbilityId) -> bool {
         self.get(ability).is_some()
+    }
+
+    /// Compiled extended targeting configuration for one ability.
+    pub fn targeting(&self, ability: AbilityId) -> Option<&AbilityTargeting> {
+        self.inner.targeting.get(ability.index())?.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -211,10 +220,20 @@ fn validate_effects(
     bindings: &[AbilityEffectBinding],
 ) -> Result<(), GameplayAbilityBuildError> {
     for binding in bindings {
-        if effects.get(binding.effect).is_none() {
+        let Some(definition) = effects.get(binding.effect) else {
             return Err(GameplayAbilityBuildError::new(
                 ability,
                 format!("unknown effect {:?}", binding.effect),
+            ));
+        };
+        if binding.remove_on_end && definition.stacking != StackingPolicy::Independent {
+            return Err(GameplayAbilityBuildError::new(
+                ability,
+                format!(
+                    "remove_on_end binding for effect {:?} requires Independent stacking; \
+                     shared instances do not provide contribution-level ownership",
+                    binding.effect
+                ),
             ));
         }
     }
@@ -261,15 +280,106 @@ fn validate_periodic(
     Ok(())
 }
 
+fn validate_targeting(
+    ability: &str,
+    targeting: &AbilityTargeting,
+    tags: &TagRegistry,
+) -> Result<(), GameplayAbilityBuildError> {
+    validate_tags(ability, tags, &targeting.required_tags)?;
+    validate_tags(ability, tags, &targeting.blocked_tags)?;
+    let error = |message: &str| GameplayAbilityBuildError::new(ability, message);
+    match targeting.kind {
+        AbilityTargetKind::SelfTarget => {
+            if targeting.invalidation != AbilityTargetInvalidation::Cancel {
+                return Err(error(
+                    "SelfTarget only supports the Cancel target invalidation policy",
+                ));
+            }
+            if !targeting.allow_self {
+                return Err(error("SelfTarget requires allow_self"));
+            }
+            if targeting.min_targets > 1
+                || targeting.max_targets.is_some_and(|max| max == 0 || max > 1)
+            {
+                return Err(error("SelfTarget supports exactly one target"));
+            }
+        }
+        AbilityTargetKind::Entity => {
+            if targeting.invalidation == AbilityTargetInvalidation::KeepPosition {
+                return Err(error("KeepPosition is only valid for Position target kind"));
+            }
+            if targeting.min_targets > 1
+                || targeting.max_targets.is_some_and(|max| max == 0 || max > 1)
+            {
+                return Err(error("Entity target kind supports at most one target"));
+            }
+            if targeting.required && targeting.max_targets == Some(0) {
+                return Err(error("required target conflicts with max_targets = 0"));
+            }
+        }
+        AbilityTargetKind::Entities => {
+            if targeting.invalidation == AbilityTargetInvalidation::KeepPosition {
+                return Err(error("KeepPosition is only valid for Position target kind"));
+            }
+            if targeting.max_targets == Some(0) {
+                return Err(error("Entities target kind requires max_targets > 0"));
+            }
+            if let Some(max) = targeting.max_targets
+                && max < targeting.min_targets
+            {
+                return Err(error(
+                    "max_targets must be greater than or equal to min_targets",
+                ));
+            }
+        }
+        AbilityTargetKind::Position => {
+            if !matches!(
+                targeting.invalidation,
+                AbilityTargetInvalidation::Cancel
+                    | AbilityTargetInvalidation::AllowEmpty
+                    | AbilityTargetInvalidation::KeepPosition
+            ) {
+                return Err(error(
+                    "Position target kind supports Cancel, AllowEmpty, and KeepPosition",
+                ));
+            }
+            if targeting.min_targets != 0 || targeting.max_targets.is_some() {
+                return Err(error(
+                    "Position target kind does not use entity min/max target counts",
+                ));
+            }
+        }
+        AbilityTargetKind::Direction => {
+            if !matches!(
+                targeting.invalidation,
+                AbilityTargetInvalidation::Cancel | AbilityTargetInvalidation::AllowEmpty
+            ) {
+                return Err(error(
+                    "Direction target kind supports Cancel and AllowEmpty",
+                ));
+            }
+            if targeting.min_targets != 0 || targeting.max_targets.is_some() {
+                return Err(error(
+                    "Direction target kind does not use entity min/max target counts",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare_gameplay_registry(
     declarations: Vec<GameplayAbilityBuilder>,
     ability_ids: &BTreeMap<String, AbilityId>,
     ability_count: usize,
+    abilities: &AbilityRegistry,
     attributes: &AttributeRegistry,
     tags: &TagRegistry,
     effects: &EffectRegistry,
 ) -> Result<PreparedGameplayRegistry, GameplayAbilityBuildError> {
     let mut definitions: Vec<Option<GameplayAbilityDefinition>> =
+        (0..ability_count).map(|_| None).collect();
+    let mut compiled_targeting: Vec<Option<AbilityTargeting>> =
         (0..ability_count).map(|_| None).collect();
     let mut rules: Vec<CooldownRule> = Vec::new();
     let mut rules_by_ability: Vec<Vec<usize>> = vec![Vec::new(); ability_count];
@@ -284,6 +394,7 @@ pub(crate) fn prepare_gameplay_registry(
             periodic,
             cooldowns,
             target,
+            targeting,
             effects: bindings,
         } = declaration.into_parts();
         let Some(&ability) = ability_ids.get(&name) else {
@@ -350,8 +461,55 @@ pub(crate) fn prepare_gameplay_registry(
             validate_effects(&name, effects, &periodic.effects)?;
         }
         validate_periodic(&name, &periodic, &costs, &bindings)?;
+        if let Some(template) = abilities.get(ability).map(|def| def.spec.template) {
+            if template == AbilityTemplate::Instant && periodic.is_some() {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    "Instant abilities cannot use periodic execution",
+                ));
+            }
+            if template == AbilityTemplate::Instant
+                && (bindings
+                    .iter()
+                    .any(|binding| binding.trigger == AbilityEffectTrigger::Recover)
+                    || periodic.as_ref().is_some_and(|periodic| {
+                        periodic
+                            .effects
+                            .iter()
+                            .any(|binding| binding.trigger == AbilityEffectTrigger::Recover)
+                    }))
+            {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    "Recover trigger is unreachable for an Instant ability",
+                ));
+            }
+        }
+        let mut targeting = targeting;
+        targeting.required = target.required;
+        targeting.allow_self = target.allow_self;
+        targeting.require_alive = target.require_alive;
+        if targeting.required
+            && targeting.min_targets == 0
+            && matches!(
+                targeting.kind,
+                AbilityTargetKind::Entity
+                    | AbilityTargetKind::Entities
+                    | AbilityTargetKind::SelfTarget
+            )
+        {
+            targeting.min_targets = 1;
+        }
+        validate_targeting(&name, &targeting, tags)?;
+        if matches!(
+            targeting.kind,
+            AbilityTargetKind::Entity | AbilityTargetKind::SelfTarget
+        ) {
+            targeting.max_targets = Some(1);
+        }
 
         let mut compiled_cooldowns = Vec::with_capacity(cooldowns.len());
+        let mut seen_cooldown_keys = std::collections::BTreeSet::new();
         for (index, spec) in cooldowns.iter().enumerate() {
             if spec.ticks == 0 {
                 return Err(GameplayAbilityBuildError::new(
@@ -372,6 +530,12 @@ pub(crate) fn prepare_gameplay_registry(
             }
             let effect_name = format!("__actor_runtime.ability_gameplay.cooldown.{name}.{index}");
             let key = resolved_key(ability, spec.kind);
+            if !seen_cooldown_keys.insert(key) {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    format!("duplicate cooldown rule for key {key:?}"),
+                ));
+            }
             let rule_index = rules.len();
             rules.push(CooldownRule {
                 ability,
@@ -409,12 +573,14 @@ pub(crate) fn prepare_gameplay_registry(
             target,
             effects: bindings.into_boxed_slice(),
         });
+        compiled_targeting[ability.index()] = Some(targeting);
     }
 
     Ok(PreparedGameplayRegistry {
         registry: GameplayAbilityRegistry {
             inner: Arc::new(GameplayAbilityRegistryInner {
                 definitions,
+                targeting: compiled_targeting,
                 rules,
                 rules_by_ability,
             }),

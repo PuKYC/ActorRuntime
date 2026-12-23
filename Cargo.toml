@@ -62,6 +62,14 @@ name = "gameplay_abilities"
 required-features = ["assets-json", "attributes", "tags", "effects", "ability-gameplay"]
 
 [[example]]
+name = "gameplay_showcase"
+required-features = ["attributes", "tags", "effects", "ability-gameplay"]
+
+[[example]]
+name = "gameplay_perf"
+required-features = ["attributes", "tags", "effects", "ability-gameplay"]
+
+[[example]]
 name = "effect_perf"
 required-features = ["assets-json", "attributes", "tags", "effects"]
 

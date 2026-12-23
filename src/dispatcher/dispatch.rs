@@ -140,6 +140,10 @@ pub(super) fn run_actor(
         actor.isolate(fault);
         scratch.discard();
     }
+    // Grants are valid only for the dispatch tick that created them. Anything
+    // not consumed is dropped before the next tick can reuse the order key.
+    #[cfg(feature = "ability-gameplay")]
+    actor.clear_ability_activations();
 }
 
 fn dispatch_actor(
@@ -154,10 +158,18 @@ fn dispatch_actor(
     let base = runtime
         .base(actor.archetype)
         .ok_or("actor's archetype is missing from the runtime")?;
-    let snapshot = actor
-        .snapshot
-        .as_mut()
-        .expect("only live actors are dispatched");
+    #[cfg(feature = "ability-gameplay")]
+    let ActorInstance {
+        snapshot,
+        activation_grants,
+        denied_ability_activations,
+        ..
+    } = actor;
+    #[cfg(not(feature = "ability-gameplay"))]
+    let ActorInstance { snapshot, .. } = actor;
+    #[cfg(feature = "ability-gameplay")]
+    denied_ability_activations.retain(|entry| entry.2 == tick.now);
+    let snapshot = snapshot.as_mut().expect("only live actors are dispatched");
     let mut work = work.peekable();
     let mut used = 0;
     let mut dirty = false;
@@ -225,15 +237,44 @@ fn dispatch_actor(
         let before = snapshot.context().intents;
         let config_changed = match item {
             Work::Actor(msg) => {
-                if skip_duplicate(
-                    Order::Actor(msg.order),
-                    &mut work,
-                    entity,
-                    output.diagnostics,
-                ) {
+                let order = Order::Actor(msg.order);
+                if work.peek().is_some_and(|next| next.order() == order) {
+                    #[cfg(feature = "ability-gameplay")]
+                    record_duplicate_denial(
+                        denied_ability_activations,
+                        runtime,
+                        tick,
+                        &Work::Actor(msg),
+                    );
+                    while let Some(next) = work.next_if(|next| next.order() == order) {
+                        #[cfg(feature = "ability-gameplay")]
+                        record_duplicate_denial(denied_ability_activations, runtime, tick, &next);
+                        #[cfg(not(feature = "ability-gameplay"))]
+                        let _ = next;
+                    }
+                    output.diagnostics.push((
+                        entity,
+                        format!("duplicate actor message order {order:?}; all messages with this key ignored"),
+                    ));
                     continue;
                 }
                 charge_event(&mut used, tick)?;
+                #[cfg(feature = "ability-gameplay")]
+                if let ActorEvent::RequestAbility(ability) = msg.event
+                    && runtime.ability_requires_gameplay_activation(ability)
+                    && !super::lifecycle::consume_ability_activation(
+                        activation_grants,
+                        msg.order,
+                        ability,
+                        tick.now,
+                        snapshot.context().intents.action,
+                    )
+                {
+                    // Unauthorized or stale activation: consume the work item
+                    // without touching the state machine.
+                    scratch.perf.add_kernel(mark);
+                    continue;
+                }
                 let event = match msg.event {
                     ActorEvent::CancelAbility => match snapshot.context().intents.action {
                         Some(action) => KernelEvent::AbilityFinish(action.instance),
@@ -281,6 +322,23 @@ fn dispatch_actor(
         scratch.perf.add_commit(mark);
     }
     Ok(())
+}
+
+#[cfg(feature = "ability-gameplay")]
+fn record_duplicate_denial(
+    denials: &mut Vec<(crate::ActorOrder, crate::AbilityId, u64)>,
+    runtime: &ActorRuntime,
+    tick: Tick,
+    work: &Work,
+) {
+    let Work::Actor(msg) = work else {
+        return;
+    };
+    if let ActorEvent::RequestAbility(ability) = msg.event
+        && runtime.ability_requires_gameplay_activation(ability)
+    {
+        denials.push((msg.order, ability, tick.now));
+    }
 }
 
 fn skip_duplicate(

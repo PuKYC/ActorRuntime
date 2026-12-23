@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     ActorEffects, ActorInstance, ActorOrder, ActorRuntime, AttributeSet, CapabilityMessage,
-    CapabilityUpdate, EffectEventKind, EffectRegistry, TagSet,
+    CapabilityUpdate, EffectEvent, EffectEventKind, EffectRegistry, TagSet,
 };
 
 /// Reverse index from an instigator entity to the removable effect instances
@@ -174,6 +174,14 @@ pub(crate) fn cleanup_discarded_active_effects(world: &mut DeferredWorld, entity
             for effect in &effects {
                 index.remove(entity, effect.instance);
             }
+        }
+        for effect in &effects {
+            let _ = world.write_message(EffectEvent {
+                target: entity,
+                effect: effect.definition,
+                instance: Some(effect.instance),
+                kind: EffectEventKind::Removed(RemovalReason::Cleanup),
+            });
         }
         if let Some(mut attributes) = world.get_mut::<AttributeSet>(entity) {
             for effect in &effects {

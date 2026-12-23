@@ -122,25 +122,28 @@ pub type EffectsPlugin = EffectPlugin;
 fn pre_collect_effects(world: &mut World) {
     metrics::begin_tick(world);
     let now = current_tick(world);
+    // Take/replace scratch buffers instead of removing and reinserting the
+    // resource every tick; the resource stays in the World and its buffers
+    // keep their capacity.
+    let mut scratch = std::mem::take(&mut *world.resource_mut::<EffectScratch>());
     // Same-tick order: cleanup invalid instances, then natural expiry, then
     // periodic execution. Deadlines are sorted Expire before Period.
-    world.resource_scope::<EffectScratch, _>(|world, mut scratch| {
-        cleanup_lifecycle(world, &mut scratch);
-        let mark = metrics::mark();
-        if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
-            schedule.take_due_into(now, &mut scratch.deadlines);
-        }
-        metrics::add_count(
-            world,
-            |counters| &mut counters.processed_deadlines,
-            scratch.deadlines.len() as u64,
-        );
-        for index in 0..scratch.deadlines.len() {
-            let deadline = scratch.deadlines[index];
-            handle_deadline(world, deadline, now);
-        }
-        scratch.deadlines.clear();
-        metrics::finish(world, mark, |stats| &mut stats.deadline_ns);
-    });
+    cleanup_lifecycle(world, &mut scratch);
+    let mark = metrics::mark();
+    if let Some(mut schedule) = world.get_resource_mut::<EffectSchedule>() {
+        schedule.take_due_into(now, &mut scratch.deadlines);
+    }
+    metrics::add_count(
+        world,
+        |counters| &mut counters.processed_deadlines,
+        scratch.deadlines.len() as u64,
+    );
+    for index in 0..scratch.deadlines.len() {
+        let deadline = scratch.deadlines[index];
+        handle_deadline(world, deadline, now);
+    }
+    scratch.deadlines.clear();
+    metrics::finish(world, mark, |stats| &mut stats.deadline_ns);
+    *world.resource_mut::<EffectScratch>() = scratch;
     compact_effect_schedule_if_needed(world);
 }

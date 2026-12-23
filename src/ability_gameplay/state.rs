@@ -9,6 +9,8 @@ use crate::{
     EffectId, EffectInstanceId, EffectReceipt,
 };
 
+use super::targeting::{AbilityTargets, ResolvedTargets};
+
 /// Public request for one gameplay ability cast or control action.
 ///
 /// Requests are processed deterministically by `(actor, order)`. For an active
@@ -48,6 +50,40 @@ impl GameplayAbilityRequest {
     }
 }
 
+/// Extended request carrying self, multi-entity, position, or direction
+/// target data. The original [`GameplayAbilityRequest`] remains source
+/// compatible for single-target and no-target abilities.
+#[derive(Clone, Debug, Message, PartialEq)]
+pub struct GameplayAbilityTargetRequest {
+    pub actor: Entity,
+    pub ability: AbilityId,
+    pub order: ActorOrder,
+    pub targets: AbilityTargets,
+    pub expires_tick: Option<u64>,
+}
+
+impl GameplayAbilityTargetRequest {
+    pub fn new(
+        actor: Entity,
+        ability: AbilityId,
+        order: ActorOrder,
+        targets: AbilityTargets,
+    ) -> Self {
+        Self {
+            actor,
+            ability,
+            order,
+            targets,
+            expires_tick: None,
+        }
+    }
+
+    pub fn expires_tick(mut self, tick: u64) -> Self {
+        self.expires_tick = Some(tick);
+        self
+    }
+}
+
 /// Structured reason a gameplay request or transition was rejected.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum AbilityFailureReason {
@@ -75,8 +111,11 @@ pub enum AbilityInterruptReason {
     ResourceDepleted(AttributeId),
     TargetLost,
     CooldownBlocked(CooldownKind),
+    PermissionRevoked,
     InternalError,
     StateLost,
+    Isolation,
+    Despawned,
     Replaced,
 }
 
@@ -133,6 +172,10 @@ pub enum GameplayAbilityEventKind {
         kind: CooldownKind,
         ticks: u64,
     },
+    CooldownChanged {
+        kind: CooldownKind,
+        remaining_ticks: u64,
+    },
     EffectTriggered {
         action: ActionInstanceId,
         effect: EffectId,
@@ -170,13 +213,25 @@ pub struct BoundEffectRuntime {
 pub struct ActiveAbilityRuntime {
     pub action: ActionInstanceId,
     pub ability: AbilityId,
+    /// Primary entity target, retained for compatibility with single-target
+    /// callers. Multi-target abilities list all entities in `targets`.
     pub target: Option<Entity>,
+    /// Deterministically ordered, duplicate-free entity targets.
+    pub targets: Vec<Entity>,
+    /// Optional ground/world position target.
+    pub position: Option<[f32; 3]>,
+    /// Optional direction target.
+    pub direction: Option<[f32; 3]>,
     pub phase: AbilityPhase,
     pub started_tick: u64,
     pub executed_tick: Option<u64>,
     pub costs: Box<[ReservedCost]>,
     pub periodic_next_tick: Option<u64>,
-    pub bound_effects: Box<[BoundEffectRuntime]>,
+    /// Currently tracked lifecycle-bound effects. Entries are removed as soon
+    /// as their effect instance is consumed, rejected, or no longer live.
+    pub bound_effects: Vec<BoundEffectRuntime>,
+    /// Parallel stable binding IDs for `bound_effects`.
+    pub(crate) bound_ids: Vec<u64>,
     /// Cooldown rules whose requests have already been created for this cast.
     pub(crate) started_cooldown_rules: Vec<usize>,
     /// Confirmed cooldown effect instances owned by this cast. Used to exclude
@@ -185,6 +240,21 @@ pub struct ActiveAbilityRuntime {
 }
 
 impl ActiveAbilityRuntime {
+    pub(crate) fn binding_index(&self, binding_id: u64) -> Option<usize> {
+        self.bound_ids.iter().position(|&id| id == binding_id)
+    }
+
+    pub(crate) fn remove_binding(&mut self, binding_id: u64) -> Option<BoundEffectRuntime> {
+        let index = self.binding_index(binding_id)?;
+        self.bound_ids.remove(index);
+        Some(self.bound_effects.remove(index))
+    }
+
+    pub(crate) fn push_binding(&mut self, binding_id: u64, bound: BoundEffectRuntime) {
+        self.bound_ids.push(binding_id);
+        self.bound_effects.push(bound);
+    }
+
     pub fn reserved(&self, attribute: AttributeId) -> f32 {
         self.costs
             .iter()
@@ -205,7 +275,7 @@ impl ActiveAbilityRuntime {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingActivation {
     pub ability: AbilityId,
-    pub target: Option<Entity>,
+    pub targets: ResolvedTargets,
     pub order: ActorOrder,
     pub costs: Vec<ReservedCost>,
 }
@@ -221,15 +291,27 @@ pub(crate) struct PendingStop {
 /// The component is attached lazily only to actors that issue gameplay ability
 /// requests; actors using only legacy abilities never receive it.
 #[derive(Component, Clone, Debug, Default)]
+#[component(on_discard = super::plugin::gameplay_state_discarded)]
 pub struct GameplayAbilityState {
     pub(crate) pending: Vec<PendingActivation>,
     pub(crate) active: Vec<ActiveAbilityRuntime>,
     pub(crate) pending_stops: Vec<PendingStop>,
     /// Resource spent during the current tick before attribute settlement.
     pub(crate) spent_this_tick: Vec<(AttributeId, f32)>,
+    /// Monotonic ID source for lifecycle effect bindings owned by this actor.
+    pub(crate) next_binding_id: u64,
 }
 
 impl GameplayAbilityState {
+    pub(crate) fn allocate_binding_id(&mut self) -> u64 {
+        let id = self.next_binding_id;
+        self.next_binding_id = self
+            .next_binding_id
+            .checked_add(1)
+            .expect("gameplay binding ID exhausted");
+        id
+    }
+
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -321,15 +403,16 @@ impl GameplayAbilityState {
     }
 }
 
-/// One effect request waiting for its `EffectEvent` so cleanup can remove the
-/// exact active instance later.
+/// One effect request waiting for its `EffectReceipt` so cleanup can remove
+/// the exact active instance later. `binding_id` is stable across removals of
+/// other bindings owned by the same action.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingEffectBinding {
     pub actor: Entity,
     pub action: ActionInstanceId,
     pub target: Entity,
     pub effect: EffectId,
-    pub bound_index: usize,
+    pub binding_id: u64,
     pub remove_when_applied: bool,
 }
 
@@ -351,58 +434,229 @@ pub(crate) struct PendingCooldown {
 pub(crate) struct TrackedBinding {
     pub actor: Entity,
     pub action: ActionInstanceId,
-    pub bound_index: usize,
+    pub binding_id: u64,
     pub target: Entity,
     pub effect: EffectId,
     pub order: ActorOrder,
     pub instance: Option<EffectInstanceId>,
 }
 
-/// Persistent index of lifecycle-bound effects that must be cleaned up even
-/// after the owning actor's components are removed or invalidated.
+type BindingKey = (u64, u64, u64);
+
+fn binding_key(actor: Entity, action: ActionInstanceId, binding_id: u64) -> BindingKey {
+    (actor.to_bits(), action.0, binding_id)
+}
+
+/// Persistent, incrementally indexed set of lifecycle-bound effects that must
+/// be cleaned up even after the owning actor's components are removed or
+/// invalidated. The reverse instance index allows effect lifecycle events to
+/// release bindings in logarithmic time without scanning every active cast.
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct GameplayBindingIndex {
-    pub bindings: Vec<TrackedBinding>,
+    pub bindings: BTreeMap<BindingKey, TrackedBinding>,
+    by_instance: BTreeMap<(u64, EffectInstanceId), BindingKey>,
 }
 
 impl GameplayBindingIndex {
     pub(crate) fn track(&mut self, binding: TrackedBinding) {
-        self.bindings.push(binding);
+        let key = binding_key(binding.actor, binding.action, binding.binding_id);
+        if let Some(previous) = self.bindings.insert(key, binding)
+            && let Some(instance) = previous.instance
+        {
+            self.by_instance
+                .remove(&(previous.target.to_bits(), instance));
+        }
     }
 
     pub(crate) fn record_instance(
         &mut self,
         actor: Entity,
         action: ActionInstanceId,
-        bound_index: usize,
+        binding_id: u64,
+        target: Entity,
         instance: EffectInstanceId,
     ) {
-        if let Some(binding) = self.bindings.iter_mut().find(|binding| {
-            binding.actor == actor
-                && binding.action == action
-                && binding.bound_index == bound_index
-                && binding.instance.is_none()
-        }) {
+        let key = binding_key(actor, action, binding_id);
+        if let Some(binding) = self.bindings.get_mut(&key) {
+            if let Some(previous) = binding.instance
+                && previous != instance
+            {
+                self.by_instance
+                    .remove(&(binding.target.to_bits(), previous));
+            }
             binding.instance = Some(instance);
+            self.by_instance.insert((target.to_bits(), instance), key);
         }
     }
 
-    pub(crate) fn remove_action(&mut self, actor: Entity, action: ActionInstanceId) {
-        self.bindings
-            .retain(|binding| !(binding.actor == actor && binding.action == action));
+    pub(crate) fn remove_actor(&mut self, actor: Entity) -> Vec<TrackedBinding> {
+        let actor_bits = actor.to_bits();
+        let mut removed = Vec::new();
+        let mut keys = Vec::new();
+        for (key, binding) in &self.bindings {
+            if key.0 == actor_bits {
+                keys.push(*key);
+                removed.push(*binding);
+            }
+        }
+        for key in keys {
+            if let Some(binding) = self.bindings.remove(&key)
+                && let Some(instance) = binding.instance
+            {
+                self.by_instance
+                    .remove(&(binding.target.to_bits(), instance));
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn remove_action(
+        &mut self,
+        actor: Entity,
+        action: ActionInstanceId,
+    ) -> Vec<TrackedBinding> {
+        let actor_bits = actor.to_bits();
+        let mut removed = Vec::new();
+        let mut keys = Vec::new();
+        for (key, binding) in &self.bindings {
+            if key.0 == actor_bits && key.1 == action.0 {
+                keys.push(*key);
+                removed.push(*binding);
+            }
+        }
+        for key in keys {
+            if let Some(binding) = self.bindings.remove(&key)
+                && let Some(instance) = binding.instance
+            {
+                self.by_instance
+                    .remove(&(binding.target.to_bits(), instance));
+            }
+        }
+        removed
     }
 
     pub(crate) fn remove_binding(
         &mut self,
         actor: Entity,
         action: ActionInstanceId,
-        bound_index: usize,
+        binding_id: u64,
+    ) -> Option<TrackedBinding> {
+        let key = binding_key(actor, action, binding_id);
+        let binding = self.bindings.remove(&key)?;
+        if let Some(instance) = binding.instance {
+            self.by_instance
+                .remove(&(binding.target.to_bits(), instance));
+        }
+        Some(binding)
+    }
+
+    /// Remove the binding that owns an exact effect instance after the effect
+    /// ended, expired, was removed, dispelled, or replaced.
+    pub(crate) fn unbind_instance(
+        &mut self,
+        target: Entity,
+        instance: EffectInstanceId,
+    ) -> Option<TrackedBinding> {
+        let key = self.by_instance.remove(&(target.to_bits(), instance))?;
+        self.bindings.remove(&key)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeriodicJob {
+    pub actor: Entity,
+    pub action: ActionInstanceId,
+    pub ability: AbilityId,
+    pub interval: u64,
+}
+
+/// Sparse activity bookkeeping for actors that currently have gameplay work.
+/// Idle actors that once used abilities stay out of the per-tick maintenance
+/// sets.
+#[derive(bevy::prelude::Resource, Default)]
+pub(crate) struct GameplayActivityIndex {
+    pub active: BTreeMap<u64, Entity>,
+    pub pending: BTreeMap<u64, Entity>,
+    pub spent: BTreeMap<u64, Entity>,
+    pub periodic: BTreeMap<(u64, u64, u64), PeriodicJob>,
+    pub periodic_by_action: BTreeMap<(u64, u64), u64>,
+}
+
+impl GameplayActivityIndex {
+    pub(crate) fn refresh_actor(&mut self, actor: Entity, active: bool, pending: bool) {
+        let key = actor.to_bits();
+        if active {
+            self.active.insert(key, actor);
+        } else {
+            self.active.remove(&key);
+        }
+        if pending {
+            self.pending.insert(key, actor);
+        } else {
+            self.pending.remove(&key);
+        }
+    }
+
+    pub(crate) fn mark_spent(&mut self, actor: Entity) {
+        self.spent.insert(actor.to_bits(), actor);
+    }
+
+    pub(crate) fn schedule_periodic(
+        &mut self,
+        actor: Entity,
+        action: ActionInstanceId,
+        ability: AbilityId,
+        due_tick: u64,
+        interval: u64,
     ) {
-        self.bindings.retain(|binding| {
-            !(binding.actor == actor
-                && binding.action == action
-                && binding.bound_index == bound_index)
-        });
+        self.remove_periodic_action(actor, action);
+        let key = (due_tick, actor.to_bits(), action.0);
+        self.periodic.insert(
+            key,
+            PeriodicJob {
+                actor,
+                action,
+                ability,
+                interval,
+            },
+        );
+        self.periodic_by_action
+            .insert((actor.to_bits(), action.0), due_tick);
+    }
+
+    pub(crate) fn remove_periodic_action(&mut self, actor: Entity, action: ActionInstanceId) {
+        let action_key = (actor.to_bits(), action.0);
+        if let Some(due) = self.periodic_by_action.remove(&action_key) {
+            self.periodic.remove(&(due, actor.to_bits(), action.0));
+        }
+    }
+
+    pub(crate) fn pop_next_due(&mut self, now: u64) -> Option<((u64, u64, u64), PeriodicJob)> {
+        let key = *self.periodic.keys().next()?;
+        if key.0 > now {
+            return None;
+        }
+        let job = self.periodic.remove(&key)?;
+        self.periodic_by_action.remove(&(key.1, key.2));
+        Some((key, job))
+    }
+
+    pub(crate) fn remove_actor_aux(&mut self, actor: Entity) {
+        let bits = actor.to_bits();
+        self.active.remove(&bits);
+        self.pending.remove(&bits);
+        self.spent.remove(&bits);
+        let actions: Vec<_> = self
+            .periodic_by_action
+            .keys()
+            .filter(|(actor_bits, _)| *actor_bits == bits)
+            .copied()
+            .collect();
+        for action_key in actions {
+            if let Some(due) = self.periodic_by_action.remove(&action_key) {
+                self.periodic.remove(&(due, action_key.0, action_key.1));
+            }
+        }
     }
 }
 
@@ -414,6 +668,9 @@ pub(crate) struct GameplayAbilityScratch {
     pub pending_cooldowns: BTreeMap<(u64, ActorOrder), PendingCooldown>,
     pub receipt_cursor: bevy::ecs::message::MessageCursor<EffectReceipt>,
     pub request_cursor: bevy::ecs::message::MessageCursor<GameplayAbilityRequest>,
+    pub target_request_cursor: bevy::ecs::message::MessageCursor<GameplayAbilityTargetRequest>,
+    pub cooldown_request_cursor: bevy::ecs::message::MessageCursor<super::GameplayCooldownRequest>,
+    pub effect_event_cursor: bevy::ecs::message::MessageCursor<crate::EffectEvent>,
 }
 
 #[derive(bevy::prelude::Resource, Default)]

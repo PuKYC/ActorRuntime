@@ -52,6 +52,7 @@ jobs:
           cargo run --locked --example freeze_plugin
           cargo run --locked --example gameplay_data --features effects
           cargo run --locked --example gameplay_abilities --features ability-gameplay
+          cargo run --locked --example gameplay_showcase --features ability-gameplay
           cargo run --locked --example data_perf
           cargo run --locked --example demo
 
@@ -90,6 +91,8 @@ jobs:
             flags: "--no-default-features --features effects"
           - name: ability-gameplay
             flags: "--no-default-features --features ability-gameplay"
+          - name: ability-gameplay+parallel-dispatch
+            flags: "--no-default-features --features ability-gameplay,parallel-dispatch"
           - name: all-features
             flags: "--all-features"
     name: test (${{ matrix.name }})

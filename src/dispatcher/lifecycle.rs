@@ -15,6 +15,9 @@ use crate::{
     SourceToken, StateKey, adapter::Kernel, graph::StateIds, model::Intents,
 };
 
+#[cfg(feature = "ability-gameplay")]
+use crate::{AbilityId, ActionInstanceId, ActorOrder};
+
 use super::{
     ActorEffects, Tick,
     reconcile::{Reconciler, Stabilizer},
@@ -22,6 +25,25 @@ use super::{
 
 pub(super) const RUNTIME_DISCARDED: &str = "ActorRuntime was removed or replaced";
 pub(super) const ACTOR_DETACHED: &str = "ActorInstance was detached";
+
+/// One pre-validated ability activation grant consumed at the lowest ability
+/// start boundary. Grants are keyed by the exact ordered request so unrelated
+/// requests in the same tick cannot borrow a valid activation.
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AbilityActivationKind {
+    Start,
+    Control { action: ActionInstanceId },
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AbilityActivationGrant {
+    pub(crate) order: ActorOrder,
+    pub(crate) ability: AbilityId,
+    pub(crate) kind: AbilityActivationKind,
+    pub(crate) tick: u64,
+}
 
 /// An actor installed by [`spawn_actor`]. Removing or replacing the component
 /// unloads it; a value returned by Bevy's `take` cannot be reinserted as a live actor.
@@ -35,9 +57,86 @@ pub struct ActorInstance {
     pub(super) modifiers: MovementModifiers,
     pub(super) spawn_tick: u64,
     fault: Option<String>,
+    #[cfg(feature = "ability-gameplay")]
+    pub(super) activation_grants: Vec<AbilityActivationGrant>,
+    #[cfg(feature = "ability-gameplay")]
+    pub(super) denied_ability_activations: Vec<(ActorOrder, AbilityId, u64)>,
+}
+
+#[cfg(feature = "ability-gameplay")]
+pub(crate) fn consume_ability_activation(
+    grants: &mut Vec<AbilityActivationGrant>,
+    order: ActorOrder,
+    ability: AbilityId,
+    tick: u64,
+    current_action: Option<ActionIntent>,
+) -> bool {
+    let Some(index) = grants
+        .iter()
+        .position(|grant| grant.order == order && grant.ability == ability && grant.tick == tick)
+    else {
+        return false;
+    };
+    let grant = grants.remove(index);
+    match grant.kind {
+        AbilityActivationKind::Start => current_action.is_none(),
+        AbilityActivationKind::Control { action } => current_action
+            .is_some_and(|current| current.instance == action && current.ability == ability),
+    }
+}
+
+#[cfg(feature = "ability-gameplay")]
+pub(crate) fn clear_ability_activations(grants: &mut Vec<AbilityActivationGrant>) {
+    grants.clear();
+}
+
+#[cfg(feature = "ability-gameplay")]
+pub(crate) fn take_ability_denial(
+    denials: &mut Vec<(ActorOrder, AbilityId, u64)>,
+    order: ActorOrder,
+    ability: AbilityId,
+    tick: u64,
+) -> bool {
+    let Some(index) = denials
+        .iter()
+        .position(|&(denied_order, denied_ability, denied_tick)| {
+            denied_order == order && denied_ability == ability && denied_tick == tick
+        })
+    else {
+        return false;
+    };
+    denials.remove(index);
+    true
 }
 
 impl ActorInstance {
+    /// Authorize one ordered ability request to pass the core start boundary.
+    /// Gameplay integration calls this only after its own validation succeeds.
+    #[cfg(feature = "ability-gameplay")]
+    pub(crate) fn grant_ability_activation(&mut self, grant: AbilityActivationGrant) {
+        // Replacing an earlier grant for the same key is deterministic: the
+        // latest validation for the exact order wins only if the key itself is
+        // valid, and duplicate request orders are rejected by the caller.
+        self.activation_grants
+            .retain(|existing| existing.order != grant.order || existing.ability != grant.ability);
+        self.activation_grants.push(grant);
+    }
+
+    /// Drop all grants that were not consumed during the current dispatch tick.
+    #[cfg(feature = "ability-gameplay")]
+    pub(crate) fn clear_ability_activations(&mut self) {
+        clear_ability_activations(&mut self.activation_grants);
+    }
+
+    #[cfg(feature = "ability-gameplay")]
+    pub(crate) fn take_ability_denial(
+        &mut self,
+        order: ActorOrder,
+        ability: AbilityId,
+        tick: u64,
+    ) -> bool {
+        take_ability_denial(&mut self.denied_ability_activations, order, ability, tick)
+    }
     pub fn is_active(&self, runtime: &ActorRuntime, state: StateKey) -> bool {
         self.belongs_to(runtime)
             && self.snapshot.as_ref().is_some_and(|snapshot| {
@@ -72,6 +171,13 @@ impl ActorInstance {
     /// An isolated actor no longer has a live Snapshot or accepts messages.
     pub fn fault(&self) -> Option<&str> {
         self.fault.as_deref()
+    }
+
+    /// Whether isolation came from removing or replacing the ActorRuntime
+    /// rather than detaching the component instance.
+    #[cfg(feature = "ability-gameplay")]
+    pub(crate) fn is_runtime_isolated(&self) -> bool {
+        self.fault.as_deref() == Some(RUNTIME_DISCARDED)
     }
 
     /// Whether this actor belongs to `runtime` and is currently in the
@@ -224,6 +330,10 @@ pub(super) fn spawn_actor_with(
         modifiers,
         spawn_tick: tick.now,
         fault: None,
+        #[cfg(feature = "ability-gameplay")]
+        activation_grants: Vec::new(),
+        #[cfg(feature = "ability-gameplay")]
+        denied_ability_activations: Vec::new(),
     };
     let entity = insert(world, actor);
     // Spawn observers can detach the instance or discard the runtime before

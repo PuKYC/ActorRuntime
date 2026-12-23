@@ -2,19 +2,27 @@
 
 use std::collections::BTreeMap;
 
-use bevy::{ecs::message::Messages, prelude::*};
+use bevy::{
+    ecs::{lifecycle::HookContext, message::Messages, world::DeferredWorld},
+    prelude::*,
+};
 
 use crate::{
     AbilityTemplate, ActiveEffects, ActorEffect, ActorEffects, ActorEvent, ActorInstance,
     ActorMessage, ActorOrder, ActorProducer, ActorRuntime, ActorSet, AttributeId, AttributeSet,
     EffectCommand, EffectId, EffectInstanceId, EffectPlugin, EffectReceiptOutcome, EffectRequest,
     EffectSet, ExtensionIdAllocator, TagSet,
+    dispatcher::lifecycle::{AbilityActivationGrant, AbilityActivationKind},
 };
 
 use super::{
+    cooldown::{
+        CooldownCommand, CooldownRecord, CooldownTarget, GameplayCooldownIndex,
+        GameplayCooldownRequest,
+    },
     definition::{
         AbilityCost, AbilityEffectBinding, AbilityEffectTarget, AbilityEffectTrigger,
-        AbilityRequirements, AbilityTargetPolicy, CooldownKind, CooldownStartTiming, CostTiming,
+        AbilityRequirements, CooldownKind, CooldownStartTiming, CostTiming,
         GameplayAbilityDefinition,
     },
     registry::{CooldownRule, GameplayAbilityRegistry, ResolvedCooldownKey},
@@ -22,8 +30,12 @@ use super::{
         AbilityFailureReason, AbilityInternalError, AbilityInterruptReason, ActiveAbilityRuntime,
         BoundEffectRuntime, GameplayAbilityEvent, GameplayAbilityEventKind,
         GameplayAbilityProducer, GameplayAbilityRequest, GameplayAbilityScratch,
-        GameplayAbilityState, GameplayBindingIndex, PendingActivation, PendingCooldown,
-        PendingEffectBinding, ReservedCost, TrackedBinding,
+        GameplayAbilityState, GameplayAbilityTargetRequest, GameplayActivityIndex,
+        GameplayBindingIndex, PendingActivation, PendingCooldown, PendingEffectBinding,
+        ReservedCost, TrackedBinding,
+    },
+    targeting::{
+        AbilityTargeting, AbilityTargets, ResolvedTargets, resolve_targets, revalidate_targets,
     },
 };
 
@@ -49,6 +61,8 @@ impl Plugin for GameplayAbilityPlugin {
         app.insert_resource(registry);
         app.init_resource::<GameplayAbilityScratch>();
         app.init_resource::<GameplayBindingIndex>();
+        app.init_resource::<GameplayCooldownIndex>();
+        app.init_resource::<GameplayActivityIndex>();
         app.init_resource::<GameplayAbilityProducer>();
         if !app.world().contains_resource::<ExtensionIdAllocator>() {
             app.init_resource::<ExtensionIdAllocator>();
@@ -67,6 +81,8 @@ impl Plugin for GameplayAbilityPlugin {
                 Some(ActorProducer::new(id));
         }
         app.add_message::<GameplayAbilityRequest>();
+        app.add_message::<GameplayAbilityTargetRequest>();
+        app.add_message::<GameplayCooldownRequest>();
         app.add_message::<GameplayAbilityEvent>();
         app.add_systems(FixedUpdate, collect_requests.in_set(ActorSet::Collect))
             .add_systems(
@@ -131,14 +147,23 @@ fn current_tick(world: &World) -> u64 {
         .map_or(0, |effects| effects.tick())
 }
 
+fn cooldown_rule_for_effect<'a>(
+    runtime: &ActorRuntime,
+    registry: &'a GameplayAbilityRegistry,
+    effect_id: EffectId,
+) -> Option<&'a CooldownRule> {
+    registry
+        .all_cooldown_rules()
+        .iter()
+        .find(|rule| runtime.effect_id(&rule.effect_name) == Some(effect_id))
+}
+
 fn cooldown_identity_for_effect(
     runtime: &ActorRuntime,
     registry: &GameplayAbilityRegistry,
     effect_id: EffectId,
 ) -> Option<(ResolvedCooldownKey, CooldownKind)> {
-    registry.all_cooldown_rules().iter().find_map(|rule| {
-        (runtime.effect_id(&rule.effect_name) == Some(effect_id)).then_some((rule.key, rule.kind))
-    })
+    cooldown_rule_for_effect(runtime, registry, effect_id).map(|rule| (rule.key, rule.kind))
 }
 
 fn active_cooldown_entries(
@@ -150,7 +175,14 @@ fn active_cooldown_entries(
 ) -> Vec<(ResolvedCooldownKey, CooldownKind, Option<EffectInstanceId>)> {
     let registry = runtime.gameplay_ability_registry();
     let mut entries = Vec::new();
-    if let Some(effects) = world.get::<ActiveEffects>(actor) {
+    if let Some(index) = world.get_resource::<GameplayCooldownIndex>() {
+        for (key, record) in index.keys_for_actor(actor) {
+            if record.expire_tick.is_some_and(|expire| expire <= now) {
+                continue;
+            }
+            entries.push((key, record.kind, Some(record.instance)));
+        }
+    } else if let Some(effects) = world.get::<ActiveEffects>(actor) {
         for effect in effects.iter() {
             if effect.expire_tick.is_some_and(|expire| expire <= now) {
                 continue;
@@ -213,17 +245,77 @@ fn check_active_cooldowns(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+struct IncomingRequest {
+    actor: Entity,
+    ability: crate::AbilityId,
+    order: ActorOrder,
+    targets: AbilityTargets,
+    expires_tick: Option<u64>,
+}
+
+fn compare_targets(left: &AbilityTargets, right: &AbilityTargets) -> std::cmp::Ordering {
+    fn rank(targets: &AbilityTargets) -> u8 {
+        match targets {
+            AbilityTargets::None => 0,
+            AbilityTargets::SelfTarget => 1,
+            AbilityTargets::Entity(_) => 2,
+            AbilityTargets::Entities(_) => 3,
+            AbilityTargets::Position(_) => 4,
+            AbilityTargets::Direction(_) => 5,
+        }
+    }
+    match (left, right) {
+        (AbilityTargets::Entity(left), AbilityTargets::Entity(right)) => {
+            left.to_bits().cmp(&right.to_bits())
+        }
+        (AbilityTargets::Entities(left), AbilityTargets::Entities(right)) => left
+            .iter()
+            .map(|entity| entity.to_bits())
+            .cmp(right.iter().map(|entity| entity.to_bits())),
+        (AbilityTargets::Position(left), AbilityTargets::Position(right)) => left
+            .iter()
+            .map(|value| value.to_bits())
+            .cmp(right.iter().map(|value| value.to_bits())),
+        (AbilityTargets::Direction(left), AbilityTargets::Direction(right)) => left
+            .iter()
+            .map(|value| value.to_bits())
+            .cmp(right.iter().map(|value| value.to_bits())),
+        _ => rank(left).cmp(&rank(right)),
+    }
+}
+
+fn compiled_targeting(runtime: &ActorRuntime, ability: crate::AbilityId) -> AbilityTargeting {
+    runtime
+        .gameplay_ability_registry()
+        .targeting(ability)
+        .cloned()
+        .unwrap_or_else(|| {
+            let policy = runtime
+                .gameplay_ability(ability)
+                .map(|definition| definition.target)
+                .unwrap_or_default();
+            AbilityTargeting {
+                required: policy.required,
+                allow_self: policy.allow_self,
+                require_alive: policy.require_alive,
+                max_targets: Some(1),
+                ..AbilityTargeting::default()
+            }
+        })
+}
+
 enum ValidatedRequest {
     Control,
     Pending {
-        target: Option<Entity>,
+        targets: ResolvedTargets,
         costs: Vec<ReservedCost>,
     },
 }
 
 fn validate_request(
     world: &World,
-    request: &GameplayAbilityRequest,
+    request: &IncomingRequest,
     now: u64,
 ) -> Result<ValidatedRequest, AbilityFailureReason> {
     let runtime = world
@@ -262,59 +354,18 @@ fn validate_request(
         return Err(AbilityFailureReason::StateNotAllowed);
     }
 
-    validate_target(world, runtime, request, definition)?;
+    let targeting = runtime
+        .gameplay_ability_registry()
+        .targeting(request.ability)
+        .cloned()
+        .unwrap_or_else(|| compiled_targeting(runtime, request.ability));
+    let targets = resolve_targets(world, runtime, request.actor, &targeting, &request.targets)?;
     validate_tags(world, request.actor, definition)?;
     validate_attributes(world, runtime, request.actor, &definition.requirements)?;
     validate_cooldowns(world, runtime, request, now)?;
     let costs = check_and_reserve_costs(world, request.actor, definition)?;
 
-    Ok(ValidatedRequest::Pending {
-        target: request.target,
-        costs,
-    })
-}
-
-fn validate_target(
-    world: &World,
-    runtime: &ActorRuntime,
-    request: &GameplayAbilityRequest,
-    definition: &GameplayAbilityDefinition,
-) -> Result<(), AbilityFailureReason> {
-    validate_target_policy(
-        world,
-        runtime,
-        request.actor,
-        request.target,
-        definition.target,
-    )
-}
-
-fn validate_target_policy(
-    world: &World,
-    runtime: &ActorRuntime,
-    actor: Entity,
-    target: Option<Entity>,
-    policy: AbilityTargetPolicy,
-) -> Result<(), AbilityFailureReason> {
-    if policy.required && target.is_none() {
-        return Err(AbilityFailureReason::InvalidTarget);
-    }
-    let Some(target) = target else {
-        return Ok(());
-    };
-    if !policy.allow_self && target == actor {
-        return Err(AbilityFailureReason::InvalidTarget);
-    }
-    if world.get_entity(target).is_err() {
-        return Err(AbilityFailureReason::TargetExpired);
-    }
-    if policy.require_alive
-        && let Some(instance) = world.get::<ActorInstance>(target)
-        && (instance.fault().is_some() || instance.is_dead(runtime))
-    {
-        return Err(AbilityFailureReason::TargetExpired);
-    }
-    Ok(())
+    Ok(ValidatedRequest::Pending { targets, costs })
 }
 
 fn validate_tags(
@@ -396,7 +447,7 @@ fn validate_attributes(
 fn validate_cooldowns(
     world: &World,
     runtime: &ActorRuntime,
-    request: &GameplayAbilityRequest,
+    request: &IncomingRequest,
     now: u64,
 ) -> Result<(), AbilityFailureReason> {
     let state = world.get::<GameplayAbilityState>(request.actor);
@@ -490,52 +541,107 @@ fn check_and_reserve_costs(
 
 fn collect_requests(world: &mut World) {
     let now = current_tick(world);
-    let mut scratch = world
-        .remove_resource::<GameplayAbilityScratch>()
-        .unwrap_or_default();
-    let requests = {
-        let Some(messages) = world.get_resource::<Messages<GameplayAbilityRequest>>() else {
-            world.insert_resource(scratch);
-            return;
-        };
-        scratch
-            .request_cursor
-            .read(messages)
-            .cloned()
-            .collect::<Vec<_>>()
+    let (mut request_cursor, mut target_request_cursor, mut cooldown_request_cursor) = {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        (
+            std::mem::take(&mut scratch.request_cursor),
+            std::mem::take(&mut scratch.target_request_cursor),
+            std::mem::take(&mut scratch.cooldown_request_cursor),
+        )
     };
-    scratch.requests.clear();
-    scratch.pending_bindings.clear();
-    scratch.pending_cooldowns.clear();
-    world.insert_resource(scratch);
+    let mut requests = Vec::new();
+    if let Some(messages) = world.get_resource::<Messages<GameplayAbilityRequest>>() {
+        for request in request_cursor.read(messages) {
+            requests.push(IncomingRequest {
+                actor: request.actor,
+                ability: request.ability,
+                order: request.order,
+                targets: ResolvedTargets::from_legacy(request.target),
+                expires_tick: request.expires_tick,
+            });
+        }
+    }
+    if let Some(messages) = world.get_resource::<Messages<GameplayAbilityTargetRequest>>() {
+        for request in target_request_cursor.read(messages) {
+            requests.push(IncomingRequest {
+                actor: request.actor,
+                ability: request.ability,
+                order: request.order,
+                targets: request.targets.clone(),
+                expires_tick: request.expires_tick,
+            });
+        }
+    }
+    let mut cooldown_requests = Vec::new();
+    if let Some(messages) = world.get_resource::<Messages<GameplayCooldownRequest>>() {
+        cooldown_requests.extend(cooldown_request_cursor.read(messages).cloned());
+    }
+    {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        scratch.request_cursor = request_cursor;
+        scratch.target_request_cursor = target_request_cursor;
+        scratch.cooldown_request_cursor = cooldown_request_cursor;
+        scratch.requests.clear();
+        scratch.pending_bindings.clear();
+        scratch.pending_cooldowns.clear();
+    }
 
-    for entity in actors_with_state(world) {
+    cooldown_requests.sort_by(|left, right| {
+        (left.actor.to_bits(), left.order, left.command).cmp(&(
+            right.actor.to_bits(),
+            right.order,
+            right.command,
+        ))
+    });
+    for request in cooldown_requests {
+        apply_cooldown_command(world, &request, now);
+    }
+
+    let spent_actors: Vec<Entity> = world
+        .resource::<GameplayActivityIndex>()
+        .spent
+        .values()
+        .copied()
+        .collect();
+    for entity in spent_actors {
         if let Some(mut state) = world.get_mut::<GameplayAbilityState>(entity) {
             state.clear_spent_this_tick();
         }
     }
+    world.resource_mut::<GameplayActivityIndex>().spent.clear();
 
     process_periodic(world, now);
 
-    let mut requests = requests;
     requests.sort_by(|a, b| {
-        (a.actor.to_bits(), a.order)
-            .cmp(&(b.actor.to_bits(), b.order))
-            .then_with(|| a.ability.index().cmp(&b.ability.index()))
+        (a.actor.to_bits(), a.order, a.ability.index())
+            .cmp(&(b.actor.to_bits(), b.order, b.ability.index()))
+            .then_with(|| compare_targets(&a.targets, &b.targets))
+            .then_with(|| a.expires_tick.cmp(&b.expires_tick))
     });
-    let mut last: Option<(Entity, ActorOrder)> = None;
-    for request in requests {
-        if last == Some((request.actor, request.order)) {
-            emit_event(
-                world,
-                request.actor,
-                request.ability,
-                Some(request.order),
-                GameplayAbilityEventKind::Rejected(AbilityFailureReason::DuplicateOrder),
-            );
+    let mut index = 0;
+    while index < requests.len() {
+        let key = (requests[index].actor, requests[index].order);
+        let mut end = index + 1;
+        while end < requests.len() && (requests[end].actor, requests[end].order) == key {
+            end += 1;
+        }
+        if end - index > 1 {
+            // A duplicate order rejects the whole group, independent of input,
+            // ability, target, or thread completion order.
+            for request in &requests[index..end] {
+                emit_event(
+                    world,
+                    request.actor,
+                    request.ability,
+                    Some(request.order),
+                    GameplayAbilityEventKind::Rejected(AbilityFailureReason::DuplicateOrder),
+                );
+            }
+            index = end;
             continue;
         }
-        last = Some((request.actor, request.order));
+        let request = requests[index].clone();
+        index = end;
         match validate_request(world, &request, now) {
             Err(reason) => emit_event(
                 world,
@@ -545,13 +651,30 @@ fn collect_requests(world: &mut World) {
                 GameplayAbilityEventKind::Rejected(reason),
             ),
             Ok(ValidatedRequest::Control) => {
+                let action = world
+                    .get::<ActorInstance>(request.actor)
+                    .and_then(ActorInstance::action)
+                    .map(|action| action.instance);
+                let Some(action) = action else {
+                    continue;
+                };
+                grant_activation(
+                    world,
+                    request.actor,
+                    AbilityActivationGrant {
+                        order: request.order,
+                        ability: request.ability,
+                        kind: AbilityActivationKind::Control { action },
+                        tick: now,
+                    },
+                );
                 let _ = world.write_message(ActorMessage {
                     target: request.actor,
                     order: request.order,
                     event: ActorEvent::RequestAbility(request.ability),
                 });
             }
-            Ok(ValidatedRequest::Pending { target, costs }) => {
+            Ok(ValidatedRequest::Pending { targets, costs }) => {
                 if world.get::<GameplayAbilityState>(request.actor).is_none() {
                     world
                         .entity_mut(request.actor)
@@ -560,11 +683,22 @@ fn collect_requests(world: &mut World) {
                 if let Some(mut state) = world.get_mut::<GameplayAbilityState>(request.actor) {
                     state.pending.push(PendingActivation {
                         ability: request.ability,
-                        target,
+                        targets,
                         order: request.order,
                         costs,
                     });
                 }
+                refresh_activity(world, request.actor);
+                grant_activation(
+                    world,
+                    request.actor,
+                    AbilityActivationGrant {
+                        order: request.order,
+                        ability: request.ability,
+                        kind: AbilityActivationKind::Start,
+                        tick: now,
+                    },
+                );
                 let _ = world.write_message(ActorMessage {
                     target: request.actor,
                     order: request.order,
@@ -575,77 +709,291 @@ fn collect_requests(world: &mut World) {
     }
 }
 
-fn actors_with_state(world: &mut World) -> Vec<Entity> {
-    let mut entities = {
-        let mut query = world.query_filtered::<Entity, With<GameplayAbilityState>>();
-        query.iter(world).collect::<Vec<_>>()
+fn grant_activation(world: &mut World, actor: Entity, grant: AbilityActivationGrant) {
+    if let Some(mut instance) = world.get_mut::<ActorInstance>(actor) {
+        instance.grant_ability_activation(grant);
+    }
+}
+
+pub(crate) fn check_availability(
+    world: &World,
+    actor: Entity,
+    ability: crate::AbilityId,
+    targets: &AbilityTargets,
+) -> Result<(), AbilityFailureReason> {
+    let request = IncomingRequest {
+        actor,
+        ability,
+        order: ActorOrder {
+            producer: 0,
+            sequence: 0,
+        },
+        targets: targets.clone(),
+        expires_tick: None,
     };
-    entities.sort_by_key(|entity| entity.to_bits());
-    entities
+    validate_request(world, &request, current_tick(world)).map(|_| ())
+}
+
+fn matching_cooldowns(
+    world: &World,
+    actor: Entity,
+    target: CooldownTarget,
+) -> Vec<(ResolvedCooldownKey, CooldownRecord)> {
+    let Some(index) = world.get_resource::<GameplayCooldownIndex>() else {
+        return Vec::new();
+    };
+    match target {
+        CooldownTarget::Ability(ability) => index
+            .get(actor, ResolvedCooldownKey::Ability(ability))
+            .map(|record| vec![(ResolvedCooldownKey::Ability(ability), *record)])
+            .unwrap_or_default(),
+        CooldownTarget::Shared(tag) => index
+            .get(actor, ResolvedCooldownKey::Shared(tag))
+            .map(|record| vec![(ResolvedCooldownKey::Shared(tag), *record)])
+            .unwrap_or_default(),
+        CooldownTarget::Global => index
+            .get(actor, ResolvedCooldownKey::Global)
+            .map(|record| vec![(ResolvedCooldownKey::Global, *record)])
+            .unwrap_or_default(),
+        CooldownTarget::Category(tag) => index
+            .keys_for_actor(actor)
+            .into_iter()
+            .filter(|(key, _)| *key == ResolvedCooldownKey::Category(tag))
+            .collect(),
+    }
+}
+
+fn emit_cooldown_changed(
+    world: &mut World,
+    actor: Entity,
+    record: &CooldownRecord,
+    remaining_ticks: u64,
+    order: ActorOrder,
+) {
+    emit_event(
+        world,
+        actor,
+        record.ability,
+        Some(order),
+        GameplayAbilityEventKind::CooldownChanged {
+            kind: record.kind,
+            remaining_ticks,
+        },
+    );
+}
+
+fn remove_cooldown_record(
+    world: &mut World,
+    actor: Entity,
+    key: ResolvedCooldownKey,
+    request: &GameplayCooldownRequest,
+) {
+    let Some(record) = world
+        .resource_mut::<GameplayCooldownIndex>()
+        .remove_key(actor, key)
+    else {
+        return;
+    };
+    let order = next_order(world);
+    let _ = world.write_message(EffectRequest {
+        target: actor,
+        order,
+        command: EffectCommand::Remove {
+            instance: record.instance,
+        },
+    });
+    emit_cooldown_changed(world, actor, &record, 0, request.order);
+}
+
+fn apply_cooldown_command(world: &mut World, request: &GameplayCooldownRequest, now: u64) {
+    let actor = request.actor;
+    let actor_exists = world.get_entity(actor).is_ok();
+    if !actor_exists {
+        return;
+    }
+    match request.command {
+        CooldownCommand::Reset { target } => {
+            for (key, _) in matching_cooldowns(world, actor, target) {
+                remove_cooldown_record(world, actor, key, request);
+            }
+        }
+        CooldownCommand::SetRemaining { target, ticks } => {
+            for (key, record) in matching_cooldowns(world, actor, target) {
+                if ticks == 0 {
+                    remove_cooldown_record(world, actor, key, request);
+                    continue;
+                }
+                let expire = now.saturating_add(ticks);
+                if crate::effects::retime_effect_expiry(world, actor, record.instance, Some(expire))
+                {
+                    world.resource_mut::<GameplayCooldownIndex>().update_expiry(
+                        actor,
+                        key,
+                        Some(expire),
+                    );
+                    emit_cooldown_changed(world, actor, &record, ticks, request.order);
+                } else {
+                    world
+                        .resource_mut::<GameplayCooldownIndex>()
+                        .remove_key(actor, key);
+                }
+            }
+        }
+        CooldownCommand::AdjustRemaining { target, delta } => {
+            for (key, record) in matching_cooldowns(world, actor, target) {
+                let current = record
+                    .expire_tick
+                    .map_or(0, |expire| expire.saturating_sub(now))
+                    .min(i64::MAX as u64) as i64;
+                let next = current.saturating_add(delta).max(0) as u64;
+                if next == 0 {
+                    remove_cooldown_record(world, actor, key, request);
+                    continue;
+                }
+                let expire = now.saturating_add(next);
+                if crate::effects::retime_effect_expiry(world, actor, record.instance, Some(expire))
+                {
+                    world.resource_mut::<GameplayCooldownIndex>().update_expiry(
+                        actor,
+                        key,
+                        Some(expire),
+                    );
+                    emit_cooldown_changed(world, actor, &record, next, request.order);
+                } else {
+                    world
+                        .resource_mut::<GameplayCooldownIndex>()
+                        .remove_key(actor, key);
+                }
+            }
+        }
+    }
+}
+
+fn refresh_activity(world: &mut World, actor: Entity) {
+    let (active, pending) = match world.get::<GameplayAbilityState>(actor) {
+        Some(state) => (!state.active.is_empty(), !state.pending.is_empty()),
+        None => (false, false),
+    };
+    world
+        .resource_mut::<GameplayActivityIndex>()
+        .refresh_actor(actor, active, pending);
+}
+
+fn set_periodic_next(
+    world: &mut World,
+    actor: Entity,
+    action: crate::ActionInstanceId,
+    ability: crate::AbilityId,
+    due_tick: u64,
+    interval: u64,
+) {
+    if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor)
+        && let Some(active) = state
+            .active
+            .iter_mut()
+            .find(|active| active.action == action)
+    {
+        active.periodic_next_tick = Some(due_tick);
+    }
+    world
+        .resource_mut::<GameplayActivityIndex>()
+        .schedule_periodic(actor, action, ability, due_tick, interval);
 }
 
 fn process_periodic(world: &mut World, now: u64) {
-    for actor in actors_with_state(world) {
-        let due = {
-            let Some(state) = world.get::<GameplayAbilityState>(actor) else {
-                continue;
-            };
-            let runtime = world.get_resource::<ActorRuntime>();
-            state
-                .active
-                .iter()
-                .filter(|active| active.periodic_next_tick.is_some_and(|next| next <= now))
-                .filter_map(|active| {
-                    let runtime = runtime?;
-                    let definition = runtime.gameplay_ability(active.ability)?;
-                    definition
-                        .periodic
-                        .as_ref()
-                        .map(|periodic| (active.action, active.ability, periodic.interval_ticks))
-                })
-                .collect::<Vec<_>>()
+    loop {
+        let next = world
+            .resource_mut::<GameplayActivityIndex>()
+            .pop_next_due(now);
+        let Some((key, job)) = next else {
+            break;
         };
-        for (action, ability, interval) in due {
-            let Some(definition_costs) = world
-                .get_resource::<ActorRuntime>()
-                .and_then(|runtime| runtime.gameplay_ability(ability))
-                .map(|definition| definition.costs.to_vec())
-            else {
-                continue;
-            };
-
-            let periodic_costs: Vec<(AttributeId, f32)> = definition_costs
-                .iter()
-                .filter(|cost| cost.timing == CostTiming::Periodic)
-                .map(|cost| (cost.attribute, cost.amount))
-                .collect();
-            let totals = aggregate_costs(
-                definition_costs
-                    .iter()
-                    .filter(|cost| cost.timing == CostTiming::Periodic),
-                Some(CostTiming::Periodic),
+        let actor = job.actor;
+        let action = job.action;
+        let ability = job.ability;
+        let interval = job.interval;
+        let current = world
+            .get::<GameplayAbilityState>(actor)
+            .and_then(|state| state.active_by_action(action))
+            .is_some_and(|active| {
+                active.ability == ability && active.periodic_next_tick == Some(key.0)
+            });
+        if !current {
+            continue;
+        }
+        if revalidate_and_update_active_targets(world, actor, action, ability).is_err() {
+            interrupt_active(
+                world,
+                actor,
+                action,
+                AbilityInterruptReason::TargetLost,
+                now,
             );
-            let mut failure = None;
-            for (&attribute, &total) in &totals {
-                let Some(attributes) = world.get::<AttributeSet>(actor) else {
-                    failure = Some(attribute);
-                    break;
-                };
-                let Some(value) = attributes.value(attribute) else {
-                    failure = Some(attribute);
-                    break;
-                };
-                let (reserved, spent) = world
-                    .get::<GameplayAbilityState>(actor)
-                    .map_or((0.0, 0.0), |state| {
-                        (state.reserved(attribute), state.spent_this_tick(attribute))
-                    });
-                if value.current - reserved - spent + 1e-5 < total {
-                    failure = Some(attribute);
-                    break;
-                }
+            continue;
+        }
+        let Some(definition_costs) = world
+            .get_resource::<ActorRuntime>()
+            .and_then(|runtime| runtime.gameplay_ability(ability))
+            .map(|definition| definition.costs.to_vec())
+        else {
+            continue;
+        };
+
+        let periodic_costs: Vec<(AttributeId, f32)> = definition_costs
+            .iter()
+            .filter(|cost| cost.timing == CostTiming::Periodic)
+            .map(|cost| (cost.attribute, cost.amount))
+            .collect();
+        let totals = aggregate_costs(
+            definition_costs
+                .iter()
+                .filter(|cost| cost.timing == CostTiming::Periodic),
+            Some(CostTiming::Periodic),
+        );
+        let mut failure = None;
+        for (&attribute, &total) in &totals {
+            let Some(attributes) = world.get::<AttributeSet>(actor) else {
+                failure = Some(attribute);
+                break;
+            };
+            let Some(value) = attributes.value(attribute) else {
+                failure = Some(attribute);
+                break;
+            };
+            let (reserved, spent) = world
+                .get::<GameplayAbilityState>(actor)
+                .map_or((0.0, 0.0), |state| {
+                    (state.reserved(attribute), state.spent_this_tick(attribute))
+                });
+            if value.current - reserved - spent + 1e-5 < total {
+                failure = Some(attribute);
+                break;
             }
-            if let Some(attribute) = failure {
+        }
+        if let Some(attribute) = failure {
+            interrupt_active(
+                world,
+                actor,
+                action,
+                AbilityInterruptReason::ResourceDepleted(attribute),
+                now,
+            );
+            continue;
+        }
+        if !totals.is_empty() {
+            let batch: Vec<(AttributeId, f32)> = totals
+                .iter()
+                .map(|(&attribute, &total)| (attribute, total))
+                .collect();
+            let failed = match world.get_mut::<AttributeSet>(actor) {
+                Some(mut attributes) => match attributes.try_consume_batch(&batch) {
+                    Ok(()) => None,
+                    Err(crate::AttributeError::InsufficientResource(attribute)) => Some(attribute),
+                    Err(_) => totals.keys().next().copied(),
+                },
+                None => totals.keys().next().copied(),
+            };
+            if let Some(attribute) = failed {
                 interrupt_active(
                     world,
                     actor,
@@ -655,117 +1003,92 @@ fn process_periodic(world: &mut World, now: u64) {
                 );
                 continue;
             }
-            if !totals.is_empty() {
-                let batch: Vec<(AttributeId, f32)> = totals
-                    .iter()
-                    .map(|(&attribute, &total)| (attribute, total))
-                    .collect();
-                let failed = match world.get_mut::<AttributeSet>(actor) {
-                    Some(mut attributes) => match attributes.try_consume_batch(&batch) {
-                        Ok(()) => None,
-                        Err(crate::AttributeError::InsufficientResource(attribute)) => {
-                            Some(attribute)
-                        }
-                        Err(_) => totals.keys().next().copied(),
-                    },
-                    None => totals.keys().next().copied(),
-                };
-                if let Some(attribute) = failed {
-                    interrupt_active(
-                        world,
-                        actor,
-                        action,
-                        AbilityInterruptReason::ResourceDepleted(attribute),
-                        now,
-                    );
-                    continue;
+            if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
+                for (&attribute, &total) in &totals {
+                    state.record_spent_this_tick(attribute, total);
                 }
-                if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
-                    for (&attribute, &total) in &totals {
-                        state.record_spent_this_tick(attribute, total);
-                    }
-                    if let Some(active) = state.active.iter_mut().find(|a| a.action == action) {
-                        active.periodic_next_tick = Some(now + interval);
-                    }
-                }
-                emit_committed(world, actor, ability, action, &periodic_costs);
-            } else if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor)
-                && let Some(active) = state.active.iter_mut().find(|a| a.action == action)
-            {
-                active.periodic_next_tick = Some(now + interval);
             }
-
-            trigger_bindings(
-                world,
-                actor,
-                action,
-                ability,
-                AbilityEffectTrigger::Periodic,
-                now,
-            );
+            world
+                .resource_mut::<GameplayActivityIndex>()
+                .mark_spent(actor);
+            emit_committed(world, actor, ability, action, &periodic_costs);
         }
+        set_periodic_next(
+            world,
+            actor,
+            action,
+            ability,
+            now.saturating_add(interval),
+            interval,
+        );
+
+        trigger_bindings(
+            world,
+            actor,
+            action,
+            ability,
+            AbilityEffectTrigger::Periodic,
+            now,
+        );
     }
 }
 
-fn cleanup_orphaned_bindings(world: &mut World) {
-    let mut tracked = {
-        let mut index = world.resource_mut::<GameplayBindingIndex>();
-        std::mem::take(&mut index.bindings)
-    };
-    tracked.sort_by_key(|binding| {
-        (
-            binding.actor.to_bits(),
-            binding.action.0,
-            binding.bound_index,
-            binding.target.to_bits(),
-        )
-    });
-    let mut keep = Vec::new();
-    for binding in tracked {
-        let still_active = world
-            .get::<GameplayAbilityState>(binding.actor)
-            .and_then(|state| state.active_by_action(binding.action))
-            .and_then(|active| active.bound_effects.get(binding.bound_index))
-            .is_some_and(|bound| {
-                bound.effect == binding.effect
-                    && bound.target == binding.target
-                    && bound.remove_on_end
-            });
-        if still_active {
-            keep.push(binding);
-            continue;
-        }
+/// Component discard hook for `GameplayAbilityState`: releases tracked
+/// ownership bindings and per-actor auxiliary indexes immediately on component
+/// removal or entity despawn, replacing a per-tick full binding scan.
+pub(crate) fn gameplay_state_discarded(mut world: DeferredWorld<'_>, context: HookContext) {
+    let actor = context.entity;
+    let bindings = world
+        .get_resource_mut::<GameplayBindingIndex>()
+        .map(|mut index| index.remove_actor(actor))
+        .unwrap_or_default();
+    for binding in bindings {
         if let Some(instance) = binding.instance {
             if world.get_entity(binding.target).is_ok() {
-                let order = next_order(world);
+                let order = world
+                    .get_resource_mut::<GameplayAbilityProducer>()
+                    .and_then(|mut producer| producer.0.as_mut().map(ActorProducer::next_order))
+                    .unwrap_or(ActorOrder {
+                        producer: 0,
+                        sequence: 0,
+                    });
                 let _ = world.write_message(EffectRequest {
                     target: binding.target,
                     order,
                     command: EffectCommand::Remove { instance },
                 });
             }
-        } else {
-            let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
-            if let Some(pending) = scratch
+        } else if let Some(mut scratch) = world.get_resource_mut::<GameplayAbilityScratch>()
+            && let Some(pending) = scratch
                 .pending_bindings
                 .get_mut(&(binding.target.to_bits(), binding.order))
                 .filter(|pending| {
                     pending.actor == binding.actor
                         && pending.action == binding.action
-                        && pending.bound_index == binding.bound_index
+                        && pending.binding_id == binding.binding_id
                         && pending.effect == binding.effect
                         && pending.target == binding.target
                 })
-            {
-                pending.remove_when_applied = true;
-            }
+        {
+            pending.remove_when_applied = true;
         }
     }
-    world.resource_mut::<GameplayBindingIndex>().bindings = keep;
+    if let Some(mut index) = world.get_resource_mut::<GameplayCooldownIndex>() {
+        index.remove_actor(actor);
+    }
+    if let Some(mut index) = world.get_resource_mut::<GameplayActivityIndex>() {
+        index.remove_actor_aux(actor);
+    }
 }
 
 fn reconcile_active_actions(world: &mut World, now: u64) {
-    for actor in actors_with_state(world) {
+    let actors: Vec<Entity> = world
+        .resource::<GameplayActivityIndex>()
+        .active
+        .values()
+        .copied()
+        .collect();
+    for actor in actors {
         let active: Vec<(crate::ActionInstanceId, crate::AbilityId)> = world
             .get::<GameplayAbilityState>(actor)
             .map(|state| {
@@ -777,20 +1100,26 @@ fn reconcile_active_actions(world: &mut World, now: u64) {
             })
             .unwrap_or_default();
         for (action, ability) in active {
-            let reason = match world.get::<ActorInstance>(actor) {
-                None => Some(AbilityInterruptReason::Death),
-                Some(instance) => {
-                    let dead = world
-                        .get_resource::<ActorRuntime>()
-                        .is_some_and(|runtime| instance.is_dead(runtime));
-                    if dead {
-                        Some(AbilityInterruptReason::Death)
-                    } else if instance.fault().is_some()
-                        || instance.action().map(|intent| intent.instance) != Some(action)
-                    {
-                        Some(AbilityInterruptReason::StateLost)
-                    } else {
-                        None
+            let reason = if world.get_entity(actor).is_err() {
+                Some(AbilityInterruptReason::Despawned)
+            } else {
+                match world.get::<ActorInstance>(actor) {
+                    None => Some(AbilityInterruptReason::StateLost),
+                    Some(instance) => {
+                        let dead = world
+                            .get_resource::<ActorRuntime>()
+                            .is_some_and(|runtime| instance.is_dead(runtime));
+                        if dead {
+                            Some(AbilityInterruptReason::Death)
+                        } else if instance.is_runtime_isolated() {
+                            Some(AbilityInterruptReason::Isolation)
+                        } else if instance.fault().is_some()
+                            || instance.action().map(|intent| intent.instance) != Some(action)
+                        {
+                            Some(AbilityInterruptReason::StateLost)
+                        } else {
+                            None
+                        }
                     }
                 }
             };
@@ -847,6 +1176,68 @@ fn action_instance_is_current(
     action_instance_owns_slot(world, actor, action, effects, index)
 }
 
+fn active_resolved_targets(
+    world: &World,
+    actor: Entity,
+    action: crate::ActionInstanceId,
+) -> Option<ResolvedTargets> {
+    let active = world
+        .get::<GameplayAbilityState>(actor)?
+        .active_by_action(action)?;
+    Some(ResolvedTargets {
+        entities: active.targets.clone(),
+        position: active.position,
+        direction: active.direction,
+    })
+}
+
+fn write_active_targets(
+    world: &mut World,
+    actor: Entity,
+    action: crate::ActionInstanceId,
+    updated: ResolvedTargets,
+) {
+    let (target, targets, position, direction) = updated.into_active_fields();
+    if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor)
+        && let Some(active) = state
+            .active
+            .iter_mut()
+            .find(|active| active.action == action)
+    {
+        active.target = target;
+        active.targets = targets;
+        active.position = position;
+        active.direction = direction;
+    }
+}
+
+fn revalidate_and_update_active_targets(
+    world: &mut World,
+    actor: Entity,
+    action: crate::ActionInstanceId,
+    ability: crate::AbilityId,
+) -> Result<(), AbilityFailureReason> {
+    let Some(previous) = active_resolved_targets(world, actor, action) else {
+        return Ok(());
+    };
+    let result = {
+        let Some(runtime) = world.get_resource::<ActorRuntime>() else {
+            return Ok(());
+        };
+        let targeting = compiled_targeting(runtime, ability);
+        revalidate_targets(world, runtime, actor, &targeting, &previous)
+    };
+    match result {
+        Ok(updated) => {
+            if updated != previous {
+                write_active_targets(world, actor, action, updated);
+            }
+            Ok(())
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
 fn handle_action_executed(
     world: &mut World,
     actor: Entity,
@@ -858,7 +1249,7 @@ fn handle_action_executed(
     let action = intent.instance;
     // 1. Find the active runtime for this action instance. Missing instances
     // are stale notifications or were already interrupted.
-    let (ability, target) = match world
+    let ability = match world
         .get::<GameplayAbilityState>(actor)
         .and_then(|state| state.active_by_action(action))
     {
@@ -866,7 +1257,7 @@ fn handle_action_executed(
             if active.executed_tick.is_some() {
                 return;
             }
-            (active.ability, active.target)
+            active.ability
         }
         None => return,
     };
@@ -876,31 +1267,28 @@ fn handle_action_executed(
         return;
     }
 
-    // 3. Revalidate target policy before committing Execute costs.
+    // 3. Revalidate targets before committing Execute costs.
+    if let Some(runtime) = world.get_resource::<ActorRuntime>()
+        && runtime.gameplay_ability(ability).is_none()
     {
-        let Some(runtime) = world.get_resource::<ActorRuntime>() else {
-            return;
-        };
-        let Some(definition) = runtime.gameplay_ability(ability) else {
-            interrupt_active(
-                world,
-                actor,
-                action,
-                AbilityInterruptReason::InternalError,
-                now,
-            );
-            return;
-        };
-        if validate_target_policy(world, runtime, actor, target, definition.target).is_err() {
-            interrupt_active(
-                world,
-                actor,
-                action,
-                AbilityInterruptReason::TargetLost,
-                now,
-            );
-            return;
-        }
+        interrupt_active(
+            world,
+            actor,
+            action,
+            AbilityInterruptReason::InternalError,
+            now,
+        );
+        return;
+    }
+    if revalidate_and_update_active_targets(world, actor, action, ability).is_err() {
+        interrupt_active(
+            world,
+            actor,
+            action,
+            AbilityInterruptReason::TargetLost,
+            now,
+        );
+        return;
     }
 
     // 4. Final resource validation and applicable cooldown validation before
@@ -1003,14 +1391,15 @@ fn handle_action_executed(
         None,
         GameplayAbilityEventKind::Executed { action },
     );
-    if let Some(interval) = interval
-        && let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor)
-        && let Some(active) = state
-            .active
-            .iter_mut()
-            .find(|active| active.action == action)
-    {
-        active.periodic_next_tick = Some(now + interval);
+    if let Some(interval) = interval {
+        set_periodic_next(
+            world,
+            actor,
+            action,
+            ability,
+            now.saturating_add(interval),
+            interval,
+        );
     }
 }
 
@@ -1048,22 +1437,28 @@ fn sync_actions(world: &mut World) {
                 let Some(pending) = pending else {
                     continue;
                 };
+                let (target, targets, position, direction) = pending.targets.into_active_fields();
                 let active = ActiveAbilityRuntime {
                     action: intent.instance,
                     ability: pending.ability,
-                    target: pending.target,
+                    target,
+                    targets,
+                    position,
+                    direction,
                     phase: intent.phase,
                     started_tick: now,
                     executed_tick: None,
                     costs: pending.costs.into_boxed_slice(),
                     periodic_next_tick: None,
-                    bound_effects: Box::default(),
+                    bound_effects: Vec::new(),
+                    bound_ids: Vec::new(),
                     started_cooldown_rules: Vec::new(),
                     cooldown_instances: Vec::new(),
                 };
                 if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
                     state.active.push(active);
                 }
+                refresh_activity(world, actor);
                 emit_event(
                     world,
                     actor,
@@ -1192,10 +1587,23 @@ fn sync_actions(world: &mut World) {
                     intent.phase == crate::AbilityPhase::Recovering
                         || template == Some(AbilityTemplate::Instant)
                 };
+                let permission_revoked = !dead
+                    && world.get::<ActorInstance>(actor).is_some_and(|instance| {
+                        world
+                            .get_resource::<ActorRuntime>()
+                            .and_then(|runtime| runtime.ability_requires(ability))
+                            .is_some_and(|required| {
+                                required
+                                    .iter()
+                                    .any(|&capability| !instance.has_capability(capability))
+                            })
+                    });
                 let fallback_reason = if dead {
                     Some(AbilityInterruptReason::Death)
                 } else if replaced {
                     Some(AbilityInterruptReason::Replaced)
+                } else if permission_revoked {
+                    Some(AbilityInterruptReason::PermissionRevoked)
                 } else if normal_finish {
                     None
                 } else {
@@ -1267,6 +1675,10 @@ fn sync_actions(world: &mut World) {
                 if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
                     state.remove_active(intent.instance);
                 }
+                world
+                    .resource_mut::<GameplayActivityIndex>()
+                    .remove_periodic_action(actor, intent.instance);
+                refresh_activity(world, actor);
                 emit_event(
                     world,
                     actor,
@@ -1282,23 +1694,39 @@ fn sync_actions(world: &mut World) {
     }
 
     reconcile_active_actions(world, now);
-    cleanup_orphaned_bindings(world);
 
     // Any activation that never produced ActionStarted was rejected by the
     // state machine (or suppressed by a duplicate order). Release it without
     // charging resources and report a structured failure.
-    for actor in actors_with_state(world) {
+    let pending_actors: Vec<Entity> = world
+        .resource::<GameplayActivityIndex>()
+        .pending
+        .values()
+        .copied()
+        .collect();
+    for actor in pending_actors {
         let pending = world
             .get_mut::<GameplayAbilityState>(actor)
             .map(|mut state| std::mem::take(&mut state.pending))
             .unwrap_or_default();
+        refresh_activity(world, actor);
         for pending in pending {
+            let denied = world
+                .get_mut::<ActorInstance>(actor)
+                .is_some_and(|mut instance| {
+                    instance.take_ability_denial(pending.order, pending.ability, now)
+                });
+            let reason = if denied {
+                AbilityFailureReason::DuplicateOrder
+            } else {
+                AbilityFailureReason::StateNotAllowed
+            };
             emit_event(
                 world,
                 actor,
                 pending.ability,
                 Some(pending.order),
-                GameplayAbilityEventKind::Rejected(AbilityFailureReason::StateNotAllowed),
+                GameplayAbilityEventKind::Rejected(reason),
             );
         }
     }
@@ -1409,6 +1837,9 @@ fn commit_costs(
             }
         }
     }
+    world
+        .resource_mut::<GameplayActivityIndex>()
+        .mark_spent(actor);
     Ok(costs)
 }
 
@@ -1526,11 +1957,11 @@ fn trigger_bindings(
     trigger: AbilityEffectTrigger,
     now: u64,
 ) {
-    let active = world
+    let targets = world
         .get::<GameplayAbilityState>(actor)
         .and_then(|state| state.active_by_action(action))
-        .cloned();
-    let Some(active) = active else {
+        .map(|active| active.targets.clone());
+    let Some(targets) = targets else {
         return;
     };
     let bindings: Vec<AbilityEffectBinding> = world
@@ -1552,51 +1983,78 @@ fn trigger_bindings(
         })
         .unwrap_or_default();
     for binding in bindings {
-        apply_binding(world, actor, action, ability, active.target, binding, now);
+        match binding.target {
+            AbilityEffectTarget::Caster => {
+                apply_binding_to_target(world, actor, action, ability, actor, binding, now);
+            }
+            AbilityEffectTarget::Target => {
+                for target in &targets {
+                    apply_binding_to_target(world, actor, action, ability, *target, binding, now);
+                }
+            }
+        }
     }
 }
 
-fn apply_binding(
+fn apply_binding_to_target(
     world: &mut World,
     actor: Entity,
     action: crate::ActionInstanceId,
     ability: crate::AbilityId,
-    active_target: Option<Entity>,
+    target: Entity,
     binding: AbilityEffectBinding,
     _now: u64,
 ) {
-    let target = match binding.target {
-        AbilityEffectTarget::Caster => actor,
-        AbilityEffectTarget::Target => match active_target {
-            Some(target) => target,
-            None => return,
-        },
-    };
-    let bound_index = {
+    let order = next_order(world);
+    if !binding.remove_on_end {
+        // No owned instance needs tracking; the effect lifecycle belongs to
+        // the effect system itself.
+        let _ = world.write_message(EffectRequest {
+            target,
+            order,
+            command: EffectCommand::Apply {
+                effect: binding.effect,
+                instigator: Some(actor),
+            },
+        });
+        emit_event(
+            world,
+            actor,
+            ability,
+            None,
+            GameplayAbilityEventKind::EffectTriggered {
+                action,
+                effect: binding.effect,
+                target,
+            },
+        );
+        return;
+    }
+    let binding_id = {
         let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) else {
             return;
         };
-        let Some(active) = state
+        let Some(active_index) = state
             .active
-            .iter_mut()
-            .find(|active| active.action == action)
+            .iter()
+            .position(|active| active.action == action)
         else {
             return;
         };
-        let index = active.bound_effects.len();
-        let mut bound = active.bound_effects.to_vec();
-        bound.push(BoundEffectRuntime {
-            effect: binding.effect,
-            target,
-            trigger: binding.trigger,
-            remove_on_end: binding.remove_on_end,
-            applied: false,
-            instance: None,
-        });
-        active.bound_effects = bound.into_boxed_slice();
-        index
+        let binding_id = state.allocate_binding_id();
+        state.active[active_index].push_binding(
+            binding_id,
+            BoundEffectRuntime {
+                effect: binding.effect,
+                target,
+                trigger: binding.trigger,
+                remove_on_end: true,
+                applied: false,
+                instance: None,
+            },
+        );
+        binding_id
     };
-    let order = next_order(world);
     {
         let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
         scratch.pending_bindings.insert(
@@ -1606,24 +2064,22 @@ fn apply_binding(
                 action,
                 target,
                 effect: binding.effect,
-                bound_index,
+                binding_id,
                 remove_when_applied: false,
             },
         );
     }
-    if binding.remove_on_end {
-        world
-            .resource_mut::<GameplayBindingIndex>()
-            .track(TrackedBinding {
-                actor,
-                action,
-                bound_index,
-                target,
-                effect: binding.effect,
-                order,
-                instance: None,
-            });
-    }
+    world
+        .resource_mut::<GameplayBindingIndex>()
+        .track(TrackedBinding {
+            actor,
+            action,
+            binding_id,
+            target,
+            effect: binding.effect,
+            order,
+            instance: None,
+        });
     let _ = world.write_message(EffectRequest {
         target,
         order,
@@ -1649,14 +2105,16 @@ fn cleanup_bound_effects(world: &mut World, actor: Entity, action: crate::Action
     let active = world
         .get::<GameplayAbilityState>(actor)
         .and_then(|state| state.active_by_action(action))
-        .cloned();
-    let Some(active) = active else {
-        return;
-    };
-    for (bound_index, bound) in active.bound_effects.iter().enumerate() {
-        if !bound.remove_on_end {
-            continue;
-        }
+        .map(|active| {
+            active
+                .bound_effects
+                .iter()
+                .zip(&active.bound_ids)
+                .map(|(bound, &binding_id)| (binding_id, *bound))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for (binding_id, bound) in active {
         if let Some(instance) = bound.instance {
             let order = next_order(world);
             let _ = world.write_message(EffectRequest {
@@ -1666,14 +2124,15 @@ fn cleanup_bound_effects(world: &mut World, actor: Entity, action: crate::Action
             });
         } else {
             let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
-            if let Some(pending) = scratch.pending_bindings.values_mut().find(|pending| {
-                pending.actor == actor
+            for pending in scratch.pending_bindings.values_mut() {
+                if pending.actor == actor
                     && pending.action == action
-                    && pending.bound_index == bound_index
+                    && pending.binding_id == binding_id
                     && pending.effect == bound.effect
                     && pending.target == bound.target
-            }) {
-                pending.remove_when_applied = true;
+                {
+                    pending.remove_when_applied = true;
+                }
             }
         }
     }
@@ -1695,6 +2154,14 @@ fn finalize_interrupted_active(
         actor,
         action,
         ability,
+        AbilityEffectTrigger::Interrupt,
+        now,
+    );
+    trigger_bindings(
+        world,
+        actor,
+        action,
+        ability,
         AbilityEffectTrigger::Stop,
         now,
     );
@@ -1703,6 +2170,10 @@ fn finalize_interrupted_active(
         state.remove_active(action);
         state.pending_stops.retain(|stop| stop.action != action);
     }
+    world
+        .resource_mut::<GameplayActivityIndex>()
+        .remove_periodic_action(actor, action);
+    refresh_activity(world, actor);
     emit_event(
         world,
         actor,
@@ -1741,27 +2212,96 @@ fn interrupt_active(
     }
 }
 
+fn unbind_binding(
+    world: &mut World,
+    actor: Entity,
+    action: crate::ActionInstanceId,
+    binding_id: u64,
+) {
+    if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor)
+        && let Some(active) = state
+            .active
+            .iter_mut()
+            .find(|active| active.action == action)
+    {
+        active.remove_binding(binding_id);
+    }
+}
+
 fn capture_effects(world: &mut World) {
-    let mut scratch = world
-        .remove_resource::<GameplayAbilityScratch>()
-        .unwrap_or_default();
+    let (mut receipt_cursor, mut effect_event_cursor) = {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        (
+            std::mem::take(&mut scratch.receipt_cursor),
+            std::mem::take(&mut scratch.effect_event_cursor),
+        )
+    };
     let receipts: Vec<crate::EffectReceipt> = {
-        if world
-            .get_resource::<Messages<crate::EffectReceipt>>()
-            .is_none()
-        {
-            world.insert_resource(scratch);
-            return;
+        if let Some(messages) = world.get_resource::<Messages<crate::EffectReceipt>>() {
+            receipt_cursor.read(messages).cloned().collect()
+        } else {
+            Vec::new()
         }
-        let messages = world.resource::<Messages<crate::EffectReceipt>>();
-        scratch.receipt_cursor.read(messages).cloned().collect()
+    };
+    let effect_events: Vec<crate::EffectEvent> = {
+        if let Some(messages) = world.get_resource::<Messages<crate::EffectEvent>>() {
+            effect_event_cursor.read(messages).cloned().collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let (mut pending_bindings, mut pending_cooldowns) = {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        scratch.receipt_cursor = receipt_cursor;
+        scratch.effect_event_cursor = effect_event_cursor;
+        (
+            std::mem::take(&mut scratch.pending_bindings),
+            std::mem::take(&mut scratch.pending_cooldowns),
+        )
     };
     let now = current_tick(world);
     let mut removals: Vec<(Entity, EffectInstanceId)> = Vec::new();
     let mut recoveries: Vec<(Entity, crate::ActionInstanceId)> = Vec::new();
     for receipt in receipts {
         let key = (receipt.target.to_bits(), receipt.order);
-        if let Some(cooldown) = scratch.pending_cooldowns.remove(&key) {
+        if let Some(effect_id) = receipt.effect
+            && let Some(runtime) = world.get_resource::<ActorRuntime>()
+        {
+            let registry = runtime.gameplay_ability_registry();
+            if let Some(rule) = cooldown_rule_for_effect(runtime, registry, effect_id) {
+                let (key, kind, ticks, ability) = (rule.key, rule.kind, rule.ticks, rule.ability);
+                match &receipt.outcome {
+                    EffectReceiptOutcome::Applied { .. } => {
+                        if let Some(instance) = receipt.instance {
+                            let expire_tick = world
+                                .get::<ActiveEffects>(receipt.target)
+                                .and_then(|active| active.get(instance))
+                                .and_then(|effect| effect.expire_tick);
+                            world.resource_mut::<GameplayCooldownIndex>().insert(
+                                receipt.target,
+                                CooldownRecord {
+                                    ability,
+                                    key,
+                                    kind,
+                                    instance,
+                                    expire_tick,
+                                    total_ticks: ticks,
+                                },
+                            );
+                        }
+                    }
+                    EffectReceiptOutcome::Removed { .. } => {
+                        if let Some(instance) = receipt.instance {
+                            world
+                                .resource_mut::<GameplayCooldownIndex>()
+                                .remove_instance(receipt.target, instance);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(cooldown) = pending_cooldowns.remove(&key) {
             match receipt.outcome {
                 EffectReceiptOutcome::Applied { .. } => {
                     if let Some(instance) = receipt.instance
@@ -1809,7 +2349,7 @@ fn capture_effects(world: &mut World) {
             }
             continue;
         }
-        let Some(binding) = scratch.pending_bindings.remove(&key) else {
+        let Some(binding) = pending_bindings.remove(&key) else {
             continue;
         };
         match receipt.outcome {
@@ -1821,36 +2361,65 @@ fn capture_effects(world: &mut World) {
                         .record_instance(
                             binding.actor,
                             binding.action,
-                            binding.bound_index,
+                            binding.binding_id,
+                            binding.target,
                             instance,
                         );
-                }
-                if let Some(mut state) = world.get_mut::<GameplayAbilityState>(binding.actor)
-                    && let Some(active) = state
-                        .active
-                        .iter_mut()
-                        .find(|active| active.action == binding.action)
-                    && let Some(bound) = active.bound_effects.get_mut(binding.bound_index)
-                {
-                    bound.applied = true;
-                    bound.instance = instance;
-                }
-                if binding.remove_when_applied
-                    && let Some(instance) = instance
-                {
-                    removals.push((binding.target, instance));
+                    if let Some(mut state) = world.get_mut::<GameplayAbilityState>(binding.actor)
+                        && let Some(active) = state
+                            .active
+                            .iter_mut()
+                            .find(|active| active.action == binding.action)
+                        && let Some(index) = active.binding_index(binding.binding_id)
+                    {
+                        active.bound_effects[index].applied = true;
+                        active.bound_effects[index].instance = Some(instance);
+                    }
+                    if binding.remove_when_applied {
+                        removals.push((binding.target, instance));
+                    }
+                } else {
+                    // Instant effects create no persistent instance; there is
+                    // nothing to own or revoke at ability end.
+                    unbind_binding(world, binding.actor, binding.action, binding.binding_id);
+                    world.resource_mut::<GameplayBindingIndex>().remove_binding(
+                        binding.actor,
+                        binding.action,
+                        binding.binding_id,
+                    );
                 }
             }
             EffectReceiptOutcome::Rejected(_) => {
+                unbind_binding(world, binding.actor, binding.action, binding.binding_id);
                 world.resource_mut::<GameplayBindingIndex>().remove_binding(
                     binding.actor,
                     binding.action,
-                    binding.bound_index,
+                    binding.binding_id,
                 );
             }
             EffectReceiptOutcome::Removed { .. }
             | EffectReceiptOutcome::Dispelled { .. }
-            | EffectReceiptOutcome::Cleared { .. } => {}
+            | EffectReceiptOutcome::Cleared { .. } => {
+                unbind_binding(world, binding.actor, binding.action, binding.binding_id);
+                world.resource_mut::<GameplayBindingIndex>().remove_binding(
+                    binding.actor,
+                    binding.action,
+                    binding.binding_id,
+                );
+            }
+        }
+    }
+    for event in effect_events {
+        if let (Some(instance), crate::EffectEventKind::Removed(_)) = (event.instance, event.kind) {
+            world
+                .resource_mut::<GameplayCooldownIndex>()
+                .remove_instance(event.target, instance);
+            if let Some(binding) = world
+                .resource_mut::<GameplayBindingIndex>()
+                .unbind_instance(event.target, instance)
+            {
+                unbind_binding(world, binding.actor, binding.action, binding.binding_id);
+            }
         }
     }
     for (target, instance) in removals {
@@ -1861,7 +2430,11 @@ fn capture_effects(world: &mut World) {
             command: EffectCommand::Remove { instance },
         });
     }
-    world.insert_resource(scratch);
+    {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        scratch.pending_bindings.extend(pending_bindings);
+        scratch.pending_cooldowns.extend(pending_cooldowns);
+    }
     for (actor, action) in recoveries {
         let still_active = world
             .get::<GameplayAbilityState>(actor)
