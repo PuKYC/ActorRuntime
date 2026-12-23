@@ -1,6 +1,8 @@
 //! Cooldown index, read-only queries, and deterministic cooldown controls.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+
+use smallvec::SmallVec;
 
 use bevy::prelude::{Entity, Message, Resource, World};
 
@@ -21,22 +23,26 @@ pub(crate) struct CooldownRecord {
 /// Incrementally maintained per-actor cooldown index. It is updated from
 /// EffectReceipt/EffectEvent lifecycle data and cooldown control commands,
 /// avoiding a full ActiveEffects scan on every query.
+type ActorCooldownRecords = SmallVec<[(ResolvedCooldownKey, CooldownRecord); 2]>;
+
 #[derive(Resource, Default, Debug)]
 pub(crate) struct GameplayCooldownIndex {
-    records: BTreeMap<u64, BTreeMap<ResolvedCooldownKey, CooldownRecord>>,
-    by_instance: BTreeMap<(u64, EffectInstanceId), (u64, ResolvedCooldownKey)>,
+    records: HashMap<u64, ActorCooldownRecords>,
+    by_instance: HashMap<(u64, EffectInstanceId), (u64, ResolvedCooldownKey)>,
 }
 
 impl GameplayCooldownIndex {
     pub(crate) fn insert(&mut self, actor: Entity, record: CooldownRecord) {
         let actor_bits = actor.to_bits();
-        if let Some(previous) = self
-            .records
-            .entry(actor_bits)
-            .or_default()
-            .insert(record.key, record)
+        let records = self.records.entry(actor_bits).or_default();
+        let position = records.partition_point(|(key, _)| *key < record.key);
+        if let Some((_, previous)) = records.get_mut(position)
+            && previous.key == record.key
         {
+            let previous = std::mem::replace(previous, record);
             self.by_instance.remove(&(actor_bits, previous.instance));
+        } else {
+            records.insert(position, (record.key, record));
         }
         self.by_instance
             .insert((actor_bits, record.instance), (actor_bits, record.key));
@@ -48,13 +54,11 @@ impl GameplayCooldownIndex {
         key: ResolvedCooldownKey,
     ) -> Option<CooldownRecord> {
         let actor_bits = actor.to_bits();
-        let record = self.records.get_mut(&actor_bits)?.remove(&key)?;
+        let records = self.records.get_mut(&actor_bits)?;
+        let position = records.iter().position(|(existing, _)| *existing == key)?;
+        let (_, record) = records.remove(position);
         self.by_instance.remove(&(actor_bits, record.instance));
-        if self
-            .records
-            .get(&actor_bits)
-            .is_some_and(BTreeMap::is_empty)
-        {
+        if records.is_empty() {
             self.records.remove(&actor_bits);
         }
         Some(record)
@@ -66,14 +70,12 @@ impl GameplayCooldownIndex {
         instance: EffectInstanceId,
     ) -> Option<CooldownRecord> {
         let (actor_bits, key) = self.by_instance.remove(&(target.to_bits(), instance))?;
-        let record = {
-            let actor_records = self.records.get_mut(&actor_bits)?;
-            let record = actor_records.remove(&key);
-            if actor_records.is_empty() {
-                self.records.remove(&actor_bits);
-            }
-            record
-        }?;
+        let records = self.records.get_mut(&actor_bits)?;
+        let position = records.iter().position(|(existing, _)| *existing == key)?;
+        let (_, record) = records.remove(position);
+        if records.is_empty() {
+            self.records.remove(&actor_bits);
+        }
         Some(record)
     }
 
@@ -83,45 +85,34 @@ impl GameplayCooldownIndex {
         key: ResolvedCooldownKey,
         expire_tick: Option<u64>,
     ) -> Option<CooldownRecord> {
-        let actor_records = self.records.get_mut(&actor.to_bits())?;
-        let record = actor_records.get_mut(&key)?;
+        let records = self.records.get_mut(&actor.to_bits())?;
+        let (_, record) = records.iter_mut().find(|(existing, _)| *existing == key)?;
         record.expire_tick = expire_tick;
         Some(*record)
     }
 
     pub(crate) fn get(&self, actor: Entity, key: ResolvedCooldownKey) -> Option<&CooldownRecord> {
-        self.records.get(&actor.to_bits())?.get(&key)
+        self.records
+            .get(&actor.to_bits())?
+            .iter()
+            .find(|(existing, _)| *existing == key)
+            .map(|(_, record)| record)
     }
 
     pub(crate) fn actor_records(
         &self,
         actor: Entity,
-    ) -> Option<&BTreeMap<ResolvedCooldownKey, CooldownRecord>> {
-        self.records.get(&actor.to_bits())
+    ) -> Option<&[(ResolvedCooldownKey, CooldownRecord)]> {
+        self.records.get(&actor.to_bits()).map(SmallVec::as_slice)
     }
 
     pub(crate) fn remove_actor(&mut self, actor: Entity) {
         let actor_bits = actor.to_bits();
         if let Some(records) = self.records.remove(&actor_bits) {
-            for record in records.values() {
+            for (_, record) in records {
                 self.by_instance.remove(&(actor_bits, record.instance));
             }
         }
-    }
-
-    pub(crate) fn keys_for_actor(
-        &self,
-        actor: Entity,
-    ) -> Vec<(ResolvedCooldownKey, CooldownRecord)> {
-        self.records
-            .get(&actor.to_bits())
-            .map(|records| {
-                records
-                    .iter()
-                    .map(|(&key, &record)| (key, record))
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 }
 

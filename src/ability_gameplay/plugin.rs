@@ -1,6 +1,8 @@
 //! Bevy plugin and deterministic runtime systems for gameplay abilities.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+
+use smallvec::SmallVec;
 
 use bevy::{
     ecs::{lifecycle::HookContext, message::Messages, world::DeferredWorld},
@@ -31,8 +33,8 @@ use super::{
         BoundEffectRuntime, GameplayAbilityEvent, GameplayAbilityEventKind,
         GameplayAbilityProducer, GameplayAbilityRequest, GameplayAbilityScratch,
         GameplayAbilityState, GameplayAbilityTargetRequest, GameplayActivityIndex,
-        GameplayBindingIndex, PendingActivation, PendingCooldown, PendingEffectBinding,
-        ReservedCost, TrackedBinding,
+        GameplayBindingIndex, IncomingRequest, PendingActivation, PendingCooldown,
+        PendingEffectBinding, ReservedCost, TrackedBinding,
     },
     targeting::{
         AbilityTargeting, AbilityTargets, ResolvedTargets, resolve_targets, revalidate_targets,
@@ -147,23 +149,18 @@ fn current_tick(world: &World) -> u64 {
         .map_or(0, |effects| effects.tick())
 }
 
-fn cooldown_rule_for_effect<'a>(
-    runtime: &ActorRuntime,
-    registry: &'a GameplayAbilityRegistry,
+fn cooldown_rule_for_effect(
+    registry: &GameplayAbilityRegistry,
     effect_id: EffectId,
-) -> Option<&'a CooldownRule> {
-    registry
-        .all_cooldown_rules()
-        .iter()
-        .find(|rule| runtime.effect_id(&rule.effect_name) == Some(effect_id))
+) -> Option<&CooldownRule> {
+    registry.cooldown_rule_for_effect(effect_id)
 }
 
 fn cooldown_identity_for_effect(
-    runtime: &ActorRuntime,
     registry: &GameplayAbilityRegistry,
     effect_id: EffectId,
 ) -> Option<(ResolvedCooldownKey, CooldownKind)> {
-    cooldown_rule_for_effect(runtime, registry, effect_id).map(|rule| (rule.key, rule.kind))
+    cooldown_rule_for_effect(registry, effect_id).map(|rule| (rule.key, rule.kind))
 }
 
 fn active_cooldown_entries(
@@ -172,24 +169,24 @@ fn active_cooldown_entries(
     state: Option<&GameplayAbilityState>,
     runtime: &ActorRuntime,
     now: u64,
-) -> Vec<(ResolvedCooldownKey, CooldownKind, Option<EffectInstanceId>)> {
+) -> SmallVec<[(ResolvedCooldownKey, CooldownKind, Option<EffectInstanceId>); 4]> {
     let registry = runtime.gameplay_ability_registry();
-    let mut entries = Vec::new();
+    let mut entries = SmallVec::new();
     if let Some(index) = world.get_resource::<GameplayCooldownIndex>() {
-        for (key, record) in index.keys_for_actor(actor) {
-            if record.expire_tick.is_some_and(|expire| expire <= now) {
-                continue;
+        if let Some(records) = index.actor_records(actor) {
+            for &(key, record) in records {
+                if record.expire_tick.is_some_and(|expire| expire <= now) {
+                    continue;
+                }
+                entries.push((key, record.kind, Some(record.instance)));
             }
-            entries.push((key, record.kind, Some(record.instance)));
         }
     } else if let Some(effects) = world.get::<ActiveEffects>(actor) {
         for effect in effects.iter() {
             if effect.expire_tick.is_some_and(|expire| expire <= now) {
                 continue;
             }
-            if let Some((key, kind)) =
-                cooldown_identity_for_effect(runtime, registry, effect.definition)
-            {
+            if let Some((key, kind)) = cooldown_identity_for_effect(registry, effect.definition) {
                 entries.push((key, kind, Some(effect.instance)));
             }
         }
@@ -212,12 +209,13 @@ fn active_cooldowns(
     state: Option<&GameplayAbilityState>,
     runtime: &ActorRuntime,
     now: u64,
-) -> Vec<(ResolvedCooldownKey, CooldownKind)> {
-    let mut keys: Vec<_> = active_cooldown_entries(world, actor, state, runtime, now)
-        .into_iter()
-        .map(|(key, kind, _)| (key, kind))
-        .collect();
-    keys.sort();
+) -> SmallVec<[(ResolvedCooldownKey, CooldownKind); 4]> {
+    let mut keys: SmallVec<[(ResolvedCooldownKey, CooldownKind); 4]> =
+        active_cooldown_entries(world, actor, state, runtime, now)
+            .into_iter()
+            .map(|(key, kind, _)| (key, kind))
+            .collect();
+    keys.sort_unstable();
     keys.dedup();
     keys
 }
@@ -243,15 +241,6 @@ fn check_active_cooldowns(
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Debug)]
-struct IncomingRequest {
-    actor: Entity,
-    ability: crate::AbilityId,
-    order: ActorOrder,
-    targets: AbilityTargets,
-    expires_tick: Option<u64>,
 }
 
 fn compare_targets(left: &AbilityTargets, right: &AbilityTargets) -> std::cmp::Ordering {
@@ -309,7 +298,7 @@ enum ValidatedRequest {
     Control,
     Pending {
         targets: ResolvedTargets,
-        costs: Vec<ReservedCost>,
+        costs: SmallVec<[ReservedCost; 4]>,
     },
 }
 
@@ -466,11 +455,10 @@ fn validate_action_cooldowns(
         return Ok(());
     };
     let state = world.get::<GameplayAbilityState>(actor);
-    let excluded: Vec<EffectInstanceId> = state
+    let excluded: &[EffectInstanceId] = state
         .and_then(|state| state.active_by_action(action))
-        .map(|active| active.cooldown_instances.clone())
-        .unwrap_or_default();
-    let mut active: Vec<(ResolvedCooldownKey, CooldownKind)> =
+        .map_or(&[], |active| active.cooldown_instances.as_slice());
+    let mut active: SmallVec<[(ResolvedCooldownKey, CooldownKind); 4]> =
         active_cooldown_entries(world, actor, state, runtime, now)
             .into_iter()
             .filter(|(_, _, instance)| {
@@ -478,7 +466,7 @@ fn validate_action_cooldowns(
             })
             .map(|(key, kind, _)| (key, kind))
             .collect();
-    active.sort();
+    active.sort_unstable();
     active.dedup();
     check_active_cooldowns(runtime, ability, &active)
 }
@@ -486,14 +474,22 @@ fn validate_action_cooldowns(
 fn aggregate_costs<'a>(
     costs: impl Iterator<Item = &'a AbilityCost>,
     timing: Option<CostTiming>,
-) -> BTreeMap<AttributeId, f32> {
-    let mut totals = BTreeMap::new();
+) -> SmallVec<[(AttributeId, f32); 4]> {
+    let mut totals: SmallVec<[(AttributeId, f32); 4]> = SmallVec::new();
     for cost in costs {
         if timing.is_some_and(|expected| cost.timing != expected) {
             continue;
         }
-        *totals.entry(cost.attribute).or_insert(0.0) += cost.amount;
+        if let Some((_, total)) = totals
+            .iter_mut()
+            .find(|(attribute, _)| *attribute == cost.attribute)
+        {
+            *total += cost.amount;
+        } else {
+            totals.push((cost.attribute, cost.amount));
+        }
     }
+    totals.sort_unstable_by_key(|(attribute, _)| *attribute);
     totals
 }
 
@@ -501,7 +497,7 @@ fn check_and_reserve_costs(
     world: &World,
     actor: Entity,
     definition: &GameplayAbilityDefinition,
-) -> Result<Vec<ReservedCost>, AbilityFailureReason> {
+) -> Result<SmallVec<[ReservedCost; 4]>, AbilityFailureReason> {
     let attributes = world.get::<AttributeSet>(actor);
     let state = world.get::<GameplayAbilityState>(actor);
     let totals = aggregate_costs(
@@ -511,7 +507,7 @@ fn check_and_reserve_costs(
             .filter(|cost| cost.timing != CostTiming::Periodic),
         None,
     );
-    for (&attribute, &total) in &totals {
+    for &(attribute, total) in &totals {
         let Some(attributes) = attributes else {
             return Err(AbilityFailureReason::ResourceInsufficient(attribute));
         };
@@ -541,15 +537,26 @@ fn check_and_reserve_costs(
 
 fn collect_requests(world: &mut World) {
     let now = current_tick(world);
-    let (mut request_cursor, mut target_request_cursor, mut cooldown_request_cursor) = {
+    let (
+        mut request_cursor,
+        mut target_request_cursor,
+        mut cooldown_request_cursor,
+        mut requests,
+        mut cooldown_requests,
+        mut spent_actors,
+    ) = {
         let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
         (
             std::mem::take(&mut scratch.request_cursor),
             std::mem::take(&mut scratch.target_request_cursor),
             std::mem::take(&mut scratch.cooldown_request_cursor),
+            std::mem::take(&mut scratch.requests),
+            std::mem::take(&mut scratch.cooldown_requests),
+            std::mem::take(&mut scratch.spent_actors),
         )
     };
-    let mut requests = Vec::new();
+    requests.clear();
+    cooldown_requests.clear();
     if let Some(messages) = world.get_resource::<Messages<GameplayAbilityRequest>>() {
         for request in request_cursor.read(messages) {
             requests.push(IncomingRequest {
@@ -572,7 +579,6 @@ fn collect_requests(world: &mut World) {
             });
         }
     }
-    let mut cooldown_requests = Vec::new();
     if let Some(messages) = world.get_resource::<Messages<GameplayCooldownRequest>>() {
         cooldown_requests.extend(cooldown_request_cursor.read(messages).cloned());
     }
@@ -581,29 +587,30 @@ fn collect_requests(world: &mut World) {
         scratch.request_cursor = request_cursor;
         scratch.target_request_cursor = target_request_cursor;
         scratch.cooldown_request_cursor = cooldown_request_cursor;
-        scratch.requests.clear();
         scratch.pending_bindings.clear();
         scratch.pending_cooldowns.clear();
     }
 
-    cooldown_requests.sort_by(|left, right| {
+    cooldown_requests.sort_unstable_by(|left, right| {
         (left.actor.to_bits(), left.order, left.command).cmp(&(
             right.actor.to_bits(),
             right.order,
             right.command,
         ))
     });
-    for request in cooldown_requests {
+    for request in cooldown_requests.drain(..) {
         apply_cooldown_command(world, &request, now);
     }
 
-    let spent_actors: Vec<Entity> = world
-        .resource::<GameplayActivityIndex>()
-        .spent
-        .values()
-        .copied()
-        .collect();
-    for entity in spent_actors {
+    spent_actors.clear();
+    spent_actors.extend(
+        world
+            .resource::<GameplayActivityIndex>()
+            .spent
+            .iter()
+            .copied(),
+    );
+    for entity in spent_actors.drain(..) {
         if let Some(mut state) = world.get_mut::<GameplayAbilityState>(entity) {
             state.clear_spent_this_tick();
         }
@@ -612,7 +619,7 @@ fn collect_requests(world: &mut World) {
 
     process_periodic(world, now);
 
-    requests.sort_by(|a, b| {
+    requests.sort_unstable_by(|a, b| {
         (a.actor.to_bits(), a.order, a.ability.index())
             .cmp(&(b.actor.to_bits(), b.order, b.ability.index()))
             .then_with(|| compare_targets(&a.targets, &b.targets))
@@ -707,6 +714,10 @@ fn collect_requests(world: &mut World) {
             }
         }
     }
+    let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+    scratch.requests = requests;
+    scratch.cooldown_requests = cooldown_requests;
+    scratch.spent_actors = spent_actors;
 }
 
 fn grant_activation(world: &mut World, actor: Entity, grant: AbilityActivationGrant) {
@@ -738,29 +749,38 @@ fn matching_cooldowns(
     world: &World,
     actor: Entity,
     target: CooldownTarget,
-) -> Vec<(ResolvedCooldownKey, CooldownRecord)> {
+) -> SmallVec<[(ResolvedCooldownKey, CooldownRecord); 2]> {
     let Some(index) = world.get_resource::<GameplayCooldownIndex>() else {
-        return Vec::new();
+        return SmallVec::new();
     };
+    let mut matches = SmallVec::new();
     match target {
-        CooldownTarget::Ability(ability) => index
-            .get(actor, ResolvedCooldownKey::Ability(ability))
-            .map(|record| vec![(ResolvedCooldownKey::Ability(ability), *record)])
-            .unwrap_or_default(),
-        CooldownTarget::Shared(tag) => index
-            .get(actor, ResolvedCooldownKey::Shared(tag))
-            .map(|record| vec![(ResolvedCooldownKey::Shared(tag), *record)])
-            .unwrap_or_default(),
-        CooldownTarget::Global => index
-            .get(actor, ResolvedCooldownKey::Global)
-            .map(|record| vec![(ResolvedCooldownKey::Global, *record)])
-            .unwrap_or_default(),
-        CooldownTarget::Category(tag) => index
-            .keys_for_actor(actor)
-            .into_iter()
-            .filter(|(key, _)| *key == ResolvedCooldownKey::Category(tag))
-            .collect(),
+        CooldownTarget::Ability(ability) => {
+            let key = ResolvedCooldownKey::Ability(ability);
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+        CooldownTarget::Shared(tag) => {
+            let key = ResolvedCooldownKey::Shared(tag);
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+        CooldownTarget::Global => {
+            let key = ResolvedCooldownKey::Global;
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+        CooldownTarget::Category(tag) => {
+            let key = ResolvedCooldownKey::Category(tag);
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
     }
+    matches
 }
 
 fn emit_cooldown_changed(
@@ -905,7 +925,7 @@ fn process_periodic(world: &mut World, now: u64) {
         let next = world
             .resource_mut::<GameplayActivityIndex>()
             .pop_next_due(now);
-        let Some((key, job)) = next else {
+        let Some(job) = next else {
             break;
         };
         let actor = job.actor;
@@ -916,7 +936,7 @@ fn process_periodic(world: &mut World, now: u64) {
             .get::<GameplayAbilityState>(actor)
             .and_then(|state| state.active_by_action(action))
             .is_some_and(|active| {
-                active.ability == ability && active.periodic_next_tick == Some(key.0)
+                active.ability == ability && active.periodic_next_tick == Some(job.due_tick)
             });
         if !current {
             continue;
@@ -931,27 +951,35 @@ fn process_periodic(world: &mut World, now: u64) {
             );
             continue;
         }
-        let Some(definition_costs) = world
+        let Some((periodic_costs, totals)) = world
             .get_resource::<ActorRuntime>()
             .and_then(|runtime| runtime.gameplay_ability(ability))
-            .map(|definition| definition.costs.to_vec())
+            .map(|definition| {
+                let mut periodic_costs: SmallVec<[(AttributeId, f32); 4]> = SmallVec::new();
+                let mut totals: SmallVec<[(AttributeId, f32); 4]> = SmallVec::new();
+                for cost in definition
+                    .costs
+                    .iter()
+                    .filter(|cost| cost.timing == CostTiming::Periodic)
+                {
+                    periodic_costs.push((cost.attribute, cost.amount));
+                    if let Some((_, total)) = totals
+                        .iter_mut()
+                        .find(|(attribute, _)| *attribute == cost.attribute)
+                    {
+                        *total += cost.amount;
+                    } else {
+                        totals.push((cost.attribute, cost.amount));
+                    }
+                }
+                totals.sort_unstable_by_key(|(attribute, _)| *attribute);
+                (periodic_costs, totals)
+            })
         else {
             continue;
         };
-
-        let periodic_costs: Vec<(AttributeId, f32)> = definition_costs
-            .iter()
-            .filter(|cost| cost.timing == CostTiming::Periodic)
-            .map(|cost| (cost.attribute, cost.amount))
-            .collect();
-        let totals = aggregate_costs(
-            definition_costs
-                .iter()
-                .filter(|cost| cost.timing == CostTiming::Periodic),
-            Some(CostTiming::Periodic),
-        );
         let mut failure = None;
-        for (&attribute, &total) in &totals {
+        for &(attribute, total) in &totals {
             let Some(attributes) = world.get::<AttributeSet>(actor) else {
                 failure = Some(attribute);
                 break;
@@ -981,17 +1009,13 @@ fn process_periodic(world: &mut World, now: u64) {
             continue;
         }
         if !totals.is_empty() {
-            let batch: Vec<(AttributeId, f32)> = totals
-                .iter()
-                .map(|(&attribute, &total)| (attribute, total))
-                .collect();
             let failed = match world.get_mut::<AttributeSet>(actor) {
-                Some(mut attributes) => match attributes.try_consume_batch(&batch) {
+                Some(mut attributes) => match attributes.try_consume_batch(&totals) {
                     Ok(()) => None,
                     Err(crate::AttributeError::InsufficientResource(attribute)) => Some(attribute),
-                    Err(_) => totals.keys().next().copied(),
+                    Err(_) => totals.first().map(|(attribute, _)| *attribute),
                 },
-                None => totals.keys().next().copied(),
+                None => totals.first().map(|(attribute, _)| *attribute),
             };
             if let Some(attribute) = failed {
                 interrupt_active(
@@ -1004,7 +1028,7 @@ fn process_periodic(world: &mut World, now: u64) {
                 continue;
             }
             if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
-                for (&attribute, &total) in &totals {
+                for &(attribute, total) in &totals {
                     state.record_spent_this_tick(attribute, total);
                 }
             }
@@ -1082,24 +1106,33 @@ pub(crate) fn gameplay_state_discarded(mut world: DeferredWorld<'_>, context: Ho
 }
 
 fn reconcile_active_actions(world: &mut World, now: u64) {
-    let actors: Vec<Entity> = world
-        .resource::<GameplayActivityIndex>()
-        .active
-        .values()
-        .copied()
-        .collect();
-    for actor in actors {
-        let active: Vec<(crate::ActionInstanceId, crate::AbilityId)> = world
-            .get::<GameplayAbilityState>(actor)
-            .map(|state| {
+    let (mut actors, mut active_buffer) = {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        (
+            std::mem::take(&mut scratch.reconcile_actors),
+            std::mem::take(&mut scratch.reconcile_actions),
+        )
+    };
+    actors.clear();
+    actors.extend(
+        world
+            .resource::<GameplayActivityIndex>()
+            .active
+            .values()
+            .copied(),
+    );
+    actors.sort_unstable_by_key(|actor| actor.to_bits());
+    for actor in actors.drain(..) {
+        active_buffer.clear();
+        if let Some(state) = world.get::<GameplayAbilityState>(actor) {
+            active_buffer.extend(
                 state
                     .active
                     .iter()
-                    .map(|active| (active.action, active.ability))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (action, ability) in active {
+                    .map(|active| (active.action, active.ability)),
+            );
+        }
+        for &(action, ability) in &active_buffer {
             let reason = if world.get_entity(actor).is_err() {
                 Some(AbilityInterruptReason::Despawned)
             } else {
@@ -1128,13 +1161,16 @@ fn reconcile_active_actions(world: &mut World, now: u64) {
             }
         }
     }
+    let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+    scratch.reconcile_actors = actors;
+    scratch.reconcile_actions = active_buffer;
 }
 
 fn action_instance_owns_slot(
     world: &World,
     actor: Entity,
     action: crate::ActionInstanceId,
-    effects: &[(Entity, ActorEffect)],
+    stops: &HashMap<(u64, u64), usize>,
     index: usize,
 ) -> bool {
     let Some(instance) = world.get::<ActorInstance>(actor) else {
@@ -1146,20 +1182,16 @@ fn action_instance_owns_slot(
     // Zero-duration actions can emit ActionStarted, ActionExecuted, and
     // ActionStopped within one ActorEffects batch. The final ActorInstance
     // already has no action while the executing notification is still valid.
-    effects[index + 1..].iter().any(|(target, effect)| {
-        *target == actor
-            && matches!(
-                effect,
-                ActorEffect::ActionStopped(stopped) if stopped.instance == action
-            )
-    })
+    stops
+        .get(&(actor.to_bits(), action.0))
+        .is_some_and(|&stop_index| stop_index > index)
 }
 
 fn action_instance_is_current(
     world: &World,
     actor: Entity,
     action: crate::ActionInstanceId,
-    effects: &[(Entity, ActorEffect)],
+    stops: &HashMap<(u64, u64), usize>,
     index: usize,
 ) -> bool {
     let Some(instance) = world.get::<ActorInstance>(actor) else {
@@ -1173,7 +1205,7 @@ fn action_instance_is_current(
     {
         return false;
     }
-    action_instance_owns_slot(world, actor, action, effects, index)
+    action_instance_owns_slot(world, actor, action, stops, index)
 }
 
 fn active_resolved_targets(
@@ -1243,7 +1275,7 @@ fn handle_action_executed(
     actor: Entity,
     now: u64,
     intent: crate::ActionIntent,
-    effects: &[(Entity, ActorEffect)],
+    stops: &HashMap<(u64, u64), usize>,
     index: usize,
 ) {
     let action = intent.instance;
@@ -1263,7 +1295,7 @@ fn handle_action_executed(
     };
 
     // 2. Validate that the action instance is still live.
-    if !action_instance_is_current(world, actor, action, effects, index) {
+    if !action_instance_is_current(world, actor, action, stops, index) {
         return;
     }
 
@@ -1405,13 +1437,35 @@ fn handle_action_executed(
 
 fn sync_actions(world: &mut World) {
     let Some((now, effects)) = world
-        .get_resource::<ActorEffects>()
-        .map(|actor_effects| (actor_effects.tick(), actor_effects.effects().to_vec()))
+        .get_resource_mut::<ActorEffects>()
+        .map(|mut output| (output.tick(), std::mem::take(&mut output.effects)))
     else {
         return;
     };
+    let (mut stops, mut last_starts) = {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        (
+            std::mem::take(&mut scratch.lifecycle_stops),
+            std::mem::take(&mut scratch.lifecycle_last_starts),
+        )
+    };
+    stops.clear();
+    last_starts.clear();
 
-    let total_effects = effects.len();
+    // Pre-index lifecycle boundaries once per batch so ActionStarted /
+    // ActionExecuted / ActionStopped handling is linear instead of rescanning
+    // the remaining event slice for every notification.
+    for (index, (actor, effect)) in effects.iter().copied().enumerate() {
+        match effect {
+            ActorEffect::ActionStopped(intent) => {
+                stops.insert((actor.to_bits(), intent.instance.0), index);
+            }
+            ActorEffect::ActionStarted(_) => {
+                last_starts.insert(actor.to_bits(), index);
+            }
+            _ => {}
+        }
+    }
     for (index, (actor, effect)) in effects.iter().copied().enumerate() {
         match effect {
             ActorEffect::ActionStarted(intent) => {
@@ -1421,7 +1475,7 @@ fn sync_actions(world: &mut World) {
                 if world
                     .get::<GameplayAbilityState>(actor)
                     .is_some_and(|state| state.active_by_action(intent.instance).is_some())
-                    || !action_instance_owns_slot(world, actor, intent.instance, &effects, index)
+                    || !action_instance_owns_slot(world, actor, intent.instance, &stops, index)
                 {
                     continue;
                 }
@@ -1448,12 +1502,12 @@ fn sync_actions(world: &mut World) {
                     phase: intent.phase,
                     started_tick: now,
                     executed_tick: None,
-                    costs: pending.costs.into_boxed_slice(),
+                    costs: pending.costs,
                     periodic_next_tick: None,
-                    bound_effects: Vec::new(),
-                    bound_ids: Vec::new(),
-                    started_cooldown_rules: Vec::new(),
-                    cooldown_instances: Vec::new(),
+                    bound_effects: SmallVec::new(),
+                    bound_ids: SmallVec::new(),
+                    started_cooldown_rules: SmallVec::new(),
+                    cooldown_instances: SmallVec::new(),
                 };
                 if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
                     state.active.push(active);
@@ -1546,17 +1600,16 @@ fn sync_actions(world: &mut World) {
                 }
             }
             ActorEffect::ActionExecuted(intent) => {
-                handle_action_executed(world, actor, now, intent, &effects, index);
+                handle_action_executed(world, actor, now, intent, &stops, index);
             }
             ActorEffect::ActionStopped(intent) => {
-                let Some(active) = world
+                let Some(ability) = world
                     .get::<GameplayAbilityState>(actor)
                     .and_then(|state| state.active_by_action(intent.instance))
-                    .cloned()
+                    .map(|active| active.ability)
                 else {
                     continue;
                 };
-                let ability = active.ability;
                 let pending_reason =
                     world
                         .get_mut::<GameplayAbilityState>(actor)
@@ -1573,12 +1626,10 @@ fn sync_actions(world: &mut World) {
                         .get_resource::<ActorRuntime>()
                         .is_none_or(|runtime| instance.is_dead(runtime)),
                 };
-                let replaced = !dead && index + 1 < total_effects && {
-                    let later = &effects[index + 1..total_effects];
-                    later.iter().any(|(next_actor, next_effect)| {
-                        *next_actor == actor && matches!(next_effect, ActorEffect::ActionStarted(_))
-                    })
-                };
+                let replaced = !dead
+                    && last_starts
+                        .get(&actor.to_bits())
+                        .is_some_and(|&last_start| last_start > index);
                 let normal_finish = {
                     let template = world
                         .get_resource::<ActorRuntime>()
@@ -1692,19 +1743,32 @@ fn sync_actions(world: &mut World) {
             ActorEffect::Movement(_) | ActorEffect::Signal(_) => {}
         }
     }
+    world.resource_mut::<ActorEffects>().effects = effects;
+    {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        scratch.lifecycle_stops = stops;
+        scratch.lifecycle_last_starts = last_starts;
+    }
 
     reconcile_active_actions(world, now);
 
     // Any activation that never produced ActionStarted was rejected by the
     // state machine (or suppressed by a duplicate order). Release it without
     // charging resources and report a structured failure.
-    let pending_actors: Vec<Entity> = world
-        .resource::<GameplayActivityIndex>()
-        .pending
-        .values()
-        .copied()
-        .collect();
-    for actor in pending_actors {
+    let mut pending_actors = {
+        let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+        std::mem::take(&mut scratch.pending_actors)
+    };
+    pending_actors.clear();
+    pending_actors.extend(
+        world
+            .resource::<GameplayActivityIndex>()
+            .pending
+            .values()
+            .copied(),
+    );
+    pending_actors.sort_unstable_by_key(|actor| actor.to_bits());
+    for actor in pending_actors.drain(..) {
         let pending = world
             .get_mut::<GameplayAbilityState>(actor)
             .map(|mut state| std::mem::take(&mut state.pending))
@@ -1730,6 +1794,9 @@ fn sync_actions(world: &mut World) {
             );
         }
     }
+    world
+        .resource_mut::<GameplayAbilityScratch>()
+        .pending_actors = pending_actors;
 }
 
 fn pending_costs_for(
@@ -1737,12 +1804,12 @@ fn pending_costs_for(
     actor: Entity,
     action: crate::ActionInstanceId,
     timing: CostTiming,
-) -> Vec<(AttributeId, f32)> {
+) -> SmallVec<[(AttributeId, f32); 4]> {
     let Some(state) = world.get::<GameplayAbilityState>(actor) else {
-        return Vec::new();
+        return SmallVec::new();
     };
     let Some(active) = state.active_by_action(action) else {
-        return Vec::new();
+        return SmallVec::new();
     };
     active
         .costs
@@ -1752,20 +1819,28 @@ fn pending_costs_for(
         .collect()
 }
 
-fn aggregate_cost_totals(costs: &[(AttributeId, f32)]) -> BTreeMap<AttributeId, f32> {
-    let mut totals = BTreeMap::new();
+fn aggregate_cost_totals(costs: &[(AttributeId, f32)]) -> SmallVec<[(AttributeId, f32); 4]> {
+    let mut totals: SmallVec<[(AttributeId, f32); 4]> = SmallVec::new();
     for &(attribute, amount) in costs {
-        *totals.entry(attribute).or_insert(0.0) += amount;
+        if let Some((_, total)) = totals
+            .iter_mut()
+            .find(|(existing, _)| *existing == attribute)
+        {
+            *total += amount;
+        } else {
+            totals.push((attribute, amount));
+        }
     }
+    totals.sort_unstable_by_key(|(attribute, _)| *attribute);
     totals
 }
 
 fn validate_cost_totals(
     world: &World,
     actor: Entity,
-    totals: &BTreeMap<AttributeId, f32>,
+    totals: &[(AttributeId, f32)],
 ) -> Result<(), AttributeId> {
-    for &attribute in totals.keys() {
+    for &(attribute, _) in totals {
         let Some(attributes) = world.get::<AttributeSet>(actor) else {
             return Err(attribute);
         };
@@ -1789,7 +1864,7 @@ fn validate_costs(
     actor: Entity,
     action: crate::ActionInstanceId,
     timing: CostTiming,
-) -> Result<Vec<(AttributeId, f32)>, AttributeId> {
+) -> Result<SmallVec<[(AttributeId, f32); 4]>, AttributeId> {
     let costs = pending_costs_for(world, actor, action, timing);
     if costs.is_empty() {
         return Ok(costs);
@@ -1804,29 +1879,25 @@ fn commit_costs(
     actor: Entity,
     action: crate::ActionInstanceId,
     timing: CostTiming,
-) -> Result<Vec<(AttributeId, f32)>, AttributeId> {
+) -> Result<SmallVec<[(AttributeId, f32); 4]>, AttributeId> {
     let costs = validate_costs(world, actor, action, timing)?;
     if costs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SmallVec::new());
     }
     let totals = aggregate_cost_totals(&costs);
-    let batch: Vec<(AttributeId, f32)> = totals
-        .iter()
-        .map(|(&attribute, &total)| (attribute, total))
-        .collect();
     let failed = match world.get_mut::<AttributeSet>(actor) {
-        Some(mut attributes) => match attributes.try_consume_batch(&batch) {
+        Some(mut attributes) => match attributes.try_consume_batch(&totals) {
             Ok(()) => None,
             Err(crate::AttributeError::InsufficientResource(attribute)) => Some(attribute),
-            Err(_) => totals.keys().next().copied(),
+            Err(_) => totals.first().map(|(attribute, _)| *attribute),
         },
-        None => totals.keys().next().copied(),
+        None => totals.first().map(|(attribute, _)| *attribute),
     };
     if let Some(attribute) = failed {
         return Err(attribute);
     }
     if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor) {
-        for (&attribute, &total) in &totals {
+        for &(attribute, total) in &totals {
             state.record_spent_this_tick(attribute, total);
         }
         if let Some(active) = state.active.iter_mut().find(|a| a.action == action) {
@@ -1843,6 +1914,14 @@ fn commit_costs(
     Ok(costs)
 }
 
+type CooldownStartRule = (
+    usize,
+    ResolvedCooldownKey,
+    CooldownKind,
+    u64,
+    Option<EffectId>,
+);
+
 fn start_cooldowns(
     world: &mut World,
     actor: Entity,
@@ -1851,7 +1930,7 @@ fn start_cooldowns(
     timing: CooldownStartTiming,
     now: u64,
 ) -> bool {
-    let rules: Vec<(usize, CooldownRule)> = world
+    let rules: SmallVec<[CooldownStartRule; 2]> = world
         .get_resource::<ActorRuntime>()
         .map(|runtime| {
             let registry = runtime.gameplay_ability_registry();
@@ -1860,12 +1939,18 @@ fn start_cooldowns(
                 .iter()
                 .filter_map(|&index| {
                     let rule = registry.cooldown_rule(index)?;
-                    (rule.start_timing == timing).then_some((index, rule.clone()))
+                    (rule.start_timing == timing).then_some((
+                        index,
+                        rule.key,
+                        rule.kind,
+                        rule.ticks,
+                        registry.cooldown_effect(index),
+                    ))
                 })
                 .collect()
         })
         .unwrap_or_default();
-    for (rule_index, rule) in rules {
+    for (rule_index, key, kind, ticks, effect) in rules {
         let already_started = world
             .get::<GameplayAbilityState>(actor)
             .and_then(|state| state.active_by_action(action))
@@ -1873,10 +1958,7 @@ fn start_cooldowns(
         if already_started {
             continue;
         }
-        let Some(effect) = world
-            .get_resource::<ActorRuntime>()
-            .and_then(|runtime| runtime.effect_id(&rule.effect_name))
-        else {
+        let Some(effect) = effect else {
             emit_event(
                 world,
                 actor,
@@ -1884,28 +1966,16 @@ fn start_cooldowns(
                 None,
                 GameplayAbilityEventKind::InternalError {
                     action,
-                    error: AbilityInternalError::CooldownEffectMissing { kind: rule.kind },
+                    error: AbilityInternalError::CooldownEffectMissing { kind },
                 },
             );
             return false;
         };
-        let existing: Vec<EffectInstanceId> = {
-            let runtime = world.resource::<ActorRuntime>();
-            let registry = runtime.gameplay_ability_registry();
-            world
-                .get::<ActiveEffects>(actor)
-                .map_or_else(Vec::new, |effects| {
-                    effects
-                        .iter()
-                        .filter(|effect| effect.expire_tick.is_none_or(|expire| expire > now))
-                        .filter(|effect| {
-                            cooldown_identity_for_effect(runtime, registry, effect.definition)
-                                .is_some_and(|(key, _)| key == rule.key)
-                        })
-                        .map(|effect| effect.instance)
-                        .collect()
-                })
-        };
+        let existing = world
+            .get_resource::<GameplayCooldownIndex>()
+            .and_then(|index| index.get(actor, key))
+            .filter(|record| record.expire_tick.is_none_or(|expire| expire > now))
+            .map(|record| record.instance);
         if let Some(mut state) = world.get_mut::<GameplayAbilityState>(actor)
             && let Some(active) = state
                 .active
@@ -1915,7 +1985,7 @@ fn start_cooldowns(
         {
             active.started_cooldown_rules.push(rule_index);
         }
-        for instance in existing {
+        if let Some(instance) = existing {
             let order = next_order(world);
             let _ = world.write_message(EffectRequest {
                 target: actor,
@@ -1933,8 +2003,8 @@ fn start_cooldowns(
                     actor,
                     action,
                     ability,
-                    kind: rule.kind,
-                    ticks: rule.ticks,
+                    kind,
+                    ticks,
                 },
             );
         let _ = world.write_message(EffectRequest {
@@ -1957,23 +2027,16 @@ fn trigger_bindings(
     trigger: AbilityEffectTrigger,
     now: u64,
 ) {
-    let targets = world
-        .get::<GameplayAbilityState>(actor)
-        .and_then(|state| state.active_by_action(action))
-        .map(|active| active.targets.clone());
-    let Some(targets) = targets else {
-        return;
-    };
-    let bindings: Vec<AbilityEffectBinding> = world
+    let bindings: SmallVec<[AbilityEffectBinding; 4]> = world
         .get_resource::<ActorRuntime>()
         .and_then(|runtime| runtime.gameplay_ability(ability))
         .map(|definition| {
-            let mut bindings = definition
+            let mut bindings: SmallVec<[AbilityEffectBinding; 4]> = definition
                 .effects
                 .iter()
                 .copied()
                 .filter(|binding| binding.trigger == trigger)
-                .collect::<Vec<_>>();
+                .collect();
             if trigger == AbilityEffectTrigger::Periodic
                 && let Some(periodic) = &definition.periodic
             {
@@ -1982,6 +2045,21 @@ fn trigger_bindings(
             bindings
         })
         .unwrap_or_default();
+    if bindings.is_empty() {
+        return;
+    }
+    let needs_targets = bindings
+        .iter()
+        .any(|binding| binding.target == AbilityEffectTarget::Target);
+    let targets: SmallVec<[Entity; 4]> = if needs_targets {
+        world
+            .get::<GameplayAbilityState>(actor)
+            .and_then(|state| state.active_by_action(action))
+            .map(|active| active.targets.iter().copied().collect())
+            .unwrap_or_default()
+    } else {
+        SmallVec::new()
+    };
     for binding in bindings {
         match binding.target {
             AbilityEffectTarget::Caster => {
@@ -2006,9 +2084,14 @@ fn apply_binding_to_target(
     _now: u64,
 ) {
     let order = next_order(world);
-    if !binding.remove_on_end {
+    let instant_effect = world
+        .get_resource::<ActorRuntime>()
+        .and_then(|runtime| runtime.effect_registry().get(binding.effect))
+        .is_some_and(|definition| matches!(definition.duration, crate::DurationPolicy::Instant));
+    if !binding.remove_on_end || instant_effect {
         // No owned instance needs tracking; the effect lifecycle belongs to
-        // the effect system itself.
+        // the effect system itself. Instant effects never produce an instance
+        // either, so skip transient binding bookkeeping for them.
         let _ = world.write_message(EffectRequest {
             target,
             order,
@@ -2102,7 +2185,7 @@ fn apply_binding_to_target(
 }
 
 fn cleanup_bound_effects(world: &mut World, actor: Entity, action: crate::ActionInstanceId) {
-    let active = world
+    let active: SmallVec<[(u64, BoundEffectRuntime); 4]> = world
         .get::<GameplayAbilityState>(actor)
         .and_then(|state| state.active_by_action(action))
         .map(|active| {
@@ -2111,7 +2194,7 @@ fn cleanup_bound_effects(world: &mut World, actor: Entity, action: crate::Action
                 .iter()
                 .zip(&active.bound_ids)
                 .map(|(bound, &binding_id)| (binding_id, *bound))
-                .collect::<Vec<_>>()
+                .collect()
         })
         .unwrap_or_default();
     for (binding_id, bound) in active {
@@ -2229,27 +2312,32 @@ fn unbind_binding(
 }
 
 fn capture_effects(world: &mut World) {
-    let (mut receipt_cursor, mut effect_event_cursor) = {
+    let (
+        mut receipt_cursor,
+        mut effect_event_cursor,
+        mut receipts,
+        mut effect_events,
+        mut removals,
+        mut recoveries,
+    ) = {
         let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
         (
             std::mem::take(&mut scratch.receipt_cursor),
             std::mem::take(&mut scratch.effect_event_cursor),
+            std::mem::take(&mut scratch.receipts),
+            std::mem::take(&mut scratch.effect_events),
+            std::mem::take(&mut scratch.removals),
+            std::mem::take(&mut scratch.recoveries),
         )
     };
-    let receipts: Vec<crate::EffectReceipt> = {
-        if let Some(messages) = world.get_resource::<Messages<crate::EffectReceipt>>() {
-            receipt_cursor.read(messages).cloned().collect()
-        } else {
-            Vec::new()
-        }
-    };
-    let effect_events: Vec<crate::EffectEvent> = {
-        if let Some(messages) = world.get_resource::<Messages<crate::EffectEvent>>() {
-            effect_event_cursor.read(messages).cloned().collect()
-        } else {
-            Vec::new()
-        }
-    };
+    receipts.clear();
+    if let Some(messages) = world.get_resource::<Messages<crate::EffectReceipt>>() {
+        receipts.extend(receipt_cursor.read(messages).cloned());
+    }
+    effect_events.clear();
+    if let Some(messages) = world.get_resource::<Messages<crate::EffectEvent>>() {
+        effect_events.extend(effect_event_cursor.read(messages).cloned());
+    }
     let (mut pending_bindings, mut pending_cooldowns) = {
         let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
         scratch.receipt_cursor = receipt_cursor;
@@ -2260,15 +2348,15 @@ fn capture_effects(world: &mut World) {
         )
     };
     let now = current_tick(world);
-    let mut removals: Vec<(Entity, EffectInstanceId)> = Vec::new();
-    let mut recoveries: Vec<(Entity, crate::ActionInstanceId)> = Vec::new();
-    for receipt in receipts {
+    removals.clear();
+    recoveries.clear();
+    for receipt in receipts.drain(..) {
         let key = (receipt.target.to_bits(), receipt.order);
         if let Some(effect_id) = receipt.effect
             && let Some(runtime) = world.get_resource::<ActorRuntime>()
         {
             let registry = runtime.gameplay_ability_registry();
-            if let Some(rule) = cooldown_rule_for_effect(runtime, registry, effect_id) {
+            if let Some(rule) = cooldown_rule_for_effect(registry, effect_id) {
                 let (key, kind, ticks, ability) = (rule.key, rule.kind, rule.ticks, rule.ability);
                 match &receipt.outcome {
                     EffectReceiptOutcome::Applied { .. } => {
@@ -2409,7 +2497,7 @@ fn capture_effects(world: &mut World) {
             }
         }
     }
-    for event in effect_events {
+    for event in effect_events.drain(..) {
         if let (Some(instance), crate::EffectEventKind::Removed(_)) = (event.instance, event.kind) {
             world
                 .resource_mut::<GameplayCooldownIndex>()
@@ -2422,7 +2510,7 @@ fn capture_effects(world: &mut World) {
             }
         }
     }
-    for (target, instance) in removals {
+    for (target, instance) in removals.drain(..) {
         let order = next_order(world);
         let _ = world.write_message(EffectRequest {
             target,
@@ -2432,10 +2520,18 @@ fn capture_effects(world: &mut World) {
     }
     {
         let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
-        scratch.pending_bindings.extend(pending_bindings);
-        scratch.pending_cooldowns.extend(pending_cooldowns);
+        if scratch.pending_bindings.is_empty() {
+            scratch.pending_bindings = pending_bindings;
+        } else {
+            scratch.pending_bindings.extend(pending_bindings);
+        }
+        if scratch.pending_cooldowns.is_empty() {
+            scratch.pending_cooldowns = pending_cooldowns;
+        } else {
+            scratch.pending_cooldowns.extend(pending_cooldowns);
+        }
     }
-    for (actor, action) in recoveries {
+    for (actor, action) in recoveries.drain(..) {
         let still_active = world
             .get::<GameplayAbilityState>(actor)
             .and_then(|state| state.active_by_action(action))
@@ -2450,11 +2546,16 @@ fn capture_effects(world: &mut World) {
             );
         }
     }
+    let mut scratch = world.resource_mut::<GameplayAbilityScratch>();
+    scratch.receipts = receipts;
+    scratch.effect_events = effect_events;
+    scratch.removals = removals;
+    scratch.recoveries = recoveries;
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
 
     use bevy::prelude::*;
 
@@ -2624,7 +2725,7 @@ mod tests {
         drain_gameplay_events(app.world_mut());
         drain_effect_requests(app.world_mut());
 
-        handle_action_executed(app.world_mut(), actor, now, executed, &[], 0);
+        handle_action_executed(app.world_mut(), actor, now, executed, &HashMap::new(), 0);
         assert_eq!(
             app.world().get::<AttributeSet>(actor).unwrap().base(mana),
             80.0
@@ -2661,7 +2762,7 @@ mod tests {
 
         // Replaying the same notification is a no-op for resources, requests,
         // and observable success events.
-        handle_action_executed(app.world_mut(), actor, now, executed, &[], 0);
+        handle_action_executed(app.world_mut(), actor, now, executed, &HashMap::new(), 0);
         assert_eq!(
             app.world().get::<AttributeSet>(actor).unwrap().base(mana),
             80.0
@@ -2726,7 +2827,14 @@ mod tests {
             phase: AbilityPhase::Executing,
             ..old
         };
-        handle_action_executed(app.world_mut(), actor, now, stale_executed, &[], 0);
+        handle_action_executed(
+            app.world_mut(),
+            actor,
+            now,
+            stale_executed,
+            &HashMap::new(),
+            0,
+        );
         assert_eq!(
             app.world().get::<AttributeSet>(actor).unwrap().get(mana),
             100.0

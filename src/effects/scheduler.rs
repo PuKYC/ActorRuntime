@@ -1,6 +1,5 @@
 //! Deterministic deadline buckets for active effect expiry and periods.
 
-use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Small non-cryptographic hasher for internal entity/deadline maps. Keys are
@@ -62,6 +61,8 @@ impl Hasher for FastHasher {
 
 type FastMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
+use smallvec::SmallVec;
+
 use bevy::prelude::{Entity, Resource, World};
 
 use super::{ActiveEffects, EffectInstanceId, id::EffectId, metrics};
@@ -98,14 +99,24 @@ struct LiveSlot {
     target_index: usize,
 }
 
+#[derive(Debug)]
+struct TickBucket {
+    tick: u64,
+    slots: SmallVec<[usize; 4]>,
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct EffectSchedule {
-    buckets: BTreeMap<u64, Vec<usize>>,
+    /// Indexed min-heap of deadline buckets keyed by tick. Keeping bucket
+    /// vectors and the tick position map allocated across ticks avoids
+    /// per-refresh tree-node allocation.
+    buckets: Vec<TickBucket>,
+    bucket_pos: FastMap<u64, usize>,
     live_index: FastMap<DeadlineKey, usize>,
-    by_target: FastMap<Entity, Vec<usize>>,
+    by_target: FastMap<Entity, SmallVec<[usize; 2]>>,
     slots: Vec<Option<LiveSlot>>,
     free_slots: Vec<usize>,
-    bucket_pool: Vec<Vec<usize>>,
+    bucket_pool: Vec<SmallVec<[usize; 4]>>,
     pending: usize,
     live: usize,
     stale: usize,
@@ -128,7 +139,7 @@ impl EffectSchedule {
     fn assert_accounting(&self) {
         debug_assert_eq!(self.pending, self.live + self.stale);
         debug_assert_eq!(self.live, self.live_index.len());
-        let target_keys: usize = self.by_target.values().map(Vec::len).sum();
+        let target_keys: usize = self.by_target.values().map(|keys| keys.len()).sum();
         debug_assert_eq!(self.live, target_keys);
         debug_assert_eq!(
             self.live,
@@ -159,25 +170,89 @@ impl EffectSchedule {
         Some(slot)
     }
 
+    fn remove_bucket_at(&mut self, index: usize) -> TickBucket {
+        let last = self.buckets.len() - 1;
+        let removed = self.buckets.swap_remove(index);
+        self.bucket_pos.remove(&removed.tick);
+        if index != last {
+            let moved_tick = self.buckets[index].tick;
+            self.bucket_pos.insert(moved_tick, index);
+            self.sift_buckets(index);
+        }
+        removed
+    }
+
+    fn sift_buckets_up(&mut self, mut index: usize) {
+        while index > 0 {
+            let parent = (index - 1) / 2;
+            if self.buckets[parent].tick <= self.buckets[index].tick {
+                break;
+            }
+            self.swap_buckets(parent, index);
+            index = parent;
+        }
+    }
+
+    fn sift_buckets_down(&mut self, mut index: usize) {
+        let len = self.buckets.len();
+        loop {
+            let left = index * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len && self.buckets[right].tick < self.buckets[left].tick {
+                right
+            } else {
+                left
+            };
+            if self.buckets[index].tick <= self.buckets[smallest].tick {
+                break;
+            }
+            self.swap_buckets(index, smallest);
+            index = smallest;
+        }
+    }
+
+    fn sift_buckets(&mut self, index: usize) {
+        if index > 0 {
+            let parent = (index - 1) / 2;
+            if self.buckets[index].tick < self.buckets[parent].tick {
+                self.sift_buckets_up(index);
+                return;
+            }
+        }
+        self.sift_buckets_down(index);
+    }
+
+    fn swap_buckets(&mut self, left: usize, right: usize) {
+        self.buckets.swap(left, right);
+        let left_tick = self.buckets[left].tick;
+        let right_tick = self.buckets[right].tick;
+        self.bucket_pos.insert(left_tick, left);
+        self.bucket_pos.insert(right_tick, right);
+    }
+
     /// Remove one physical entry from a bucket via swap-remove and repair the
     /// moved slot's bucket position. Caller adjusts accounting counters.
     fn remove_bucket_entry(&mut self, tick: u64, index: usize) -> Option<usize> {
+        let bucket_index = *self.bucket_pos.get(&tick)?;
         let (removed, moved, empty) = {
-            let bucket = self.buckets.get_mut(&tick)?;
-            let removed = bucket.swap_remove(index);
-            let moved = if index < bucket.len() {
-                Some((index, bucket[index]))
+            let bucket = &mut self.buckets[bucket_index];
+            let removed = bucket.slots.swap_remove(index);
+            let moved = if index < bucket.slots.len() {
+                Some((index, bucket.slots[index]))
             } else {
                 None
             };
-            (removed, moved, bucket.is_empty())
+            (removed, moved, bucket.slots.is_empty())
         };
-        if empty
-            && let Some(bucket) = self.buckets.remove(&tick)
-            && self.bucket_pool.len() < 8
-            && bucket.capacity() > 0
-        {
-            self.bucket_pool.push(bucket);
+        if empty {
+            let removed_bucket = self.remove_bucket_at(bucket_index);
+            let pool_slots = removed_bucket.slots;
+            if self.bucket_pool.len() < 8 && pool_slots.capacity() > 0 {
+                self.bucket_pool.push(pool_slots);
+            }
         }
         if let Some((index, moved_slot_index)) = moved
             && let Some(Some(moved)) = self.slots.get_mut(moved_slot_index)
@@ -230,16 +305,23 @@ impl EffectSchedule {
     }
 
     fn push_bucket(&mut self, tick: u64, slot_index: usize) -> usize {
-        let bucket = match self.buckets.entry(tick) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut bucket = self.bucket_pool.pop().unwrap_or_default();
-                bucket.clear();
-                entry.insert(bucket)
-            }
+        let bucket_index = if let Some(&index) = self.bucket_pos.get(&tick) {
+            index
+        } else {
+            let mut slots = self.bucket_pool.pop().unwrap_or_default();
+            slots.clear();
+            let index = self.buckets.len();
+            self.buckets.push(TickBucket { tick, slots });
+            self.bucket_pos.insert(tick, index);
+            self.sift_buckets_up(index);
+            self.bucket_pos
+                .get(&tick)
+                .copied()
+                .expect("inserted bucket has a position")
         };
-        let index = bucket.len();
-        bucket.push(slot_index);
+        let bucket = &mut self.buckets[bucket_index];
+        let index = bucket.slots.len();
+        bucket.slots.push(slot_index);
         index
     }
 
@@ -346,22 +428,17 @@ impl EffectSchedule {
     /// The buffer is cleared first and keeps its capacity between ticks.
     pub(crate) fn take_due_into(&mut self, now: u64, out: &mut Vec<EffectDeadline>) {
         out.clear();
-        if self
-            .buckets
-            .first_key_value()
-            .is_none_or(|(&tick, _)| tick > now)
-        {
+        if self.buckets.first().is_none_or(|bucket| bucket.tick > now) {
             return;
         }
-        let rest = if now == u64::MAX {
-            BTreeMap::new()
-        } else {
-            self.buckets.split_off(&(now + 1))
-        };
-        let due = std::mem::replace(&mut self.buckets, rest);
-        for (_, mut bucket) in due {
-            let count = bucket.len();
-            for slot_index in bucket.drain(..) {
+        while self
+            .buckets
+            .first()
+            .is_some_and(|bucket| bucket.tick <= now)
+        {
+            let mut bucket = self.remove_bucket_at(0);
+            let count = bucket.slots.len();
+            for slot_index in bucket.slots.drain(..) {
                 let Some(slot) = self.take_slot(slot_index) else {
                     self.stale = self.stale.saturating_sub(1);
                     continue;
@@ -378,11 +455,11 @@ impl EffectSchedule {
                 }
             }
             self.pending -= count;
-            if bucket.capacity() > 0 && self.bucket_pool.len() < 8 {
-                self.bucket_pool.push(bucket);
+            if bucket.slots.capacity() > 0 && self.bucket_pool.len() < 8 {
+                self.bucket_pool.push(bucket.slots);
             }
         }
-        out.sort_by_key(|deadline| {
+        out.sort_unstable_by_key(|deadline| {
             (
                 deadline.tick,
                 deadline.kind,
@@ -397,6 +474,7 @@ impl EffectSchedule {
     fn retain_deadlines(&mut self, mut keep: impl FnMut(&EffectDeadline) -> bool) -> usize {
         let before = self.pending;
         let old_buckets = std::mem::take(&mut self.buckets);
+        self.bucket_pos.clear();
         self.bucket_pool.clear();
         let old_slots = std::mem::take(&mut self.slots);
         let old_index = std::mem::take(&mut self.live_index);
@@ -405,13 +483,14 @@ impl EffectSchedule {
         self.slots.reserve(old_slots.len());
         let mut new_index =
             FastMap::with_capacity_and_hasher(old_index.len(), BuildHasherDefault::default());
-        let mut new_by_target: FastMap<Entity, Vec<usize>> =
+        let mut new_by_target: FastMap<Entity, SmallVec<[usize; 2]>> =
             FastMap::with_capacity_and_hasher(old_by_target.len(), BuildHasherDefault::default());
         let mut live_removed = 0usize;
         let mut stale_removed = 0usize;
-        for (tick, bucket) in old_buckets {
-            let mut new_bucket = Vec::with_capacity(bucket.len());
-            for slot_index in bucket {
+        for bucket in old_buckets {
+            let tick = bucket.tick;
+            let mut new_bucket = SmallVec::with_capacity(bucket.slots.len());
+            for slot_index in bucket.slots {
                 let Some(slot) = old_slots.get(slot_index).and_then(Option::as_ref) else {
                     stale_removed += 1;
                     continue;
@@ -438,8 +517,17 @@ impl EffectSchedule {
                 }
             }
             if !new_bucket.is_empty() {
-                self.buckets.insert(tick, new_bucket);
+                self.buckets.push(TickBucket {
+                    tick,
+                    slots: new_bucket,
+                });
             }
+        }
+        for (index, bucket) in self.buckets.iter().enumerate() {
+            self.bucket_pos.insert(bucket.tick, index);
+        }
+        for index in (0..self.buckets.len() / 2).rev() {
+            self.sift_buckets_down(index);
         }
         self.live_index = new_index;
         self.by_target = new_by_target;
@@ -506,6 +594,7 @@ impl EffectSchedule {
 
     pub fn clear(&mut self) {
         self.buckets.clear();
+        self.bucket_pos.clear();
         self.live_index.clear();
         self.by_target.clear();
         self.slots.clear();
@@ -678,8 +767,14 @@ mod tests {
     fn assert_indices(schedule: &EffectSchedule) {
         schedule.assert_accounting();
         let mut indexed = 0usize;
-        for (&tick, bucket) in &schedule.buckets {
-            for (index, &slot_index) in bucket.iter().enumerate() {
+        for (bucket_index, bucket) in schedule.buckets.iter().enumerate() {
+            assert_eq!(schedule.bucket_pos.get(&bucket.tick), Some(&bucket_index));
+            if bucket_index > 0 {
+                let parent = (bucket_index - 1) / 2;
+                assert!(schedule.buckets[parent].tick <= bucket.tick);
+            }
+            let tick = bucket.tick;
+            for (index, &slot_index) in bucket.slots.iter().enumerate() {
                 let slot = schedule.slots[slot_index]
                     .as_ref()
                     .expect("bucket slot must be live");
@@ -745,7 +840,7 @@ mod tests {
         let expire_key = EffectSchedule::deadline_key(&expire);
         let expire_slot = schedule.live_index[&expire_key];
         assert_eq!(schedule.slots[expire_slot].unwrap().deadline, refreshed);
-        assert_eq!(schedule.buckets[&10].len(), 3);
+        assert_eq!(schedule.buckets[schedule.bucket_pos[&10]].slots.len(), 3);
         assert_indices(&schedule);
 
         let moved = EffectDeadline {
@@ -765,13 +860,20 @@ mod tests {
         let moved_slot = schedule.slots[expire_slot].unwrap();
         assert_eq!(moved_slot.deadline, moved);
         assert_eq!(moved_slot.bucket_index, 0);
-        assert_eq!(schedule.buckets[&20], vec![expire_slot]);
-        assert!(!schedule.buckets[&10].contains(&expire_slot));
+        assert_eq!(
+            schedule.buckets[schedule.bucket_pos[&20]].slots.as_slice(),
+            &[expire_slot]
+        );
+        assert!(
+            !schedule.buckets[schedule.bucket_pos[&10]]
+                .slots
+                .contains(&expire_slot)
+        );
         assert_indices(&schedule);
 
         schedule.reschedule(deadline(30, first, 1, DeadlineKind::Period, 3));
-        assert_eq!(schedule.buckets[&30].len(), 1);
-        assert!(!schedule.buckets.contains_key(&5));
+        assert_eq!(schedule.buckets[schedule.bucket_pos[&30]].slots.len(), 1);
+        assert!(!schedule.bucket_pos.contains_key(&5));
         assert_indices(&schedule);
 
         schedule.cancel_instance(first, EffectInstanceId(1));

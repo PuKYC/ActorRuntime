@@ -2,6 +2,15 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.5.10 — Performance Correctness & Hot Path Optimization (crate `0.1.0`)
+
+- 修正 `examples/gameplay_perf.rs` 测量口径：移除计时区间内的 `actor_ids.clone()`，区分 game 与 harness 分配并分别报告；修正 `cooldown_expiry`/`cooldown_wait` 断言并新增 `cooldown_staggered`、`cooldown_after_expiry`；修正 `preparing_cancel` 预热；断言每个采样恰好执行 1 个模拟 Tick；统计 `ops/tick` 与 `game_alloc/op`；`long_channel_100k` 在全部 100,000 Tick 累计分配并按四个时间窗口切片采样延迟/分配。
+- 消除 `sync_actions` 中的 O(N²) 生命周期后缀扫描（批量预索引 `ActionStopped` 与最后 `ActionStarted`）；构建期预编译 `EffectId ↔ CooldownRule` 直接索引，冷却启动/复核/回执捕获不再线性扫描规则或全部 `ActiveEffects`；`sync_actions` 不再每批克隆 `ActorEffects`，请求、冷却命令、生命周期映射、对账/待处理/已花费 Actor、回执/事件/移除/恢复缓冲全部复用 scratch 容量；即时效果跳过临时绑定跟踪。
+- 用保留容量 HashMap + 有序 `SmallVec` 桶/记录替换 `GameplayActivityIndex`、`GameplayCooldownIndex`、`GameplayBindingIndex`、`InstigatorIndex` 的 BTreeMap/BTreeSet；周期任务、Effect 截止桶、TimerQueue live 定时器改为可复用索引最小堆/池化桶/内联 `SmallVec`；运行时成本/绑定、`ActiveEffects`、`AttributeSet.modifiers` 与批次临时量改用内联 `SmallVec`；键唯一的热路径排序改用 `sort_unstable`，并移除 `EffectSchedule::take_due_into` 稳定排序的每 Tick 临时缓冲分配。需要外部可观察遍历顺序的 HashMap 路径按实体 bits/键排序保持确定性。
+- 新增同主机配对 A/B（同一修正 harness 运行 `412decd` 与 v2.5.10）：1,000 Actor / 20 采样下 `instant_burst` P50 6.61 ms → 4.16 ms（game 分配 12,345 → 0 calls/Tick），`continuous_channel` 2.73 ms → 2.06 ms（8,677 → 0），`repeated_interrupt` 9.83 ms → 4.02 ms（8,174 → 0.10），`mixed_combat` 4.57 ms → 2.96 ms（8,272 → 42.6），`long_channel_100k` 5.5 µs → 4.6 µs（14 → 0）；10,000 Actor / 5 采样中大多数场景达到 0 game 分配/Tick 且长引导四段切片均为 0/`live_delta = 0 B`。`mixed_combat` 剩余分配主要来自 vendored `plusthree` 状态机转换临时分配与早期容量增长，已在 [PERFORMANCE.md](PERFORMANCE.md) 中如实记录。
+- 更新 [PERFORMANCE.md](PERFORMANCE.md) 的 v2.5.10 测量口径、10,000 Actor 结果、100–20,000 Actor 规模扫描、四段长跑结果、配对 A/B 与剩余分配说明；`ActiveAbilityRuntime::costs`/`bound_effects` 的公开存储类型改为 `SmallVec`（直接赋值/类型标注的调用方需迁移）。
+- 全部 feature 组合测试、文档测试、`cargo fmt --check`、Clippy `-D warnings` 与 `cargo doc -D warnings` 通过（all-features 211 passed / 1 ignored）。
+
 ## v2.5.9 — Stability, Randomized Models & Final Acceptance (crate `0.1.0`)
 
 - 新增随机操作不变量测试（技能启动/取消、资源变化、冷却修改、标签变化、效果施加、实体销毁与重建）与串行/并行随机差分测试，比较 Snapshot 阶段、事件、属性、效果数量、冷却剩余与活动技能；失败输出随机种子与步骤。

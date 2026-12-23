@@ -4,7 +4,7 @@
 
 ## 运行
 
-当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.5.9（Gameplay Ability Integration）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
+当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.5.10（Performance Correctness & Hot Path Optimization）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
 
 使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
@@ -110,7 +110,7 @@ app.add_plugins(ActorRuntimePlugin)
 
 版本演进：v2.4.0 注册表/Instant/时长/无限/Apply/Remove；v2.4.1 来源 token、修饰器、标签与权限；v2.4.2 周期、截止调度与代次；v2.4.3 叠加；v2.4.4 需求过滤/免疫、净化与死亡清理；v2.4.5 JSON 定义、完整验收示例、随机参考模型与串并行差分测试，以及性能基线与热路径优化；v2.4.6 直接移除组件撤销、重复 ActorOrder 原子拒绝、周期失败策略、按层执行缩放、截止队列自适应压缩与万实体压测；v2.4.7 分阶段效果 profiling 与分配计数、运行时模块拆分与缓冲复用、增量截止记账、事件驱动生命周期清理/施加者反向索引/实体批量移除、差分压力测试与万实体性能报告；v2.4.8 槽位化截止调度与刷新原地重排、借用式权限校验去重、`TagContribution` 内联标签存储、基准场景修正（周期毒同步/错峰、长时刷新/空闲拆分、分阶段列）与同主机配对 A/B 脚本。详细 API、JSON schema 与默认值见 [EXTENDING.md](<EXTENDING.md>) 的 Gameplay Effect System 章节。
 
-## Gameplay Ability Layer（v2.5.9）
+## Gameplay Ability Layer（v2.5.10）
 
 `ability-gameplay`（`ability-gameplay = ["attributes", "tags", "effects"]`，不进入 `default`、包含在 `full` 中）在现有状态机技能生命周期之上接入属性、标签、效果、权限与确定性调度，不引入第二套技能生命周期，也不复制已有存储或队列。源码位于 [src/ability_gameplay/](<src/ability_gameplay/>)，公共类型同时从 `actor_runtime::ability_gameplay`、crate 根与 `prelude`（feature 开启时）导出。
 
@@ -127,8 +127,9 @@ app.add_plugins(ActorRuntimePlugin)
 - **查询与冷却管理（v2.5.7）**：新增只读 `GameplayAbilityQuery`（`availability`、`can_cast`、`resources`、`status`、`active_abilities`、`bound_effect_instances`、`cooldowns`）和 `CooldownQuery`（`is_on_cooldown`、独立/共享/类别/全局剩余、`entries`、`status`、`total_remaining`、`earliest_usable_tick`），查询复用正式校验但无预留、消耗、冷却或消息副作用；`GameplayCooldownIndex` 增量维护冷却记录并通过 `GameplayCooldownRequest`/`CooldownCommand` 提供确定性 Reset/SetRemaining/AdjustRemaining（含分类批量修改），`retime_effect_expiry` 原地重排受保护 Effect 调度并发布 `CooldownChanged`，普通 `Dispel`/`Clear` 仍跳过受保护冷却。配置校验补充未知引用、非有限值、重复冷却键、Instant 不兼容周期/Recover 触发、不可撤销共享绑定与非法目标策略组合。
 - **稀疏调度与性能（v2.5.8）**：新增 `GameplayActivityIndex`（活跃/待处理/已花费 Actor 集合与按 `(due_tick, actor, action)` 排序的周期截止队列）和 `GameplayCooldownIndex`，消除每 Tick 全量扫描拥有 `GameplayAbilityState` 的空闲 Actor、全量周期 Job 遍历、全量冷却 Effect 遍历与全量绑定扫描；即时/已结束绑定不保留，长周期绑定随效果生命周期释放；修复 Effect 与 Gameplay scratch 资源每 Tick `remove_resource`/`insert_resource` 造成的持续内存增长，改为资源内缓冲复用。`examples/gameplay_perf.rs` 提供 10,000 实体规模可调专项基准（P50/P95/P99/max、每 Tick 分配调用/字节、活跃/待处理/失效截止、100,000 Tick 内存稳定性），`PERFORMANCE.md` 记录同机测量方法与当前结果。
 - **稳定性验收（v2.5.9）**：`tests/ability_gameplay.rs` 新增随机操作不变量测试（技能启动/取消、资源变化、冷却修改、标签变化、效果施加、实体销毁重建）与串行/并行随机差分测试；`examples/gameplay_showcase.rs` 提供火球术、冲刺、持续治疗、格挡、蓄力攻击五个可运行示例。
+- **性能正确性与热路径（v2.5.10）**：修正 `gameplay_perf` 的计时/预热/过期断言与双 Tick 口径，新增 game 与 harness 分配拆分、`ops/tick` 与 `game_alloc/op`、错峰/到期后冷却场景及 100,000 Tick 四段切片；`sync_actions` 生命周期后缀扫描改为每批 O(1) 预索引，冷却规则/Effect 索引在构建期预编译，请求/对账/回执/事件等缓冲复用 scratch 且不再克隆 `ActorEffects`；活动/冷却/绑定/截止索引改为保留容量 HashMap + 有序 `SmallVec`/索引最小堆与池化桶，关键存储内联 `SmallVec`，并移除稳定排序临时分配。同机配对 A/B 与 100–20,000 Actor 规模结果、剩余 `plusthree` 转换分配说明见 [PERFORMANCE.md](<PERFORMANCE.md>)。
 - **JSON 与示例**：独立验收数据位于 [assets/gameplay/](<assets/gameplay/>)（`manifest.json`、`states.json`、`archetypes/`、`attributes.json`、`tags.json`、`effects.json`、`gameplay.json`），演示属性条件、共享/类别冷却、周期消耗与效果、目标策略和受保护效果清理；JSON 目标配置新增 `kind`（`entity`/`self_target`/`entities`/`position`/`direction`）、`min_targets`、`max_targets`、`invalidation`（`cancel`/`skip_invalid`/`allow_empty`/`keep_position`）、`required_tags`、`blocked_tags`，效果触发新增 `interrupt`。运行 `cargo run --locked --example gameplay_abilities --features ability-gameplay` 查看原 JSON 流程，`cargo run --locked --example gameplay_showcase --features ability-gameplay` 运行五种技能示例。专项测试见 [tests/ability_gameplay.rs](<tests/ability_gameplay.rs>)，覆盖构建校验、JSON/Builder 等价、旧技能兼容、确定性串/并行与随机差分、消耗预留提交回滚、周期顺序、多冷却与保护、冷却查询与修改、权威激活与重复订单、多目标与失效策略、效果所有权与绑定生命周期、打断触发、清理与控制请求，以及随机不变量回归。
-- **版本演进**：v2.5.0 插件、注册表/构建与按 `ActionInstanceId` 绑定的运行时及旧技能兼容；v2.5.1 统一释放校验、结构化失败原因、新释放与控制请求区分；v2.5.2 多资源消耗、四类时机、预留/提交复验/回滚与周期顺序；v2.5.3 四类冷却、多冷却并存、三类冷却开始时机、打断保留已开始冷却与受保护冷却效果；v2.5.3 修正版 P0-2 执行提交一致性、多资源原子批量消耗、冷却回执确认与内部错误恢复、P0-3 权威激活与 P1-1 重复订单整组拒绝；v2.5.4 效果所有权与绑定生命周期；v2.5.5 完整目标系统与目标失效策略；v2.5.6 统一生命周期事务与结束原因；v2.5.7 查询、冷却修改与五技能示例；v2.5.8 稀疏调度与内存/分配性能专项；v2.5.9 随机模型、串并行差分与最终回归。
+- **版本演进**：v2.5.0 插件、注册表/构建与按 `ActionInstanceId` 绑定的运行时及旧技能兼容；v2.5.1 统一释放校验、结构化失败原因、新释放与控制请求区分；v2.5.2 多资源消耗、四类时机、预留/提交复验/回滚与周期顺序；v2.5.3 四类冷却、多冷却并存、三类冷却开始时机、打断保留已开始冷却与受保护冷却效果；v2.5.3 修正版 P0-2 执行提交一致性、多资源原子批量消耗、冷却回执确认与内部错误恢复、P0-3 权威激活与 P1-1 重复订单整组拒绝；v2.5.4 效果所有权与绑定生命周期；v2.5.5 完整目标系统与目标失效策略；v2.5.6 统一生命周期事务与结束原因；v2.5.7 查询、冷却修改与五技能示例；v2.5.8 稀疏调度与内存/分配性能专项；v2.5.9 随机模型、串并行差分与最终回归；v2.5.10 性能测量口径修正、生命周期/冷却/索引热路径去分配与规模/分段验证。
 
 
 ## 扩展 JSON

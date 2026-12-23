@@ -83,6 +83,10 @@ struct GameplayAbilityRegistryInner {
     targeting: Vec<Option<AbilityTargeting>>,
     rules: Vec<CooldownRule>,
     rules_by_ability: Vec<Vec<usize>>,
+    /// Direct effect-id to cooldown-rule lookup, compiled once after the
+    /// protected cooldown effects are registered.
+    rule_by_effect: Vec<Option<usize>>,
+    effect_by_rule: Vec<Option<EffectId>>,
 }
 
 /// Shared, immutable registry of gameplay ability definitions.
@@ -147,6 +151,15 @@ impl GameplayAbilityRegistry {
     pub fn all_cooldown_rules(&self) -> &[CooldownRule] {
         &self.inner.rules
     }
+
+    pub(crate) fn cooldown_rule_for_effect(&self, effect: EffectId) -> Option<&CooldownRule> {
+        let index = (*self.inner.rule_by_effect.get(effect.index())?)?;
+        self.cooldown_rule(index)
+    }
+
+    pub(crate) fn cooldown_effect(&self, rule_index: usize) -> Option<EffectId> {
+        self.inner.effect_by_rule.get(rule_index).copied().flatten()
+    }
 }
 
 /// Prepared registry plus the protected effects that must be appended to the
@@ -159,6 +172,19 @@ pub(crate) struct PreparedGameplayRegistry {
 impl PreparedGameplayRegistry {
     pub(crate) fn cooldown_effects(&self) -> &[EffectDefinitionBuilder] {
         &self.cooldown_effects
+    }
+
+    pub(crate) fn bind_effect_ids(&mut self, effects: &EffectRegistry) {
+        let inner = std::sync::Arc::get_mut(&mut self.registry.inner)
+            .expect("prepared gameplay registry is uniquely owned");
+        inner.rule_by_effect = vec![None; effects.len()];
+        inner.effect_by_rule = vec![None; inner.rules.len()];
+        for (index, rule) in inner.rules.iter().enumerate() {
+            if let Some(effect) = effects.id(&rule.effect_name) {
+                inner.rule_by_effect[effect.index()] = Some(index);
+                inner.effect_by_rule[index] = Some(effect);
+            }
+        }
     }
 
     pub(crate) fn finish(self) -> GameplayAbilityRegistry {
@@ -583,6 +609,8 @@ pub(crate) fn prepare_gameplay_registry(
                 targeting: compiled_targeting,
                 rules,
                 rules_by_ability,
+                rule_by_effect: Vec::new(),
+                effect_by_rule: Vec::new(),
             }),
         },
         cooldown_effects,

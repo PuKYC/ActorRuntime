@@ -14,7 +14,7 @@ use super::{ActorEffects, ActorInstance};
 /// or keep manual IDs disjoint across producers. A producer must use a unique
 /// `sequence` per target and message kind within the next dispatch batch;
 /// duplicate `(producer, sequence)` keys reject every message in that group.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ActorOrder {
     pub producer: u32,
     pub sequence: u64,

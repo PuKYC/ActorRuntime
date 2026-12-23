@@ -2,6 +2,7 @@
 
 use bevy::prelude::Component;
 use fixedbitset::FixedBitSet;
+use smallvec::SmallVec;
 
 use crate::SourceToken;
 
@@ -38,7 +39,7 @@ pub struct AttributeChange {
 pub struct AttributeSet {
     registry: AttributeRegistry,
     values: Vec<AttributeValue>,
-    modifiers: Vec<AttributeModifier>,
+    modifiers: SmallVec<[AttributeModifier; 2]>,
     dirty: FixedBitSet,
     /// Reusable snapshot used while settling dirty bits so `self.dirty` can
     /// receive resource dependents without cloning per settlement.
@@ -65,7 +66,7 @@ impl AttributeSet {
         let mut set = Self {
             registry: registry.clone(),
             values,
-            modifiers: Vec::new(),
+            modifiers: SmallVec::new(),
             dirty: FixedBitSet::with_capacity(len),
             dirty_scratch: FixedBitSet::with_capacity(len),
         };
@@ -251,7 +252,7 @@ impl AttributeSet {
         if costs.is_empty() {
             return Ok(());
         }
-        let mut totals: Vec<(AttributeId, f32)> = Vec::with_capacity(costs.len());
+        let mut totals: SmallVec<[(AttributeId, f32); 4]> = SmallVec::new();
         for &(attribute, amount) in costs {
             let definition = *self.definition(attribute)?;
             if definition.kind != AttributeKind::Resource {
@@ -273,7 +274,7 @@ impl AttributeSet {
             }
         }
 
-        let mut writes: Vec<(AttributeId, f32)> = Vec::with_capacity(totals.len());
+        let mut writes: SmallVec<[(AttributeId, f32); 4]> = SmallVec::new();
         for &(attribute, amount) in &totals {
             let definition = *self.definition(attribute)?;
             let dynamic_max = definition
@@ -321,7 +322,7 @@ impl AttributeSet {
         } else {
             self.modifiers.push(modifier);
         }
-        self.modifiers.sort_by_key(modifier_order);
+        self.modifiers.sort_unstable_by_key(modifier_order);
         self.mark_dirty(modifier.attribute);
         Ok(())
     }

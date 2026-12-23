@@ -85,7 +85,7 @@ pub(crate) fn apply_effects(world: &mut World) {
         let mut scratch = std::mem::take(&mut *world.resource_mut::<EffectScratch>());
         let mut requests = std::mem::take(&mut scratch.requests);
         let sort_mark = metrics::mark();
-        requests.sort_by_key(|request| (request.target, request.order));
+        requests.sort_unstable_by_key(|request| (request.target, request.order));
         metrics::finish(world, sort_mark, |stats| &mut stats.request_sort_ns);
         let permission_mark = metrics::mark();
         flush_deferred_permissions(world);

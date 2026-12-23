@@ -1,6 +1,8 @@
 //! Runtime state, request/event messages, and structured failure reasons.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+
+use smallvec::SmallVec;
 
 use bevy::prelude::{Component, Entity, Message};
 
@@ -10,6 +12,15 @@ use crate::{
 };
 
 use super::targeting::{AbilityTargets, ResolvedTargets};
+
+#[derive(Clone, Debug)]
+pub(crate) struct IncomingRequest {
+    pub actor: Entity,
+    pub ability: AbilityId,
+    pub order: ActorOrder,
+    pub targets: AbilityTargets,
+    pub expires_tick: Option<u64>,
+}
 
 /// Public request for one gameplay ability cast or control action.
 ///
@@ -225,18 +236,18 @@ pub struct ActiveAbilityRuntime {
     pub phase: AbilityPhase,
     pub started_tick: u64,
     pub executed_tick: Option<u64>,
-    pub costs: Box<[ReservedCost]>,
+    pub costs: SmallVec<[ReservedCost; 4]>,
     pub periodic_next_tick: Option<u64>,
     /// Currently tracked lifecycle-bound effects. Entries are removed as soon
     /// as their effect instance is consumed, rejected, or no longer live.
-    pub bound_effects: Vec<BoundEffectRuntime>,
+    pub bound_effects: SmallVec<[BoundEffectRuntime; 2]>,
     /// Parallel stable binding IDs for `bound_effects`.
-    pub(crate) bound_ids: Vec<u64>,
+    pub(crate) bound_ids: SmallVec<[u64; 2]>,
     /// Cooldown rules whose requests have already been created for this cast.
-    pub(crate) started_cooldown_rules: Vec<usize>,
+    pub(crate) started_cooldown_rules: SmallVec<[usize; 2]>,
     /// Confirmed cooldown effect instances owned by this cast. Used to exclude
     /// the cast's own cooldowns when revalidating at execution time.
-    pub(crate) cooldown_instances: Vec<EffectInstanceId>,
+    pub(crate) cooldown_instances: SmallVec<[EffectInstanceId; 2]>,
 }
 
 impl ActiveAbilityRuntime {
@@ -277,7 +288,7 @@ pub(crate) struct PendingActivation {
     pub ability: AbilityId,
     pub targets: ResolvedTargets,
     pub order: ActorOrder,
-    pub costs: Vec<ReservedCost>,
+    pub costs: SmallVec<[ReservedCost; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -297,7 +308,7 @@ pub struct GameplayAbilityState {
     pub(crate) active: Vec<ActiveAbilityRuntime>,
     pub(crate) pending_stops: Vec<PendingStop>,
     /// Resource spent during the current tick before attribute settlement.
-    pub(crate) spent_this_tick: Vec<(AttributeId, f32)>,
+    pub(crate) spent_this_tick: SmallVec<[(AttributeId, f32); 2]>,
     /// Monotonic ID source for lifecycle effect bindings owned by this actor.
     pub(crate) next_binding_id: u64,
 }
@@ -453,8 +464,9 @@ fn binding_key(actor: Entity, action: ActionInstanceId, binding_id: u64) -> Bind
 /// release bindings in logarithmic time without scanning every active cast.
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct GameplayBindingIndex {
-    pub bindings: BTreeMap<BindingKey, TrackedBinding>,
-    by_instance: BTreeMap<(u64, EffectInstanceId), BindingKey>,
+    pub bindings: HashMap<BindingKey, TrackedBinding>,
+    by_instance: HashMap<(u64, EffectInstanceId), BindingKey>,
+    by_actor: HashMap<u64, SmallVec<[(u64, u64); 2]>>,
 }
 
 impl GameplayBindingIndex {
@@ -465,6 +477,11 @@ impl GameplayBindingIndex {
         {
             self.by_instance
                 .remove(&(previous.target.to_bits(), instance));
+        }
+        let actor_keys = self.by_actor.entry(binding.actor.to_bits()).or_default();
+        let entry = (binding.action.0, binding.binding_id);
+        if !actor_keys.contains(&entry) {
+            actor_keys.push(entry);
         }
     }
 
@@ -489,24 +506,23 @@ impl GameplayBindingIndex {
         }
     }
 
-    pub(crate) fn remove_actor(&mut self, actor: Entity) -> Vec<TrackedBinding> {
+    pub(crate) fn remove_actor(&mut self, actor: Entity) -> SmallVec<[TrackedBinding; 4]> {
         let actor_bits = actor.to_bits();
-        let mut removed = Vec::new();
-        let mut keys = Vec::new();
-        for (key, binding) in &self.bindings {
-            if key.0 == actor_bits {
-                keys.push(*key);
-                removed.push(*binding);
+        let Some(actor_keys) = self.by_actor.remove(&actor_bits) else {
+            return SmallVec::new();
+        };
+        let mut removed: SmallVec<[TrackedBinding; 4]> = SmallVec::with_capacity(actor_keys.len());
+        for (action_id, binding_id) in actor_keys {
+            let key = (actor_bits, action_id, binding_id);
+            if let Some(binding) = self.bindings.remove(&key) {
+                if let Some(instance) = binding.instance {
+                    self.by_instance
+                        .remove(&(binding.target.to_bits(), instance));
+                }
+                removed.push(binding);
             }
         }
-        for key in keys {
-            if let Some(binding) = self.bindings.remove(&key)
-                && let Some(instance) = binding.instance
-            {
-                self.by_instance
-                    .remove(&(binding.target.to_bits(), instance));
-            }
-        }
+        removed.sort_unstable_by_key(|binding| (binding.action.0, binding.binding_id));
         removed
     }
 
@@ -514,25 +530,46 @@ impl GameplayBindingIndex {
         &mut self,
         actor: Entity,
         action: ActionInstanceId,
-    ) -> Vec<TrackedBinding> {
+    ) -> SmallVec<[TrackedBinding; 4]> {
         let actor_bits = actor.to_bits();
-        let mut removed = Vec::new();
-        let mut keys = Vec::new();
-        for (key, binding) in &self.bindings {
-            if key.0 == actor_bits && key.1 == action.0 {
-                keys.push(*key);
-                removed.push(*binding);
+        let Some(mut actor_keys) = self.by_actor.remove(&actor_bits) else {
+            return SmallVec::new();
+        };
+        let mut removed: SmallVec<[TrackedBinding; 4]> = SmallVec::new();
+        let mut index = 0;
+        while index < actor_keys.len() {
+            if actor_keys[index].0 == action.0 {
+                let key = actor_keys.swap_remove(index);
+                let binding_key = (actor_bits, key.0, key.1);
+                if let Some(binding) = self.bindings.remove(&binding_key) {
+                    if let Some(instance) = binding.instance {
+                        self.by_instance
+                            .remove(&(binding.target.to_bits(), instance));
+                    }
+                    removed.push(binding);
+                }
+            } else {
+                index += 1;
             }
         }
-        for key in keys {
-            if let Some(binding) = self.bindings.remove(&key)
-                && let Some(instance) = binding.instance
-            {
-                self.by_instance
-                    .remove(&(binding.target.to_bits(), instance));
-            }
+        if !actor_keys.is_empty() {
+            self.by_actor.insert(actor_bits, actor_keys);
         }
+        removed.sort_unstable_by_key(|binding| binding.binding_id);
         removed
+    }
+
+    fn remove_actor_key(&mut self, actor_bits: u64, key: (u64, u64)) {
+        let mut remove_actor = false;
+        if let Some(actor_keys) = self.by_actor.get_mut(&actor_bits) {
+            if let Some(position) = actor_keys.iter().position(|entry| *entry == key) {
+                actor_keys.swap_remove(position);
+            }
+            remove_actor = actor_keys.is_empty();
+        }
+        if remove_actor {
+            self.by_actor.remove(&actor_bits);
+        }
     }
 
     pub(crate) fn remove_binding(
@@ -543,6 +580,7 @@ impl GameplayBindingIndex {
     ) -> Option<TrackedBinding> {
         let key = binding_key(actor, action, binding_id);
         let binding = self.bindings.remove(&key)?;
+        self.remove_actor_key(actor.to_bits(), (action.0, binding_id));
         if let Some(instance) = binding.instance {
             self.by_instance
                 .remove(&(binding.target.to_bits(), instance));
@@ -558,16 +596,44 @@ impl GameplayBindingIndex {
         instance: EffectInstanceId,
     ) -> Option<TrackedBinding> {
         let key = self.by_instance.remove(&(target.to_bits(), instance))?;
-        self.bindings.remove(&key)
+        let binding = self.bindings.remove(&key)?;
+        self.remove_actor_key(key.0, (key.1, key.2));
+        Some(binding)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PeriodicJob {
+    pub due_tick: u64,
     pub actor: Entity,
     pub action: ActionInstanceId,
     pub ability: AbilityId,
     pub interval: u64,
+}
+
+impl Ord for PeriodicJob {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.due_tick,
+            self.actor,
+            self.action.0,
+            self.ability,
+            self.interval,
+        )
+            .cmp(&(
+                other.due_tick,
+                other.actor,
+                other.action.0,
+                other.ability,
+                other.interval,
+            ))
+    }
+}
+
+impl PartialOrd for PeriodicJob {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Sparse activity bookkeeping for actors that currently have gameplay work.
@@ -575,11 +641,16 @@ pub(crate) struct PeriodicJob {
 /// sets.
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct GameplayActivityIndex {
-    pub active: BTreeMap<u64, Entity>,
-    pub pending: BTreeMap<u64, Entity>,
-    pub spent: BTreeMap<u64, Entity>,
-    pub periodic: BTreeMap<(u64, u64, u64), PeriodicJob>,
-    pub periodic_by_action: BTreeMap<(u64, u64), u64>,
+    pub active: HashMap<u64, Entity>,
+    pub pending: HashMap<u64, Entity>,
+    /// Actors with costs committed this tick. Reused across ticks so clearing
+    /// does not release capacity.
+    pub spent: Vec<Entity>,
+    /// Due periodic jobs as a reusable indexed min-heap. The position map lets
+    /// rescheduling, cancellation, and actor cleanup update entries in place
+    /// without allocating BTree nodes every tick.
+    periodic: Vec<PeriodicJob>,
+    periodic_pos: HashMap<(u64, u64), usize>,
 }
 
 impl GameplayActivityIndex {
@@ -598,7 +669,7 @@ impl GameplayActivityIndex {
     }
 
     pub(crate) fn mark_spent(&mut self, actor: Entity) {
-        self.spent.insert(actor.to_bits(), actor);
+        self.spent.push(actor);
     }
 
     pub(crate) fn schedule_periodic(
@@ -609,63 +680,150 @@ impl GameplayActivityIndex {
         due_tick: u64,
         interval: u64,
     ) {
-        self.remove_periodic_action(actor, action);
-        let key = (due_tick, actor.to_bits(), action.0);
-        self.periodic.insert(
-            key,
-            PeriodicJob {
-                actor,
-                action,
-                ability,
-                interval,
-            },
-        );
-        self.periodic_by_action
-            .insert((actor.to_bits(), action.0), due_tick);
+        let job = PeriodicJob {
+            due_tick,
+            actor,
+            action,
+            ability,
+            interval,
+        };
+        let action_key = (actor.to_bits(), action.0);
+        if let Some(&index) = self.periodic_pos.get(&action_key) {
+            self.periodic[index] = job;
+            self.sift(index);
+            return;
+        }
+        let index = self.periodic.len();
+        self.periodic.push(job);
+        self.periodic_pos.insert(action_key, index);
+        self.sift_up(index);
     }
 
     pub(crate) fn remove_periodic_action(&mut self, actor: Entity, action: ActionInstanceId) {
         let action_key = (actor.to_bits(), action.0);
-        if let Some(due) = self.periodic_by_action.remove(&action_key) {
-            self.periodic.remove(&(due, actor.to_bits(), action.0));
+        if let Some(index) = self.periodic_pos.remove(&action_key) {
+            self.remove_periodic_at(index);
         }
     }
 
-    pub(crate) fn pop_next_due(&mut self, now: u64) -> Option<((u64, u64, u64), PeriodicJob)> {
-        let key = *self.periodic.keys().next()?;
-        if key.0 > now {
+    pub(crate) fn pop_next_due(&mut self, now: u64) -> Option<PeriodicJob> {
+        let job = *self.periodic.first()?;
+        if job.due_tick > now {
             return None;
         }
-        let job = self.periodic.remove(&key)?;
-        self.periodic_by_action.remove(&(key.1, key.2));
-        Some((key, job))
+        self.periodic_pos
+            .remove(&(job.actor.to_bits(), job.action.0));
+        Some(self.remove_periodic_at(0))
     }
 
     pub(crate) fn remove_actor_aux(&mut self, actor: Entity) {
         let bits = actor.to_bits();
         self.active.remove(&bits);
         self.pending.remove(&bits);
-        self.spent.remove(&bits);
-        let actions: Vec<_> = self
-            .periodic_by_action
-            .keys()
-            .filter(|(actor_bits, _)| *actor_bits == bits)
-            .copied()
-            .collect();
-        for action_key in actions {
-            if let Some(due) = self.periodic_by_action.remove(&action_key) {
-                self.periodic.remove(&(due, action_key.0, action_key.1));
+        self.spent.retain(|&entity| entity != actor);
+        loop {
+            let action_key = self
+                .periodic_pos
+                .keys()
+                .find(|(actor_bits, _)| *actor_bits == bits)
+                .copied();
+            let Some(action_key) = action_key else {
+                break;
+            };
+            self.periodic_pos.remove(&action_key);
+            if let Some(index) = self
+                .periodic
+                .iter()
+                .position(|job| job.actor.to_bits() == action_key.0 && job.action.0 == action_key.1)
+            {
+                self.remove_periodic_at(index);
             }
         }
+    }
+
+    fn remove_periodic_at(&mut self, index: usize) -> PeriodicJob {
+        let last = self.periodic.len() - 1;
+        let removed = self.periodic.swap_remove(index);
+        if index != last {
+            let moved = self.periodic[index];
+            self.periodic_pos
+                .insert((moved.actor.to_bits(), moved.action.0), index);
+            self.sift(index);
+        }
+        removed
+    }
+
+    fn sift(&mut self, index: usize) {
+        if index > 0 {
+            let parent = (index - 1) / 2;
+            if self.periodic[index] < self.periodic[parent] {
+                self.sift_up(index);
+                return;
+            }
+        }
+        self.sift_down(index);
+    }
+
+    fn sift_up(&mut self, mut index: usize) {
+        while index > 0 {
+            let parent = (index - 1) / 2;
+            if self.periodic[parent] <= self.periodic[index] {
+                break;
+            }
+            self.swap_periodic(parent, index);
+            index = parent;
+        }
+    }
+
+    fn sift_down(&mut self, mut index: usize) {
+        let len = self.periodic.len();
+        loop {
+            let left = index * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len && self.periodic[right] < self.periodic[left] {
+                right
+            } else {
+                left
+            };
+            if self.periodic[index] <= self.periodic[smallest] {
+                break;
+            }
+            self.swap_periodic(index, smallest);
+            index = smallest;
+        }
+    }
+
+    fn swap_periodic(&mut self, left: usize, right: usize) {
+        self.periodic.swap(left, right);
+        let left_job = self.periodic[left];
+        let right_job = self.periodic[right];
+        self.periodic_pos
+            .insert((left_job.actor.to_bits(), left_job.action.0), left);
+        self.periodic_pos
+            .insert((right_job.actor.to_bits(), right_job.action.0), right);
     }
 }
 
 /// Internal runtime structures used by the plugin's exclusive systems.
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct GameplayAbilityScratch {
-    pub requests: Vec<GameplayAbilityRequest>,
-    pub pending_bindings: BTreeMap<(u64, ActorOrder), PendingEffectBinding>,
-    pub pending_cooldowns: BTreeMap<(u64, ActorOrder), PendingCooldown>,
+    pub requests: Vec<IncomingRequest>,
+    pub cooldown_requests: Vec<super::GameplayCooldownRequest>,
+    pub lifecycle_stops: HashMap<(u64, u64), usize>,
+    pub lifecycle_last_starts: HashMap<u64, usize>,
+    pub reconcile_actors: Vec<Entity>,
+    pub reconcile_actions: Vec<(ActionInstanceId, AbilityId)>,
+    pub spent_actors: Vec<Entity>,
+    pub pending_actors: Vec<Entity>,
+    pub receipts: Vec<EffectReceipt>,
+    pub effect_events: Vec<crate::EffectEvent>,
+    pub removals: Vec<(Entity, EffectInstanceId)>,
+    pub recoveries: Vec<(Entity, ActionInstanceId)>,
+    pub pending_bindings: HashMap<(u64, ActorOrder), PendingEffectBinding>,
+    pub pending_cooldowns: HashMap<(u64, ActorOrder), PendingCooldown>,
     pub receipt_cursor: bevy::ecs::message::MessageCursor<EffectReceipt>,
     pub request_cursor: bevy::ecs::message::MessageCursor<GameplayAbilityRequest>,
     pub target_request_cursor: bevy::ecs::message::MessageCursor<GameplayAbilityTargetRequest>,

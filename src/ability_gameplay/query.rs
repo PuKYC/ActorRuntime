@@ -134,7 +134,7 @@ impl<'w> GameplayAbilityQuery<'w> {
             executed_tick: active.executed_tick,
             charged_ticks: charged,
             periodic_next_tick: active.periodic_next_tick,
-            bound_effects: active.bound_effects.clone(),
+            bound_effects: active.bound_effects.to_vec(),
             costs: active.costs.to_vec(),
         })
     }

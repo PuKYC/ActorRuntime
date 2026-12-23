@@ -1,5 +1,7 @@
 //! On-demand ECS component holding a target's active effect instances.
 
+use smallvec::SmallVec;
+
 use bevy::{
     ecs::{lifecycle::HookContext, world::DeferredWorld},
     prelude::*,
@@ -18,7 +20,7 @@ fn active_effects_discarded(mut world: DeferredWorld, context: HookContext) {
 #[derive(Component, Default, Debug)]
 #[component(on_add = active_effects_added, on_discard = active_effects_discarded)]
 pub struct ActiveEffects {
-    instances: Vec<ActiveEffect>,
+    instances: SmallVec<[ActiveEffect; 2]>,
 }
 
 impl ActiveEffects {
@@ -27,9 +29,9 @@ impl ActiveEffects {
     }
 
     pub fn from_instance(instance: ActiveEffect) -> Self {
-        Self {
-            instances: vec![instance],
-        }
+        let mut instances = SmallVec::new();
+        instances.push(instance);
+        Self { instances }
     }
 
     pub fn instances(&self) -> &[ActiveEffect] {
@@ -67,7 +69,7 @@ impl ActiveEffects {
         self.instances.push(instance);
     }
 
-    pub(crate) fn take_instances(&mut self) -> Vec<ActiveEffect> {
+    pub(crate) fn take_instances(&mut self) -> SmallVec<[ActiveEffect; 2]> {
         std::mem::take(&mut self.instances)
     }
 

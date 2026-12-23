@@ -1,10 +1,12 @@
 //! Host timer queue for deadlines expressed in fixed logical ticks.
 
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use bevy::prelude::Entity;
 use plusthree::TimerKey;
+use smallvec::SmallVec;
 
 /// A due timer that still needs to be consumed immediately before firing.
 #[derive(Clone, Debug)]
@@ -15,7 +17,7 @@ pub(crate) struct DueTimer {
     generation: u64,
 }
 
-type LiveTimers = HashMap<Entity, HashMap<TimerKey, u64>>;
+type LiveTimers = HashMap<Entity, SmallVec<[(TimerKey, u64); 2]>>;
 
 /// Timers are bucketed by deadline. A burst that shares one deadline costs a
 /// single heap operation instead of one per timer, while insertion order inside
@@ -26,6 +28,7 @@ pub(crate) struct TimerQueue {
     /// Distinct deadlines that still hold entries, earliest first.
     deadlines: BinaryHeap<Reverse<u64>>,
     buckets: HashMap<u64, Vec<DueTimer>>,
+    bucket_pool: Vec<Vec<DueTimer>>,
     /// Extracted timers waiting to be handed out, in canonical order.
     staged: VecDeque<DueTimer>,
     live: LiveTimers,
@@ -40,6 +43,7 @@ impl TimerQueue {
         let Self {
             deadlines,
             buckets,
+            bucket_pool,
             live,
             live_count,
             queued,
@@ -52,13 +56,24 @@ impl TimerQueue {
         *last_generation = generation;
 
         let keys = live.entry(entity).or_default();
-        if keys.insert(key.clone(), generation).is_none() {
+        if let Some((_, existing_generation)) = keys
+            .iter_mut()
+            .find(|(existing_key, _)| *existing_key == key)
+        {
+            *existing_generation = generation;
+        } else {
+            keys.push((key.clone(), generation));
             *live_count += 1;
         }
-        let entries = buckets.entry(due_tick).or_insert_with(|| {
-            deadlines.push(Reverse(due_tick));
-            Vec::new()
-        });
+        let entries = match buckets.entry(due_tick) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                deadlines.push(Reverse(due_tick));
+                let mut entries = bucket_pool.pop().unwrap_or_default();
+                entries.clear();
+                entry.insert(entries)
+            }
+        };
         entries.push(DueTimer {
             entity,
             key,
@@ -121,6 +136,7 @@ impl TimerQueue {
         let Self {
             deadlines,
             buckets,
+            bucket_pool,
             staged,
             ..
         } = self;
@@ -129,11 +145,14 @@ impl TimerQueue {
                 break;
             }
             deadlines.pop();
-            let Some(entries) = buckets.remove(&due_tick) else {
+            let Some(mut entries) = buckets.remove(&due_tick) else {
                 continue;
             };
             // Entries stay counted while they wait in the staging line.
-            staged.extend(entries);
+            staged.extend(entries.drain(..));
+            if entries.capacity() > 0 && bucket_pool.len() < 8 {
+                bucket_pool.push(entries);
+            }
         }
     }
 
@@ -156,19 +175,20 @@ impl TimerQueue {
 
     /// Counts live timers, including extracted timers not yet consumed.
     pub(crate) fn pending(&self, entity: Entity) -> usize {
-        self.live.get(&entity).map_or(0, HashMap::len)
+        self.live.get(&entity).map_or(0, |keys| keys.len())
     }
 
     fn remove_live(&mut self, entity: Entity, key: &TimerKey, generation: Option<u64>) -> bool {
         let Some(keys) = self.live.get_mut(&entity) else {
             return false;
         };
-        if generation.is_some_and(|generation| keys.get(key) != Some(&generation)) {
+        let Some(position) = keys.iter().position(|(existing, _)| existing == key) else {
+            return false;
+        };
+        if generation.is_some_and(|generation| keys[position].1 != generation) {
             return false;
         }
-        if keys.remove(key).is_none() {
-            return false;
-        }
+        keys.swap_remove(position);
         if keys.is_empty() {
             self.live.remove(&entity);
         }
@@ -178,9 +198,10 @@ impl TimerQueue {
     }
 
     fn is_live(live: &LiveTimers, timer: &DueTimer) -> bool {
-        live.get(&timer.entity)
-            .and_then(|keys| keys.get(&timer.key))
-            == Some(&timer.generation)
+        live.get(&timer.entity).is_some_and(|keys| {
+            keys.iter()
+                .any(|(key, generation)| *key == timer.key && *generation == timer.generation)
+        })
     }
 
     fn compact_if_needed(&mut self) {

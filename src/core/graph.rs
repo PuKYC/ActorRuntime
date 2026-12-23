@@ -1043,7 +1043,7 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
     }
     #[cfg(feature = "ability-gameplay")]
     let gameplay = {
-        let prepared = crate::ability_gameplay::prepare_gameplay_registry(
+        let mut prepared = crate::ability_gameplay::prepare_gameplay_registry(
             std::mem::take(&mut def.gameplay_abilities),
             &ability_names,
             abilities.len(),
@@ -1066,6 +1066,7 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         .map_err(|error| {
             BuildError::new(BuildSection::Effect, "cooldown effect", error.to_string())
         })?;
+        prepared.bind_effect_ids(&def.effects);
         prepared.finish()
     };
     #[cfg(feature = "effects")]

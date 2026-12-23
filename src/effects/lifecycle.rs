@@ -1,6 +1,8 @@
 //! Lifecycle cleanup for death, despawn, missing definitions, and lost instigators.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+
+use smallvec::SmallVec;
 
 use bevy::{
     ecs::{lifecycle::HookContext, world::DeferredWorld},
@@ -25,9 +27,24 @@ use crate::{
 
 /// Reverse index from an instigator entity to the removable effect instances
 /// it owns. Each instigator bucket is ordered, so cleanup is deterministic.
+type InstigatorEntries = SmallVec<[(Entity, EffectInstanceId); 2]>;
+
+fn insert_instigator_entry(entries: &mut InstigatorEntries, key: (Entity, EffectInstanceId)) {
+    let position = entries.partition_point(|existing| *existing < key);
+    if entries.get(position) != Some(&key) {
+        entries.insert(position, key);
+    }
+}
+
+fn remove_instigator_entry(entries: &mut InstigatorEntries, key: (Entity, EffectInstanceId)) {
+    if let Ok(position) = entries.binary_search(&key) {
+        entries.remove(position);
+    }
+}
+
 #[derive(Resource, Default, Debug)]
 pub(crate) struct InstigatorIndex {
-    by_instigator: HashMap<Entity, BTreeSet<(Entity, EffectInstanceId)>>,
+    by_instigator: HashMap<Entity, InstigatorEntries>,
     instigator_of: HashMap<(Entity, EffectInstanceId), Entity>,
 }
 
@@ -38,23 +55,17 @@ impl InstigatorIndex {
             if previous != instigator {
                 let mut empty = false;
                 if let Some(entries) = self.by_instigator.get_mut(&previous) {
-                    entries.remove(&key);
+                    remove_instigator_entry(entries, key);
                     empty = entries.is_empty();
                 }
                 if empty {
                     self.by_instigator.remove(&previous);
                 }
-                self.by_instigator
-                    .entry(instigator)
-                    .or_default()
-                    .insert(key);
+                insert_instigator_entry(self.by_instigator.entry(instigator).or_default(), key);
             }
             return false;
         }
-        self.by_instigator
-            .entry(instigator)
-            .or_default()
-            .insert(key);
+        insert_instigator_entry(self.by_instigator.entry(instigator).or_default(), key);
         true
     }
 
@@ -63,7 +74,7 @@ impl InstigatorIndex {
         if let Some(instigator) = self.instigator_of.remove(&key) {
             let mut empty = false;
             if let Some(entries) = self.by_instigator.get_mut(&instigator) {
-                entries.remove(&key);
+                remove_instigator_entry(entries, key);
                 empty = entries.is_empty();
             }
             if empty {
@@ -117,7 +128,7 @@ fn effect_instigator_discarded(mut world: DeferredWorld, context: HookContext) {
 
 pub(crate) fn active_effects_added(mut world: DeferredWorld, context: HookContext) {
     let entity = context.entity;
-    let instances: Vec<EffectInstanceId> = world
+    let instances: SmallVec<[EffectInstanceId; 4]> = world
         .get::<ActiveEffects>(entity)
         .map(|active| active.iter().map(|effect| effect.instance).collect())
         .unwrap_or_default();
