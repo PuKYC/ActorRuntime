@@ -2,6 +2,15 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.5.11 — Final Verification & Stabilization (crate `0.1.0`)
+
+- 新增新索引结构的随机参考模型差分测试：`TimerQueue` 覆盖调度/替换/取消/实体取消/按截止与代次批量提取及消费、`EffectSchedule` 覆盖插入/原地重排/实例取消/实体批量移除/压缩/到期提取与清空重建（含相同截止 Tick、相同排序键与反复取消重排）、`GameplayActivityIndex` 周期索引最小堆覆盖更新/移除/到期弹出/Actor 清理与堆不变量；全部按固定随机种子与独立有序参考模型逐步比对。
+- 新增 `randomized_gameplay_is_deterministic_across_hash_map_seeds`，同一随机混合场景重复运行 12 次并比较事件序列、属性/状态与冷却快照，以覆盖不同 `HashMap` 随机种子下的确定性；新增 `long_mixed_gameplay_load_keeps_state_and_indexes_bounded`（24 Actor / 1,500 Tick，混合请求/取消/冷却/标签/效果/despawn 重建并周期检查状态与索引有界）。
+- 新增 `memory_layout_report` 单元测试与 [PERFORMANCE.md](PERFORMANCE.md) 内存布局表，记录 `ActorInstance`、`GameplayAbilityState`、`ActiveAbilityRuntime`、`ActiveEffects`、`AttributeSet`、`EffectSchedule`、`TimerQueue`、Gameplay 索引与临时缓冲的字节大小（含 `SmallVec` 内联容量影响）；复核公开类型兼容性：v2.5.10 的 `ActiveAbilityRuntime::costs`/`bound_effects` 存储类型变更是唯一公开字段类型变化，v2.5.11 未新增破坏性公开接口变化。
+- [examples/gameplay_perf.rs](examples/gameplay_perf.rs) 新增 `long_mixed_10k`（128 Actor / 10,000 Tick 混合负载，复用混合战斗驱动器并输出四段切片）；补充 1,000/10,000 Actor 100–200 采样尾延迟参考数据（P95/P99/Max）与配对基准记录。
+- 重跑原有 Effect、Dispatcher 与 Data 专项基准并与 `412decd` 同机配对（Effect 1,000 Actor / 100 采样正反向共 6 轮、10,000 Actor / 30 采样 3 轮；Dispatcher 与 Data 各多次配对）：静态 Buff/空闲/集中到期无回退，Effect 分配全面下降（刷新 1.03→0.03 calls/Tick、长刷新 1→0、混合战斗请求字节 589→417 kB/Tick，10k 规模同样下降）；非插桩 1k 运行中 `high_frequency_refresh`/`long_refresh` 约 +10%、`mixed_combat` 约 +8%，而 `perf-effects` 分阶段构建下高频刷新与混合战斗更快，差异登记为 `ActiveEffects` 内联容量带来的缓存折中而非回滚；Dispatcher 分发核心持平、`timers` 约 -31%，`perf-alloc` 分配记账与 v2.4.8 一致；Data 属性修改更快、world 估算堆占用 +0.6%，均无功能回退。详细数据与口径见 [PERFORMANCE.md](PERFORMANCE.md)。
+- 将 `plugin.rs` 中的冷却控制命令查找/修改/事件实现拆分到 `cooldown.rs`，保持公开行为与系统调度不变，未引入架构调整。
+
 ## v2.5.10 — Performance Correctness & Hot Path Optimization (crate `0.1.0`)
 
 - 修正 `examples/gameplay_perf.rs` 测量口径：移除计时区间内的 `actor_ids.clone()`，区分 game 与 harness 分配并分别报告；修正 `cooldown_expiry`/`cooldown_wait` 断言并新增 `cooldown_staggered`、`cooldown_after_expiry`；修正 `preparing_cancel` 预热；断言每个采样恰好执行 1 个模拟 Tick；统计 `ops/tick` 与 `game_alloc/op`；`long_channel_100k` 在全部 100,000 Tick 累计分配并按四个时间窗口切片采样延迟/分配。

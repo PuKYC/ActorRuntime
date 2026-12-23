@@ -91,3 +91,87 @@ struct ReadmeDocTests;
 #[cfg(doctest)]
 #[doc = include_str!("../EXTENDING.md")]
 struct ExtendingDocTests;
+
+#[cfg(all(test, feature = "ability-gameplay", feature = "assets-json"))]
+mod memory_layout_report {
+    use std::mem::size_of;
+
+    use crate::{
+        ActiveAbilityRuntime, ActiveEffect, ActiveEffects, ActorInstance, AttributeSet,
+        EffectDeadline, EffectSchedule, GameplayAbilityState, TagSet,
+        ability_gameplay::{
+            GameplayAbilityScratch, GameplayActivityIndex, GameplayBindingIndex,
+            GameplayCooldownIndex, PendingCooldown, PendingEffectBinding, PeriodicJob,
+            TrackedBinding,
+        },
+        core::timers::TimerQueue,
+    };
+
+    #[test]
+    fn report_component_and_runtime_sizes() {
+        let rows: [(&str, usize); 20] = [
+            ("ActorInstance (per entity)", size_of::<ActorInstance>()),
+            (
+                "GameplayAbilityState (empty component)",
+                size_of::<GameplayAbilityState>(),
+            ),
+            (
+                "ActiveAbilityRuntime (single active cast)",
+                size_of::<ActiveAbilityRuntime>(),
+            ),
+            (
+                "ActiveEffects (empty component)",
+                size_of::<ActiveEffects>(),
+            ),
+            ("ActiveEffect", size_of::<ActiveEffect>()),
+            ("AttributeSet (base storage)", size_of::<AttributeSet>()),
+            ("TagSet", size_of::<TagSet>()),
+            (
+                "EffectSchedule (indexed scheduler)",
+                size_of::<EffectSchedule>(),
+            ),
+            ("EffectDeadline", size_of::<EffectDeadline>()),
+            ("TimerQueue (bucket queue)", size_of::<TimerQueue>()),
+            (
+                "GameplayActivityIndex (per-world index)",
+                size_of::<GameplayActivityIndex>(),
+            ),
+            (
+                "GameplayBindingIndex (per-world index)",
+                size_of::<GameplayBindingIndex>(),
+            ),
+            (
+                "GameplayCooldownIndex (per-world index)",
+                size_of::<GameplayCooldownIndex>(),
+            ),
+            (
+                "GameplayAbilityScratch (per-world scratch)",
+                size_of::<GameplayAbilityScratch>(),
+            ),
+            (
+                "TrackedBinding (per tracked effect)",
+                size_of::<TrackedBinding>(),
+            ),
+            ("PendingEffectBinding", size_of::<PendingEffectBinding>()),
+            ("PendingCooldown", size_of::<PendingCooldown>()),
+            ("PeriodicJob (per periodic cast)", size_of::<PeriodicJob>()),
+            (
+                "BoundEffectRuntime (inline entry)",
+                size_of::<crate::BoundEffectRuntime>(),
+            ),
+            (
+                "ReservedCost (inline entry)",
+                size_of::<crate::ReservedCost>(),
+            ),
+        ];
+        for (name, bytes) in rows {
+            eprintln!("MEMORY_LAYOUT {name}: {bytes} bytes");
+        }
+        // Guard against accidental inline-capacity regressions on the hot
+        // per-entity components; limits are generous and architecture-aware.
+        assert!(size_of::<GameplayAbilityState>() <= 256);
+        assert!(size_of::<ActiveAbilityRuntime>() <= 384);
+        assert!(size_of::<ActiveEffects>() <= 256);
+        assert!(size_of::<ActorInstance>() <= 512);
+    }
+}

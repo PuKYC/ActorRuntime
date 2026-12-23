@@ -37,4 +37,11 @@ pub use targeting::{
     AbilityTargets,
 };
 
+#[cfg(all(test, feature = "assets-json"))]
+pub(crate) use cooldown::GameplayCooldownIndex;
 pub(crate) use registry::{PreparedGameplayRegistry, prepare_gameplay_registry};
+#[cfg(all(test, feature = "assets-json"))]
+pub(crate) use state::{
+    GameplayAbilityScratch, GameplayActivityIndex, GameplayBindingIndex, PendingCooldown,
+    PendingEffectBinding, PeriodicJob, TrackedBinding,
+};

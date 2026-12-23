@@ -6,9 +6,14 @@ use smallvec::SmallVec;
 
 use bevy::prelude::{Entity, Message, Resource, World};
 
-use crate::{AbilityId, ActorEffects, ActorOrder, CooldownKind, EffectInstanceId, TagId};
+use crate::{
+    AbilityId, ActorEffects, ActorOrder, CooldownKind, EffectCommand, EffectInstanceId,
+    EffectRequest, TagId,
+};
 
+use super::plugin::{emit_event, next_order};
 use super::registry::ResolvedCooldownKey;
+use super::state::GameplayAbilityEventKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CooldownRecord {
@@ -111,6 +116,154 @@ impl GameplayCooldownIndex {
         if let Some(records) = self.records.remove(&actor_bits) {
             for (_, record) in records {
                 self.by_instance.remove(&(actor_bits, record.instance));
+            }
+        }
+    }
+}
+
+fn matching_cooldowns(
+    world: &World,
+    actor: Entity,
+    target: CooldownTarget,
+) -> SmallVec<[(ResolvedCooldownKey, CooldownRecord); 2]> {
+    let Some(index) = world.get_resource::<GameplayCooldownIndex>() else {
+        return SmallVec::new();
+    };
+    let mut matches = SmallVec::new();
+    match target {
+        CooldownTarget::Ability(ability) => {
+            let key = ResolvedCooldownKey::Ability(ability);
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+        CooldownTarget::Shared(tag) => {
+            let key = ResolvedCooldownKey::Shared(tag);
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+        CooldownTarget::Global => {
+            let key = ResolvedCooldownKey::Global;
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+        CooldownTarget::Category(tag) => {
+            let key = ResolvedCooldownKey::Category(tag);
+            if let Some(record) = index.get(actor, key) {
+                matches.push((key, *record));
+            }
+        }
+    }
+    matches
+}
+
+fn emit_cooldown_changed(
+    world: &mut World,
+    actor: Entity,
+    record: &CooldownRecord,
+    remaining_ticks: u64,
+    order: ActorOrder,
+) {
+    emit_event(
+        world,
+        actor,
+        record.ability,
+        Some(order),
+        GameplayAbilityEventKind::CooldownChanged {
+            kind: record.kind,
+            remaining_ticks,
+        },
+    );
+}
+
+fn remove_cooldown_record(
+    world: &mut World,
+    actor: Entity,
+    key: ResolvedCooldownKey,
+    request: &GameplayCooldownRequest,
+) {
+    let Some(record) = world
+        .resource_mut::<GameplayCooldownIndex>()
+        .remove_key(actor, key)
+    else {
+        return;
+    };
+    let order = next_order(world);
+    let _ = world.write_message(EffectRequest {
+        target: actor,
+        order,
+        command: EffectCommand::Remove {
+            instance: record.instance,
+        },
+    });
+    emit_cooldown_changed(world, actor, &record, 0, request.order);
+}
+
+pub(super) fn apply_cooldown_command(
+    world: &mut World,
+    request: &GameplayCooldownRequest,
+    now: u64,
+) {
+    let actor = request.actor;
+    let actor_exists = world.get_entity(actor).is_ok();
+    if !actor_exists {
+        return;
+    }
+    match request.command {
+        CooldownCommand::Reset { target } => {
+            for (key, _) in matching_cooldowns(world, actor, target) {
+                remove_cooldown_record(world, actor, key, request);
+            }
+        }
+        CooldownCommand::SetRemaining { target, ticks } => {
+            for (key, record) in matching_cooldowns(world, actor, target) {
+                if ticks == 0 {
+                    remove_cooldown_record(world, actor, key, request);
+                    continue;
+                }
+                let expire = now.saturating_add(ticks);
+                if crate::effects::retime_effect_expiry(world, actor, record.instance, Some(expire))
+                {
+                    world.resource_mut::<GameplayCooldownIndex>().update_expiry(
+                        actor,
+                        key,
+                        Some(expire),
+                    );
+                    emit_cooldown_changed(world, actor, &record, ticks, request.order);
+                } else {
+                    world
+                        .resource_mut::<GameplayCooldownIndex>()
+                        .remove_key(actor, key);
+                }
+            }
+        }
+        CooldownCommand::AdjustRemaining { target, delta } => {
+            for (key, record) in matching_cooldowns(world, actor, target) {
+                let current = record
+                    .expire_tick
+                    .map_or(0, |expire| expire.saturating_sub(now))
+                    .min(i64::MAX as u64) as i64;
+                let next = current.saturating_add(delta).max(0) as u64;
+                if next == 0 {
+                    remove_cooldown_record(world, actor, key, request);
+                    continue;
+                }
+                let expire = now.saturating_add(next);
+                if crate::effects::retime_effect_expiry(world, actor, record.instance, Some(expire))
+                {
+                    world.resource_mut::<GameplayCooldownIndex>().update_expiry(
+                        actor,
+                        key,
+                        Some(expire),
+                    );
+                    emit_cooldown_changed(world, actor, &record, next, request.order);
+                } else {
+                    world
+                        .resource_mut::<GameplayCooldownIndex>()
+                        .remove_key(actor, key);
+                }
             }
         }
     }

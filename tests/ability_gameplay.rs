@@ -4480,9 +4480,13 @@ fn randomized_gameplay_operations_preserve_runtime_invariants() {
     }
 }
 
-#[cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
-#[test]
-fn randomized_serial_and_parallel_gameplay_differential() {
+type GameplaySnapshot = (
+    Vec<(u64, AbilityId, GameplayAbilityEventKind)>,
+    Vec<(f32, f32, f32, usize, usize)>,
+    Vec<(Option<AbilityPhase>, usize, u64)>,
+);
+
+fn randomized_gameplay_snapshot(mode: ActorDispatchMode) -> GameplaySnapshot {
     type Snapshot = (
         Vec<(u64, AbilityId, GameplayAbilityEventKind)>,
         Vec<(f32, f32, f32, usize, usize)>,
@@ -4644,11 +4648,189 @@ fn randomized_serial_and_parallel_gameplay_differential() {
         (events, values, cooldowns)
     }
 
-    let serial = run(ActorDispatchMode::Serial);
-    let parallel = run(ActorDispatchMode::Parallel { min_actors: 2 });
+    run(mode)
+}
+
+#[cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
+#[test]
+fn randomized_serial_and_parallel_gameplay_differential() {
+    let serial = randomized_gameplay_snapshot(ActorDispatchMode::Serial);
+    let parallel = randomized_gameplay_snapshot(ActorDispatchMode::Parallel { min_actors: 2 });
     assert_eq!(serial.0, parallel.0);
     assert_eq!(serial.1, parallel.1);
     assert_eq!(serial.2, parallel.2);
+}
+
+#[test]
+fn randomized_gameplay_is_deterministic_across_hash_map_seeds() {
+    let baseline = randomized_gameplay_snapshot(ActorDispatchMode::Serial);
+    for run in 1..12 {
+        let repeated = randomized_gameplay_snapshot(ActorDispatchMode::Serial);
+        assert_eq!(repeated.0, baseline.0, "run {run}: event sequence changed");
+        assert_eq!(repeated.1, baseline.1, "run {run}: actor state changed");
+        assert_eq!(repeated.2, baseline.2, "run {run}: cooldown status changed");
+    }
+}
+
+#[test]
+fn long_mixed_gameplay_load_keeps_state_and_indexes_bounded() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let ready = fixture.ready();
+    let shared = fixture.shared();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .cost(mana, 3.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 4)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.target_buff(),
+                    AbilityEffectTarget::Target,
+                )
+                .remove_on_end(false),
+            ),
+        GameplayAbilityBuilder::new("cast")
+            .require_all_tags(TagQuery::new().with(ready))
+            .cost_at(CostTiming::Start, mana, 2.0)
+            .cooldown_at(CooldownStartTiming::Start, CooldownKind::Shared(shared), 5)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(true),
+            ),
+        GameplayAbilityBuilder::new("channel")
+            .periodic(2)
+            .cost_at(CostTiming::Periodic, mana, 1.0)
+            .periodic_effect(fixture.restore_mana(), AbilityEffectTarget::Caster),
+        GameplayAbilityBuilder::new("toggle")
+            .cost(mana, 2.0)
+            .effect_binding(
+                AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Start,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )
+                .remove_on_end(true),
+            ),
+    ]);
+    let mut h = Harness::new(runtime);
+    let mut actors = (0..24).map(|_| h.spawn("actor")).collect::<Vec<_>>();
+    let names = ["instant", "cast", "channel", "toggle"];
+    let instant = h.ability("instant");
+    let mut state = 0x5eed_0000_1234_5678u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+    for step in 0..1_500u64 {
+        for index in 0..actors.len() {
+            let actor = actors[index];
+            let target = actors[(next() as usize) % actors.len()];
+            match next() % 100 {
+                0..=17 => {
+                    let name = names[(next() as usize) % names.len()];
+                    h.request_target(actor, name, target);
+                }
+                18..=22 => {
+                    let order = h.producer.next_order();
+                    h.app.world_mut().write_message(ActorMessage {
+                        target: actor,
+                        order,
+                        event: ActorEvent::CancelAbility,
+                    });
+                }
+                23 => {
+                    let order = h.producer.next_order();
+                    h.app.world_mut().write_message(GameplayCooldownRequest {
+                        actor,
+                        order,
+                        command: CooldownCommand::Reset {
+                            target: CooldownTarget::Ability(instant),
+                        },
+                    });
+                }
+                24 => {
+                    let mut tags = h.app.world_mut().get_mut::<TagSet>(actor).unwrap();
+                    if next().is_multiple_of(2) {
+                        tags.grant(SourceToken(1), ready);
+                    } else {
+                        tags.remove_source(SourceToken(1));
+                    }
+                }
+                25..=27 => {
+                    let order = h.producer.next_order();
+                    h.app.world_mut().write_message(EffectRequest {
+                        target,
+                        order,
+                        command: EffectCommand::Apply {
+                            effect: fixture.target_buff(),
+                            instigator: Some(actor),
+                        },
+                    });
+                }
+                28..=36 => {
+                    if let Some(instance) = h
+                        .effects(target)
+                        .and_then(|effects| effects.iter().next())
+                        .map(|effect| effect.instance)
+                    {
+                        let order = h.producer.next_order();
+                        h.app.world_mut().write_message(EffectRequest {
+                            target,
+                            order,
+                            command: EffectCommand::Remove { instance },
+                        });
+                    }
+                }
+                _ => {}
+            }
+            if let Some(mut attrs) = h.app.world_mut().get_mut::<AttributeSet>(actor)
+                && attrs.get(mana) < 20.0
+            {
+                attrs.set_base(mana, 80.0).unwrap();
+                attrs.recalculate();
+            }
+        }
+        if step % 300 == 299 {
+            let slot = (next() as usize) % actors.len();
+            let old = actors[slot];
+            h.app.world_mut().despawn(old);
+            actors[slot] = h.spawn("actor");
+        }
+        h.tick();
+        h.take_events();
+        if step % 100 == 99 {
+            for &actor in &actors {
+                let active = h.state(actor).map_or(0, GameplayAbilityState::active_count);
+                assert!(active <= 1, "step {step}: active casts leaked ({active})");
+                let effects = h.effects(actor).map_or(0, ActiveEffects::len);
+                assert!(
+                    effects <= 32,
+                    "step {step}: target effects grew without bound ({effects})"
+                );
+                if let Some(intent) = h.action(actor) {
+                    let state = h
+                        .state(actor)
+                        .expect("action intent requires gameplay state");
+                    assert_eq!(
+                        state.active_count(),
+                        1,
+                        "step {step}: state machine/state mismatch"
+                    );
+                    assert!(
+                        state.active_by_action(intent.instance).is_some(),
+                        "step {step}: action instance missing from gameplay state"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

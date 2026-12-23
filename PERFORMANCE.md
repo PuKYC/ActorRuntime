@@ -722,3 +722,161 @@ cargo run --locked --release --example gameplay_perf --features ability-gameplay
 - `ActiveAbilityRuntime` 的成本/绑定、`ActiveEffects`、`AttributeSet.modifiers`、`AttributeModifier` 批次临时量等改为内联 `SmallVec`；热路径中键唯一的排序改用 `sort_unstable`。特别地，`EffectSchedule::take_due_into` 的稳定排序会对每 Tick 到期数组分配临时 driftsort 缓冲，改为不稳定排序后 `cooldown_expiry` 的每 Tick 分配从 1 次 / N×40 B 降至 0。
 - 剩余分配是真实口径而非被隐藏：`cooldown_staggered`、`cooldown_refresh`、`repeated_interrupt` 在 5 采样下的小数分配来自首次容量增长，在较长运行中摊薄为约 0.01 calls/Tick（如 1,000 Actor / 200 采样分别为 0.01/5.4 B、0.01/21.8 B、0.01/552 B）。`mixed_combat` 在短采样中仍包含活动集合增长，且稳态剩余分配主要来自 vendored `plusthree_core::kernel::Run::schedule` 在状态机转换时的 352 B 临时分配（通过临时分配回溯观测；未修改 vendor 内核源码）以及 TimerQueue staging/消息缓冲的首次扩容；1,000 Actor / 200 采样时降至 4.52 calls / 15,389 B 每 Tick，且该场景的 `harness_alloc` 始终为 0。其余场景在稳定后达到 0 game 分配/Tick，100,000 Tick 长引导四段均为 0 且 `live_delta = 0 B`。
 - v2.5.10 保持既有行为与确定性回归测试：`cargo test --locked --all-features`（211 passed / 1 ignored）、全部 feature 组合、文档测试、`cargo fmt --check`、Clippy `-D warnings` 与 `RUSTDOCFLAGS="-D warnings" cargo doc` 均通过。原有 Effect 专项基准未在同一提交上重跑，因此此处不宣称 Effect 延迟回退数值。
+
+## v2.5.11 Final Verification & Stabilization
+
+v2.5.11 不改变运行时热路径算法或公开接口，目标是补齐 v2.5.10 大规模索引/数据结构改造后的工程验收：随机参考模型差分测试、跨 HashMap 随机种子确定性、组件/索引内存布局报告、长期混合负载、100–200 采样尾延迟，以及 v2.5.9 (`412decd`) 到当前版本的 Effect / Dispatcher / Data 专项回归复测。
+
+### 随机参考模型与确定性验证
+
+- `src/core/timers.rs`：`randomized_operations_match_reference_model` 以固定种子执行 1,000 次随机调度、替换、取消、实体取消、按时间推进批量提取与消费，逐步比对独立活跃表模型的到期顺序（`(due_tick, generation)`）、失效项忽略、`pending(entity)` 与最终清空。
+- `src/effects/scheduler.rs`：`randomized_operations_match_reference_model` 以 1,500 步随机操作覆盖 `insert` / `reschedule` / `cancel_instance` / `remove_entity` / `remove_entities` / `compact` / `take_due` / 清空重建，覆盖相同截止 Tick、相同排序键、反复取消与重排、桶移动、槽位复用与目标反向索引，逐步校验返回顺序、`live/pending/stale` 记账及内部堆/桶/索引一致性。
+- `src/ability_gameplay/state.rs`：`randomized_periodic_heap_matches_ordered_reference_model` 对 `GameplayActivityIndex` 周期任务索引最小堆执行 1,500 步随机调度/更新/移除/到期弹出/Actor 批量清理，与 `BTreeMap` + 有序键参考模型比对最小到期结果并检查堆不变量与位置映射。
+- `tests/ability_gameplay.rs`：`randomized_gameplay_is_deterministic_across_hash_map_seeds` 将同一 8 Actor / 48 Tick 随机混合场景重复运行 12 次（每次重新构建运行时与 HashMap 实例），比较完整事件序列、属性/状态与冷却查询快照；`long_mixed_gameplay_load_keeps_state_and_indexes_bounded` 运行 24 Actor / 1,500 Tick 混合请求、取消、冷却控制、标签、效果施加/移除与周期 despawn/重建，定期断言活跃施法、目标效果数与状态机实例一致性。
+
+### 内存布局报告
+
+由 `cargo test --locked --features full --lib memory_layout_report -- --nocapture` 在 Linux aarch64 / Rust 1.95.0 输出（`size_of` 字节数，包含内联 `SmallVec` 容量；不同目标架构与指针宽度会有差异）：
+
+| 类型/用途 | 字节 |
+| --- | ---: |
+| `ActorInstance`（每实体核心组件） | 384 |
+| `GameplayAbilityState`（空组件） | 104 |
+| `ActiveAbilityRuntime`（单个活动技能） | 320 |
+| `ActiveEffects`（空组件，内联 2 个 `ActiveEffect`） | 216 |
+| `ActiveEffect` | 104 |
+| `AttributeSet`（基础属性存储） | 136 |
+| `TagSet` | 128 |
+| `EffectSchedule`（索引调度器） | 216 |
+| `EffectDeadline` | 40 |
+| `TimerQueue`（桶队列） | 200 |
+| `GameplayActivityIndex`（每 World 索引） | 192 |
+| `GameplayBindingIndex`（每 World 索引） | 144 |
+| `GameplayCooldownIndex`（每 World 索引） | 96 |
+| `GameplayAbilityScratch`（每 World 缓冲） | 472 |
+| `TrackedBinding`（每个跟踪绑定） | 72 |
+| `PendingEffectBinding` | 40 |
+| `PendingCooldown` | 40 |
+| `PeriodicJob`（每个周期施法） | 40 |
+| `BoundEffectRuntime`（内联条目） | 32 |
+| `ReservedCost`（内联条目） | 12 |
+
+空闲 Actor 通常只带 `ActorInstance + AttributeSet + TagSet`（约 648 B，尚未计入 ECS 表与 Archetype 共享开销）；`GameplayAbilityState` 只在发起过 Gameplay 请求后惰性附加，`ActiveEffects` 只附加到实际拥有持续效果的目标。两者均通过内联容量避免常见 1–2 个元素时的堆分配，代价是对应组件在具备时仍占用固定的内联槽位（无额外堆对象时 `ActiveEffects` 空组件为 216 B）。
+
+### 公开类型兼容性
+
+v2.5.10 的唯一公开字段存储类型变化为 `ActiveAbilityRuntime::costs`（`Box<[ReservedCost]>` → `SmallVec<[ReservedCost; 4]>`）与 `ActiveAbilityRuntime::bound_effects`（`Vec<BoundEffectRuntime>` → `SmallVec<[BoundEffectRuntime; 2]>`），切片索引/迭代/`len`/`is_empty` 语义保持兼容，但直接赋值或显式类型标注的调用方需迁移。v2.5.11 复核了 `git diff 412decd..HEAD` 的公开项，未再改变公开字段类型或函数签名；新增内容均为测试、性能场景与内部职责拆分。
+
+### 专项基准回归（412decd → v2.5.11）
+
+使用同一 Release 构建与同一 `examples/effect_perf.rs` harness，在 1,000 Actor / 100 采样下以正向与反向各 3 轮交替配对（共 6 次调用/版本）取中位数；正向与反向结果方向一致，用于消除长期基准的顺序/主机漂移偏差。同时运行了 10,000 Actor / 30 采样 3 轮配对作为参考：共享主机单次 60 s 长跑的绝对延迟受负载/频率波动影响可达约 ±15%，但分配次数、分配字节、活跃效果、存储字节与截止项记账在 1k/10k 两个规模上完全一致。
+
+| 场景 | v2.5.9 P50 | v2.5.11 P50 | v2.5.9 P95 | v2.5.11 P95 | v2.5.9 分配/Tick | v2.5.11 分配/Tick |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 3.6 µs | 3.6 µs | 3.8 µs | 3.8 µs | 0.00 / 0 B | 0.00 / 0 B |
+| permanent_gear | 3.8 µs | 3.9 µs | 4.0 µs | 4.2 µs | 0.00 / 0 B | 0.00 / 0 B |
+| buffs | 3.9 µs | 4.0 µs | 4.1 µs | 4.9 µs | 0.00 / 0 B | 0.00 / 0 B |
+| poison_synchronized | 6.1 µs | 9.2 µs | 398.6 µs | 429.9 µs | 1.00 / 20184 B | 0.00 / 0 B |
+| poison_staggered | 198.9 µs | 201.3 µs | 227.8 µs | 214.2 µs | 2.00 / 20368 B | 0.00 / 0 B |
+| same_tick_expirations | 1246.2 µs | 1229.4 µs | 1304.6 µs | 1292.0 µs | 1002.00 / 44368 B | 1000.00 / 4000 B |
+| high_frequency_refresh | 451.3 µs | 500.0 µs | 520.2 µs | 587.8 µs | 1.03 / 257851 B | 0.03 / 201851 B |
+| mixed_combat | 3120.0 µs | 3365.1 µs | 3440.9 µs | 3669.9 µs | 2003.04 / 589477 B | 2000.04 / 417109 B |
+| idle_permanent | 3.9 µs | 4.0 µs | 4.1 µs | 4.2 µs | 0.00 / 0 B | 0.00 / 0 B |
+| sparse_updates | 10.1 µs | 9.7 µs | 10.7 µs | 10.5 µs | 2.89 / 272 B | 1.87 / 320 B |
+| mass_despawn | 372.7 µs | 328.1 µs | 412.6 µs | 371.0 µs | 601.20 / 150875 B | 200.20 / 83675 B |
+| mass_death | 549.0 µs | 502.0 µs | 576.1 µs | 579.3 µs | 0.53 / 64463 B | 0.03 / 50463 B |
+| instigator_loss | 545.3 µs | 512.5 µs | 862.0 µs | 800.9 µs | 84.66 / 147218 B | 5.16 / 118386 B |
+| multi_execution | 527.0 µs | 529.1 µs | 550.9 µs | 553.2 µs | 1.03 / 257851 B | 0.03 / 201851 B |
+| long_duration_idle | 3.8 µs | 3.8 µs | 4.0 µs | 3.9 µs | 0.00 / 0 B | 0.00 / 0 B |
+| long_refresh | 458.5 µs | 506.2 µs | 503.3 µs | 547.3 µs | 1.00 / 350991 B | 0.00 / 294991 B |
+| mass_dispel | 384.5 µs | 342.3 µs | 413.7 µs | 371.5 µs | 501.04 / 140277 B | 250.04 / 104277 B |
+| component_reinsert | 185.6 µs | 181.7 µs | 206.9 µs | 197.4 µs | 201.07 / 46947 B | 0.07 / 30147 B |
+
+结论：
+- 静态 Buff/装备/空闲（`permanent_gear`、`buffs`、`idle_permanent`、`long_duration_idle`）与集中到期（`same_tick_expirations` 1,246→1,229 µs）处于噪声范围或略优；`mass_despawn`、`mass_death`、`instigator_loss`、`mass_dispel`、`component_reinsert` 延迟下降 5–13%。
+- 高频刷新与长刷新（`high_frequency_refresh` 451→500 µs、`long_refresh` 459→506 µs）在非插桩构建上中位数约 +10%，`mixed_combat` 3.12→3.37 ms（约 +8%）；但每 Tick 分配显著下降（刷新 1.03→0.03 calls / 257,851→201,851 B，长刷新 1→0 calls / 350,991→294,991 B，混合战斗 2,003.04→2,000.04 calls / 589,477→417,109 B），且 `--features perf-effects` 分阶段构建下 `high_frequency_refresh` 总耗时 2,388→1,995 µs、`mixed_combat` 11,592→9,482 µs 更快，`long_refresh` application 阶段约 +5%。该差异符合 [内存布局](#内存布局报告) 中 `ActiveEffects` 内联容量扩大带来的缓存/组件体积折中（216 B vs 原 `Vec` 头部+堆块），本次验收不据此回滚 v2.5.10 的分配优化，登记为已知折中供 v2.6 按实际 Profiling 决定是否调小内联容量。
+- 10,000 Actor / 30 采样配对中分配指标同样全面改善：`poison_synchronized/staggered` 1–2 calls / ~200 kB → 0；`same_tick_expirations` 10,002→10,000 calls / 440,368→40,000 B；`mixed_combat` 20,003→20,000 calls / 6.56→4.84 MB；`mass_despawn` 6,001→2,000 calls / 1.42→0.75 MB；`instigator_loss` 834→7 calls / 1.60→1.42 MB；`long_refresh` 1→0 calls / 2.92→2.36 MB。
+
+同一主机 10,000 实体、3 轮交替配对中位数（安静时段首次采样；随后 5 轮高负载复测仅 `mutate_attributes` 稳定下降约 55–78%、`world_heap_bytes` 保持 +0.6%，其余小毫秒阶段被主机抖动淹没）：
+
+| 指标 | v2.5.9 (`412decd`) | v2.5.11 | 变化 |
+| --- | ---: | ---: | ---: |
+| `spawn_ms` | 97.395 | 111.040 | 主机抖动范围 |
+| `grant_tags_ms` | 6.262 | 7.646 | 主机抖动范围 |
+| `remove_tags_ms` | 2.507 | 3.279 | 主机抖动范围 |
+| `mutate_attributes_ms` | 2.414 | 1.074 | -55%（5 轮复测 -78%） |
+| `settle_ms` | 1.576 | 1.477 | 持平/略优 |
+| `remove_modifiers_ms` | 1.685 | 1.637 | 持平/略优 |
+| `tag_set_heap_bytes` | 85,760,000 | 85,760,000 | 0% |
+| `world_heap_bytes` | 92,770,320 | 93,294,608 | +0.6%（+512 KiB） |
+| `dirty_after_benchmark` | 0 | 0 | 一致 |
+
+结论：Data 基础模块无功能性回退；`AttributeSet` 内联修饰器与批量消耗使属性修改更快，world 估算堆占用增加约 0.6%，来自内联 `SmallVec`/索引固定存储折算，属于已记录的内存折中。
+
+`scripts/perf_ab.sh` 同机 CPU 4-6、`--executor single`、300 Tick、3 轮配对中位数（`move/combo/revoke/timers`，10,000 实体的 `move` 另含 1,000 实体）；分配列在带 `--features perf-alloc` 的 1 轮配对中核对：除 `revoke` 两侧均为 10,000 calls / 80,000 B 外全部为 0 calls / 0 B。
+
+| 工作负载 | 实体数 | v2.5.9 P50 | v2.5.11 P50 | v2.5.9 P95 | v2.5.11 P95 | v2.5.9 P99 | v2.5.11 P99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| move | 1,000 | 0.562 ms | 0.545 ms | 0.599 ms | 0.594 ms | 0.642 ms | 0.708 ms |
+| move | 10,000 | 5.826 ms | 5.939 ms | 7.315 ms | 6.379 ms | 7.816 ms | 6.970 ms |
+| combo | 10,000 | 21.081 ms | 21.820 ms | 23.063 ms | 24.833 ms | 24.114 ms | 26.340 ms |
+| revoke | 10,000 | 18.175 ms | 17.995 ms | 20.029 ms | 19.347 ms | 24.352 ms | 21.694 ms |
+| timers | 10,000 | 18.074 ms | 12.503 ms | 19.722 ms | 14.326 ms | 21.506 ms | 14.973 ms |
+
+结论：Dispatcher 核心分发路径（move/combo/revoke）与 v2.5.9 持平，`timers` 因 `TimerQueue` 内联/池化桶优化下降约 31%；`perf-alloc` 核对显示分配记账与 v2.4.8 优化结果一致，无新增回退。
+
+### Gameplay 尾延迟与长期混合负载
+
+`./target/release/examples/gameplay_perf 1000 200` 与 `... 10000 200` 单次参考运行（Linux aarch64 共享主机，当前主机处于较高负载时段，空闲微秒基线高于安静时段；尾延迟为 200 次采样的 P95/P99/Max）：
+
+#### 1,000 Actor / 200 采样
+
+| 场景 | P50 | P95 | P99 | Max | game 分配/Tick | ops/Tick | Active |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unused_actors | 6.25 µs | 6.41 µs | 6.72 µs | 8.59 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| idle_after_use | 6.46 µs | 6.61 µs | 6.98 µs | 7.81 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| cooldown_wait | 6.25 µs | 6.41 µs | 6.72 µs | 7.76 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| cooldown_expiry | 766.98 µs | 867.81 µs | 963.49 µs | 1.14 ms | 0.00 / 0.0 B | 0.00 | 0 |
+| cooldown_staggered | 9.38 µs | 10.42 µs | 10.78 µs | 18.39 µs | 0.01 / 5.4 B | 0.00 | 0 |
+| cooldown_after_expiry | 4.38 µs | 4.53 µs | 4.90 µs | 6.04 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| instant_burst | 4.10 ms | 4.98 ms | 5.17 ms | 5.18 ms | 0.00 / 0.0 B | 1000.00 | 0 |
+| preparing_cancel | 1.82 ms | 2.04 ms | 2.28 ms | 2.36 ms | 0.00 / 0.0 B | 1000.00 | 0 |
+| continuous_channel | 2.02 ms | 2.53 ms | 2.57 ms | 2.64 ms | 0.00 / 0.0 B | 0.00 | 1000 |
+| cooldown_refresh | 413.54 µs | 520.88 µs | 567.71 µs | 3.71 ms | 0.01 / 21.8 B | 1000.00 | 0 |
+| repeated_interrupt | 4.15 ms | 4.47 ms | 5.05 ms | 5.26 ms | 0.01 / 552.0 B | 1000.00 | 1000 |
+| mixed_combat | 2.94 ms | 3.59 ms | 3.91 ms | 35.53 ms | 4.51 / 15349.2 B | 1100.04 | 827 |
+| long_channel_100k | 4.90 µs | 5.11 µs | 5.42 µs | 37.86 µs | 0.00 / 0.0 B | 0.00 | 1 |
+| long_mixed_10k | 338.59 µs | 1.39 ms | 2.24 ms | 4.47 ms | 0.02 / 51.1 B | 140.80 | 109 |
+
+#### 10,000 Actor / 200 采样
+
+| 场景 | P50 | P95 | P99 | Max | game 分配/Tick | ops/Tick | Active |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| unused_actors | 14.84 µs | 15.21 µs | 17.29 µs | 56.67 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| idle_after_use | 16.67 µs | 19.48 µs | 23.44 µs | 103.85 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| cooldown_wait | 14.89 µs | 15.16 µs | 16.56 µs | 61.35 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| cooldown_expiry | 12.91 ms | 14.08 ms | 15.06 ms | 16.96 ms | 0.00 / 0.0 B | 0.00 | 0 |
+| cooldown_staggered | 94.38 µs | 116.36 µs | 134.63 µs | 168.02 µs | 0.03 / 41.3 B | 0.00 | 0 |
+| cooldown_after_expiry | 15.00 µs | 15.31 µs | 17.76 µs | 48.91 µs | 0.00 / 0.0 B | 0.00 | 0 |
+| instant_burst | 46.05 ms | 51.33 ms | 53.52 ms | 54.27 ms | 0.00 / 0.0 B | 10000.00 | 0 |
+| preparing_cancel | 22.53 ms | 25.40 ms | 27.46 ms | 44.18 ms | 0.00 / 0.0 B | 10000.00 | 0 |
+| continuous_channel | 25.67 ms | 28.82 ms | 30.19 ms | 31.66 ms | 0.00 / 0.0 B | 0.00 | 10000 |
+| cooldown_refresh | 5.91 ms | 6.61 ms | 6.96 ms | 8.49 ms | 0.01 / 21.8 B | 10000.00 | 0 |
+| repeated_interrupt | 54.05 ms | 85.75 ms | 169.52 ms | 242.77 ms | 0.01 / 4496.0 B | 10000.00 | 10000 |
+| mixed_combat | 43.93 ms | 49.58 ms | 105.65 ms | 120.77 ms | 38.35 / 201996.0 B | 11000.05 | 8239 |
+| long_channel_100k | 4.90 µs | 5.05 µs | 5.26 µs | 102.76 µs | 0.00 / 0.0 B | 0.00 | 1 |
+| long_mixed_10k | 333.28 µs | 420.73 µs | 460.00 µs | 536.30 µs | 0.02 / 50.7 B | 140.80 | 109 |
+
+- 100,000 Tick 长引导四段切片在 1k/10k 配置下均为 `0.00 calls / 0.0 B`，`live_delta = 0 B`。
+- 新增 `long_mixed_10k`（固定上限 128 Actor、10,000 Tick、每 Tick 混合请求/取消/冷却控制/延迟事件，ops/Tick = 140.80）：总分配 `0.02 calls / 51.1 B` 每 Tick，分段为 `first_1k` 0.20 calls / 465 B（首次容量增长）、之后 `tick_3k` / `tick_6k` / `tick_10k` 均为 `0.00 calls / 0.0 B`，`pending = 0`、`stale = 0`，结束后 `active = 109`，证明长时间混合负载下进入稳态后无持续游戏分配。
+- 200 采样仍可在共享主机上观察到偶发尾延迟尖峰（如 10k `repeated_interrupt` P99 169.52 ms / Max 242.77 ms、`mixed_combat` P99 105.65 ms / Max 120.77 ms；1k 同场景 P99 为 5.05 ms / 3.91 ms），说明尾延迟评估仍需在目标游戏服务器硬件与固定频率下做更多样本验证，本次数据仅作为参考与回归基线。
+- 复测显示随机参考模型、确定性、长期混合测试与内存布局报告均通过；`long_mixed` 在 128 Actor 上限下每 Tick 稳态游戏分配为 0，活动/待处理状态计数保持有界。
+
+### 复现命令
+
+```sh
+cargo test --locked --features full --lib
+cargo test --locked --features full --test ability_gameplay randomized_gameplay_is_deterministic_across_hash_map_seeds
+cargo test --locked --features full --test ability_gameplay long_mixed_gameplay_load_keeps_state_and_indexes_bounded
+cargo test --locked --features full --lib memory_layout_report -- --nocapture
+```

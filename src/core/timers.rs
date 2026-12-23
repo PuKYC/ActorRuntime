@@ -425,4 +425,128 @@ mod tests {
         };
         queue.schedule(Entity::PLACEHOLDER, TimerKey::Seq(1), 0);
     }
+
+    #[test]
+    fn randomized_operations_match_reference_model() {
+        use std::collections::HashMap;
+
+        let entities: Vec<Entity> = (1..=6)
+            .map(|index| Entity::from_raw_u32(index).unwrap())
+            .collect();
+        let keys: [TimerKey; 5] = [
+            TimerKey::Seq(0),
+            TimerKey::Seq(1),
+            TimerKey::Seq(2),
+            TimerKey::Seq(3),
+            TimerKey::Seq(4),
+        ];
+        let mut queue = TimerQueue::default();
+        // Reference model: (entity, key index) -> (due tick, schedule generation).
+        let mut model: HashMap<(Entity, u32), (u64, u64)> = HashMap::new();
+        let mut generation = 0u64;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut now = 0u64;
+        for _ in 0..1_000 {
+            let op = random() % 100;
+            let entity = entities[(random() % entities.len() as u64) as usize];
+            let key_index = (random() % keys.len() as u64) as u32;
+            let key = keys[key_index as usize].clone();
+            match op {
+                0..=44 => {
+                    let due_tick = now + random() % 12;
+                    queue.schedule(entity, key, due_tick);
+                    generation += 1;
+                    model.insert((entity, key_index), (due_tick, generation));
+                }
+                45..=59 => {
+                    queue.cancel(entity, &key);
+                    model.remove(&(entity, key_index));
+                }
+                60..=69 => {
+                    queue.cancel_entity(entity);
+                    model.retain(|(candidate, _), _| *candidate != entity);
+                }
+                _ => {
+                    if random().is_multiple_of(4) {
+                        now += 1 + random() % 4;
+                    }
+                    let mut expected: Vec<_> = model
+                        .iter()
+                        .filter(|(_, (due_tick, _))| *due_tick <= now)
+                        .map(|(&(entity, key_index), &(due_tick, generation))| {
+                            (due_tick, generation, entity, key_index)
+                        })
+                        .collect();
+                    expected.sort_unstable();
+                    let mut timers = Vec::new();
+                    queue.pop_due_batch(now, &mut timers);
+                    let actual: Vec<_> = timers
+                        .iter()
+                        .map(|timer| {
+                            (
+                                timer.due_tick,
+                                timer.generation,
+                                timer.entity,
+                                timer_key_index(&timer.key),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(actual, expected);
+                    for timer in &timers {
+                        assert!(queue.is_current(timer));
+                        assert!(queue.consume(timer));
+                        assert!(!queue.consume(timer));
+                        model.remove(&(timer.entity, timer_key_index(&timer.key)));
+                    }
+                }
+            }
+            for &entity in &entities {
+                let expected = model
+                    .keys()
+                    .filter(|(candidate, _)| *candidate == entity)
+                    .count();
+                assert_eq!(queue.pending(entity), expected);
+            }
+        }
+        let mut timers = Vec::new();
+        queue.pop_due_batch(u64::MAX, &mut timers);
+        let mut expected: Vec<_> = model
+            .iter()
+            .map(|(&(entity, key_index), &(due_tick, generation))| {
+                (due_tick, generation, entity, key_index)
+            })
+            .collect();
+        expected.sort_unstable();
+        let actual: Vec<_> = timers
+            .iter()
+            .map(|timer| {
+                (
+                    timer.due_tick,
+                    timer.generation,
+                    timer.entity,
+                    timer_key_index(&timer.key),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        for timer in &timers {
+            assert!(queue.is_current(timer));
+            assert!(queue.consume(timer));
+        }
+        assert_eq!(queue.queued(), 0);
+        assert_eq!(queue.live_count, 0);
+    }
+
+    fn timer_key_index(key: &TimerKey) -> u32 {
+        match key {
+            TimerKey::Seq(index) => *index,
+            _ => unreachable!("randomized test uses sequential timer keys"),
+        }
+    }
 }

@@ -73,6 +73,8 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 const STEP: Duration = Duration::from_millis(10);
 const WARMUP: usize = 2;
 const LONG_TICKS: usize = 100_000;
+const LONG_MIXED_TICKS: usize = 10_000;
+const LONG_MIXED_ACTORS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scenario {
@@ -89,10 +91,11 @@ enum Scenario {
     RepeatedInterrupt,
     MixedCombat,
     LongChannel,
+    LongMixed,
 }
 
 impl Scenario {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::UnusedActors,
         Self::IdleAfterUse,
         Self::CooldownWait,
@@ -106,6 +109,7 @@ impl Scenario {
         Self::RepeatedInterrupt,
         Self::MixedCombat,
         Self::LongChannel,
+        Self::LongMixed,
     ];
 
     fn name(self) -> &'static str {
@@ -123,12 +127,14 @@ impl Scenario {
             Self::RepeatedInterrupt => "repeated_interrupt",
             Self::MixedCombat => "mixed_combat",
             Self::LongChannel => "long_channel_100k",
+            Self::LongMixed => "long_mixed_10k",
         }
     }
 
     fn samples(self, samples: usize) -> usize {
         match self {
             Self::LongChannel => LONG_TICKS,
+            Self::LongMixed => LONG_MIXED_TICKS,
             Self::PreparingCancel | Self::ContinuousChannel | Self::CooldownRefresh => {
                 samples.max(100)
             }
@@ -596,7 +602,7 @@ impl SegmentStats {
         self.latencies.sort_unstable();
         let ticks = self.ticks.max(1) as f64;
         println!(
-            "  long_channel_segment {:<10} samples={} game_alloc/tick={:>5.2}calls/{:>8.1}B p50={}ns p99={}ns max={}ns",
+            "  long_segment {:<10} samples={} game_alloc/tick={:>5.2}calls/{:>8.1}B p50={}ns p99={}ns max={}ns",
             label,
             self.latencies.len(),
             self.game_calls as f64 / ticks,
@@ -610,10 +616,10 @@ impl SegmentStats {
 
 fn run_scenario(scenario: Scenario, actors: usize, input_samples: usize) {
     let samples = scenario.samples(input_samples);
-    let actors = if scenario == Scenario::LongChannel {
-        1
-    } else {
-        actors
+    let actors = match scenario {
+        Scenario::LongChannel => 1,
+        Scenario::LongMixed => actors.min(LONG_MIXED_ACTORS),
+        _ => actors,
     };
     let mut sampler = Sampler::new(actors, true);
     let instant = sampler.ability("instant");
@@ -635,7 +641,8 @@ fn run_scenario(scenario: Scenario, actors: usize, input_samples: usize) {
         Scenario::UnusedActors
         | Scenario::InstantBurst
         | Scenario::RepeatedInterrupt
-        | Scenario::MixedCombat => {}
+        | Scenario::MixedCombat
+        | Scenario::LongMixed => {}
         Scenario::IdleAfterUse | Scenario::CooldownRefresh => {
             sampler.request_all(cooldown);
             sampler.tick();
@@ -719,7 +726,7 @@ fn run_scenario(scenario: Scenario, actors: usize, input_samples: usize) {
         None
     };
 
-    let is_long = scenario == Scenario::LongChannel;
+    let is_long = matches!(scenario, Scenario::LongChannel | Scenario::LongMixed);
     let latency_capacity = if is_long { 1_300 } else { samples };
     let mut latencies = Vec::with_capacity(latency_capacity);
     let mut segments = [
@@ -833,10 +840,21 @@ fn run_scenario(scenario: Scenario, actors: usize, input_samples: usize) {
         total_operations += measurement.operations;
         total_ticks += measurement.ticks;
 
+        let long_mixed = scenario == Scenario::LongMixed;
         let segment = if !is_long {
             None
         } else if iteration < 1_000 {
             Some(0)
+        } else if long_mixed {
+            if (3_000..3_100).contains(&iteration) {
+                Some(1)
+            } else if (6_000..6_100).contains(&iteration) {
+                Some(2)
+            } else if (9_900..10_000).contains(&iteration) {
+                Some(3)
+            } else {
+                None
+            }
         } else if (10_000..10_100).contains(&iteration) {
             Some(1)
         } else if (50_000..50_100).contains(&iteration) {
@@ -899,10 +917,12 @@ fn run_scenario(scenario: Scenario, actors: usize, input_samples: usize) {
         live_delta,
     );
     if is_long {
-        for (label, segment) in ["first_1k", "tick_10k", "tick_50k", "tick_100k"]
-            .into_iter()
-            .zip(segments.iter_mut())
-        {
+        let labels = if scenario == Scenario::LongMixed {
+            ["first_1k", "tick_3k", "tick_6k", "tick_10k"]
+        } else {
+            ["first_1k", "tick_10k", "tick_50k", "tick_100k"]
+        };
+        for (label, segment) in labels.into_iter().zip(segments.iter_mut()) {
             segment.print(label);
         }
     }
@@ -955,6 +975,10 @@ fn run_scenario(scenario: Scenario, actors: usize, input_samples: usize) {
         Scenario::ContinuousChannel | Scenario::LongChannel => {
             assert_eq!(active, actors);
             assert_eq!(pending, 0);
+        }
+        Scenario::LongMixed => {
+            assert_eq!(pending, 0);
+            assert!(active <= actors);
         }
         Scenario::CooldownRefresh => {
             assert_eq!(active, 0);
@@ -1024,7 +1048,7 @@ fn advance_scenario(
             }
             sampler.tick();
         }
-        Scenario::MixedCombat => {
+        Scenario::MixedCombat | Scenario::LongMixed => {
             let step = iteration as u64;
             for index in 0..count {
                 let actor = sampler.actor_ids[index];

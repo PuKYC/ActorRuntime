@@ -886,4 +886,136 @@ mod tests {
         assert_eq!(schedule.pending, 3);
         assert_indices(&schedule);
     }
+
+    #[test]
+    fn randomized_operations_match_reference_model() {
+        use std::collections::BTreeMap;
+
+        fn model_key(deadline: &EffectDeadline) -> (u64, u64, u8) {
+            (
+                deadline.target.to_bits(),
+                deadline.instance.0,
+                match deadline.kind {
+                    DeadlineKind::Expire => 0,
+                    DeadlineKind::Period => 1,
+                },
+            )
+        }
+
+        fn sorted(model: &BTreeMap<(u64, u64, u8), EffectDeadline>) -> Vec<EffectDeadline> {
+            let mut values: Vec<_> = model.values().copied().collect();
+            values.sort_unstable_by_key(|deadline| {
+                (
+                    deadline.tick,
+                    deadline.kind,
+                    deadline.target,
+                    deadline.instance,
+                )
+            });
+            values
+        }
+
+        let targets: Vec<Entity> = (0..4)
+            .map(|index| Entity::from_raw_u32(index + 1).unwrap())
+            .collect();
+        let mut schedule = EffectSchedule::new();
+        let mut model: BTreeMap<(u64, u64, u8), EffectDeadline> = BTreeMap::new();
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut due = Vec::new();
+        for step in 0..1_500 {
+            let target = targets[(random() % targets.len() as u64) as usize];
+            let instance = EffectInstanceId(random() % 5);
+            let kind = if random().is_multiple_of(2) {
+                DeadlineKind::Expire
+            } else {
+                DeadlineKind::Period
+            };
+            let make = |random: &mut dyn FnMut() -> u64| EffectDeadline {
+                tick: random() % 20,
+                target,
+                instance,
+                effect: EffectId((random() % 3) as u32),
+                generation: random() % 4,
+                kind,
+            };
+            match random() % 100 {
+                0..=34 => {
+                    let deadline = make(&mut random);
+                    schedule.insert(deadline);
+                    model.insert(model_key(&deadline), deadline);
+                }
+                35..=59 => {
+                    let deadline = make(&mut random);
+                    schedule.reschedule(deadline);
+                    model.insert(model_key(&deadline), deadline);
+                }
+                60..=69 => {
+                    schedule.cancel_instance(target, instance);
+                    model.retain(|key, _| key.0 != target.to_bits() || key.1 != instance.0);
+                }
+                70..=79 => {
+                    schedule.remove_entity(target);
+                    model.retain(|key, _| key.0 != target.to_bits());
+                }
+                80..=84 => {
+                    let selected: Vec<Entity> = targets
+                        .iter()
+                        .copied()
+                        .filter(|_| random().is_multiple_of(2))
+                        .collect();
+                    schedule.remove_entities(&selected);
+                    let selected: std::collections::HashSet<u64> =
+                        selected.iter().map(|entity| entity.to_bits()).collect();
+                    model.retain(|key, _| !selected.contains(&key.0));
+                }
+                85..=89 => {
+                    let keep_parity = random() % 2;
+                    let threshold = random() % 20;
+                    let removed = schedule.compact(|deadline| {
+                        deadline.generation % 2 == keep_parity || deadline.tick <= threshold
+                    });
+                    let before = model.len();
+                    model.retain(|_, deadline| {
+                        deadline.generation % 2 == keep_parity || deadline.tick <= threshold
+                    });
+                    assert_eq!(removed, before - model.len(), "step {step}");
+                }
+                _ => {
+                    let now = random() % 25;
+                    let actual = schedule.take_due(now);
+                    let expected: Vec<_> = sorted(&model)
+                        .into_iter()
+                        .filter(|deadline| deadline.tick <= now)
+                        .collect();
+                    assert_eq!(actual, expected, "step {step}");
+                    model.retain(|_, deadline| deadline.tick > now);
+                }
+            }
+            assert_eq!(schedule.live, model.len(), "step {step}");
+            assert_eq!(schedule.pending, model.len(), "step {step}");
+            assert_indices(&schedule);
+            // Full drain every 300 steps also exercises repeated clear/rebuild.
+            if step % 300 == 299 {
+                schedule.take_due_into(u64::MAX, &mut due);
+                assert_eq!(due, sorted(&model), "step {step}");
+                model.clear();
+                assert_eq!(schedule.live, 0);
+                assert_eq!(schedule.pending, 0);
+                schedule.clear();
+            }
+        }
+        schedule.take_due_into(u64::MAX, &mut due);
+        assert_eq!(due, sorted(&model));
+        model.clear();
+        assert_eq!(schedule.live, 0);
+        assert_eq!(schedule.pending, 0);
+        assert_eq!(schedule.stale, 0);
+        assert_indices(&schedule);
+    }
 }

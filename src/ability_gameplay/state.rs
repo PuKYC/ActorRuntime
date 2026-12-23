@@ -833,3 +833,111 @@ pub(crate) struct GameplayAbilityScratch {
 
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct GameplayAbilityProducer(pub(crate) Option<crate::ActorProducer>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn randomized_periodic_heap_matches_ordered_reference_model() {
+        use std::collections::BTreeMap;
+
+        let entities: Vec<Entity> = (1..=5)
+            .map(|index| Entity::from_raw_u32(index).unwrap())
+            .collect();
+        let abilities = [AbilityId(0), AbilityId(1), AbilityId(2)];
+        let actions = [
+            ActionInstanceId(0),
+            ActionInstanceId(1),
+            ActionInstanceId(2),
+            ActionInstanceId(3),
+        ];
+        let mut index = GameplayActivityIndex::default();
+        let mut model: BTreeMap<(u64, u64), PeriodicJob> = BTreeMap::new();
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut now = 0u64;
+        for step in 0..1_500 {
+            let actor = entities[(random() % entities.len() as u64) as usize];
+            let action = actions[(random() % actions.len() as u64) as usize];
+            let key = (actor.to_bits(), action.0);
+            let op = random() % 100;
+            match op {
+                0..=39 => {
+                    let ability = abilities[(random() % abilities.len() as u64) as usize];
+                    let due_tick = now + random() % 15;
+                    let interval = 1 + random() % 4;
+                    index.schedule_periodic(actor, action, ability, due_tick, interval);
+                    model.insert(
+                        key,
+                        PeriodicJob {
+                            due_tick,
+                            actor,
+                            action,
+                            ability,
+                            interval,
+                        },
+                    );
+                }
+                40..=54 => {
+                    index.remove_periodic_action(actor, action);
+                    model.remove(&key);
+                }
+                55..=64 => {
+                    index.remove_actor_aux(actor);
+                    model.retain(|(actor_bits, _), _| *actor_bits != actor.to_bits());
+                }
+                65..=74 => {
+                    let active = random().is_multiple_of(2);
+                    let pending = random().is_multiple_of(2);
+                    index.refresh_actor(actor, active, pending);
+                    assert_eq!(index.active.contains_key(&actor.to_bits()), active);
+                    assert_eq!(index.pending.contains_key(&actor.to_bits()), pending);
+                }
+                75..=79 => {
+                    index.mark_spent(actor);
+                    assert!(index.spent.contains(&actor));
+                }
+                _ => {
+                    if random().is_multiple_of(4) {
+                        now += 1 + random() % 3;
+                    }
+                    let expected = model
+                        .values()
+                        .min()
+                        .copied()
+                        .filter(|job| job.due_tick <= now);
+                    let actual = index.pop_next_due(now);
+                    assert_eq!(actual, expected, "step {step}");
+                    if let Some(job) = expected {
+                        model.remove(&(job.actor.to_bits(), job.action.0));
+                    }
+                }
+            }
+            assert_eq!(index.periodic.len(), model.len(), "step {step}");
+            assert_eq!(index.periodic_pos.len(), model.len(), "step {step}");
+            for (position, job) in index.periodic.iter().enumerate() {
+                assert_eq!(
+                    index.periodic_pos[&(job.actor.to_bits(), job.action.0)],
+                    position
+                );
+                assert!(position == 0 || index.periodic[(position - 1) / 2] <= *job);
+                let expected = model[&(job.actor.to_bits(), job.action.0)];
+                assert_eq!(*job, expected, "step {step}");
+            }
+        }
+        while let Some(expected) = model.values().min().copied() {
+            let actual = index.pop_next_due(u64::MAX);
+            assert_eq!(actual, Some(expected));
+            model.remove(&(expected.actor.to_bits(), expected.action.0));
+        }
+        assert!(index.pop_next_due(u64::MAX).is_none());
+        assert!(index.periodic.is_empty());
+        assert!(index.periodic_pos.is_empty());
+    }
+}
