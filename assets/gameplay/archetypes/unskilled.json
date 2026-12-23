@@ -1,0 +1,6 @@
+{
+  "id": "unskilled",
+  "enable_states": [
+    "actor.action.executing"
+  ]
+}

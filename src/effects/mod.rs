@@ -24,13 +24,15 @@ mod validation;
 
 pub use active::ActiveEffects;
 pub use builder::{EffectDefinitionBuilder, EffectRegistryBuilder};
-pub use definition::{EffectDefinition, EffectModifier, EffectPermissions, EffectRequirements};
+pub use definition::{
+    EffectDefinition, EffectModifier, EffectOwnership, EffectPermissions, EffectRequirements,
+};
 pub use error::{EffectBuildError, EffectError, RemovalReason};
 pub use execution::{EffectExecution, ExecutionScaling};
 pub use id::{EffectId, EffectInstanceId};
 pub use instance::{ActiveEffect, ModifierSources};
 pub use metrics::{EffectCounters, EffectPerfStats};
-pub use plugin::{EffectPlugin, EffectsPlugin};
+pub use plugin::{EffectPlugin, EffectSet, EffectsPlugin};
 pub use registry::EffectRegistry;
 pub use request::{EffectCommand, EffectEvent, EffectEventKind, EffectRequest};
 pub use scheduler::{DeadlineKind, EffectDeadline, EffectSchedule};

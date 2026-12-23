@@ -311,6 +311,8 @@ fn coordination_probe() -> ActorRuntime {
     use StateKind::{Atomic, Compound, Parallel};
     compile(Definition {
         machine_id: "probe".into(),
+        #[cfg(feature = "ability-gameplay")]
+        gameplay_abilities: Vec::new(),
         capabilities: ["left", "right"].map(str::to_owned).to_vec(),
         abilities: vec![(
             "attack".into(),

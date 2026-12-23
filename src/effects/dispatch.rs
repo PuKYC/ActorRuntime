@@ -4,7 +4,7 @@ use bevy::{ecs::message::MessageReader, prelude::*};
 
 use super::metrics;
 use super::{
-    EffectCommand, EffectError, EffectId, EffectInstanceId, RemovalReason,
+    EffectCommand, EffectError, EffectId, EffectInstanceId, EffectOwnership, RemovalReason,
     application::apply_effect,
     contribution::flush_deferred_permissions,
     lifecycle::{cleanup_lifecycle, remove_instance},
@@ -129,11 +129,21 @@ pub(crate) fn execute_command(
         }
         EffectCommand::Clear => {
             let now = current_tick(world);
+            let registry = world.get_resource::<EffectRegistry>().cloned();
             scratch.removals.clear();
             if let Some(active) = world.get::<ActiveEffects>(target) {
-                scratch
-                    .removals
-                    .extend(active.iter().map(|effect| effect.instance));
+                scratch.removals.extend(
+                    active
+                        .iter()
+                        .filter(|effect| {
+                            !registry.as_ref().is_some_and(|registry| {
+                                registry
+                                    .get(effect.definition)
+                                    .is_some_and(|def| def.ownership == EffectOwnership::Protected)
+                            })
+                        })
+                        .map(|effect| effect.instance),
+                );
             }
             for index in 0..scratch.removals.len() {
                 let instance = scratch.removals[index];
@@ -165,13 +175,14 @@ pub(crate) fn dispel(
                 .iter()
                 .filter(|effect| {
                     registry.get(effect.definition).is_some_and(|def| {
-                        def.effect_tags.iter().any(|tag| {
-                            query.contains(*tag)
-                                || tags
-                                    .ancestors(*tag)
-                                    .iter()
-                                    .any(|parent| query.contains(*parent))
-                        })
+                        def.ownership != EffectOwnership::Protected
+                            && def.effect_tags.iter().any(|tag| {
+                                query.contains(*tag)
+                                    || tags
+                                        .ancestors(*tag)
+                                        .iter()
+                                        .any(|parent| query.contains(*parent))
+                            })
                     })
                 })
                 .map(|effect| effect.instance),

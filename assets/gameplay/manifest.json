@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "machine_id": "actor",
+  "state_files": [
+    "states.json"
+  ],
+  "archetype_files": [
+    "archetypes/actor.json",
+    "archetypes/unskilled.json"
+  ],
+  "attribute_files": [
+    "attributes.json"
+  ],
+  "tag_files": [
+    "tags.json"
+  ],
+  "effect_files": [
+    "effects.json"
+  ],
+  "gameplay_ability_files": [
+    "gameplay.json"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "tags": [
+    "State.Ready",
+    "State.Blocked",
+    "State.Marked",
+    "Cooldown.Shared",
+    "Cooldown.Category"
+  ]
+}

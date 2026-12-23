@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use actor_runtime::effects::EffectOwnership;
 use actor_runtime::prelude::*;
 use actor_runtime::{CallbackRegistry, load_actor_runtime, prototype};
 use bevy::prelude::*;
@@ -3570,4 +3571,134 @@ fn schedule_compaction_preserves_event_order() {
     assert_eq!(schedule.pending(), 0);
     assert_eq!(schedule.live(), 0);
     assert_eq!(schedule.stale(), 0);
+}
+
+#[test]
+fn protected_effects_survive_dispel_and_clear_but_can_be_explicitly_removed() {
+    let mut app = custom_app(|attrs, tags| {
+        let frozen = tags.id("State.Frozen").unwrap();
+        EffectRegistry::builder(attrs, tags)
+            .effect(
+                EffectDefinitionBuilder::new("public_freeze")
+                    .infinite()
+                    .effect_tag(frozen),
+            )
+            .effect(
+                EffectDefinitionBuilder::new("protected_freeze")
+                    .infinite()
+                    .effect_tag(frozen)
+                    .ownership(EffectOwnership::Protected),
+            )
+            .build()
+            .unwrap()
+    });
+    let mut order = ActorProducer::new(7);
+    let target = spawn_sets(&mut app);
+    let public = effect_id(&app, "public_freeze");
+    let protected = effect_id(&app, "protected_freeze");
+    assert_eq!(
+        app.world()
+            .resource::<EffectRegistry>()
+            .get(public)
+            .unwrap()
+            .ownership,
+        EffectOwnership::Public
+    );
+    assert_eq!(
+        app.world()
+            .resource::<EffectRegistry>()
+            .get(protected)
+            .unwrap()
+            .ownership,
+        EffectOwnership::Protected
+    );
+
+    apply(&mut app, target, &mut order, public, None);
+    apply(&mut app, target, &mut order, protected, None);
+    tick(&mut app);
+    assert_eq!(app.world().get::<ActiveEffects>(target).unwrap().len(), 2);
+
+    let query = TagQuery::from_tags(
+        app.world().resource::<ActorRuntime>().tag_registry(),
+        ["State.Frozen"],
+    )
+    .unwrap();
+    request(
+        &mut app,
+        target,
+        order.next_order(),
+        EffectCommand::Dispel { query },
+    );
+    tick(&mut app);
+    let active = app.world().get::<ActiveEffects>(target).unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(active_for(&app, target, public).is_none());
+    assert!(active_for(&app, target, protected).is_some());
+
+    apply(&mut app, target, &mut order, public, None);
+    tick(&mut app);
+    assert_eq!(app.world().get::<ActiveEffects>(target).unwrap().len(), 2);
+    request(&mut app, target, order.next_order(), EffectCommand::Clear);
+    tick(&mut app);
+    let active = app.world().get::<ActiveEffects>(target).unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(active_for(&app, target, public).is_none());
+    assert!(active_for(&app, target, protected).is_some());
+
+    let instance = instance_for(&app, target, protected).unwrap();
+    remove(&mut app, target, &mut order, instance);
+    tick(&mut app);
+    assert!(active_for(&app, target, protected).is_none());
+    assert_eq!(app.world().get::<ActiveEffects>(target).unwrap().len(), 0);
+}
+
+#[test]
+fn registry_builder_from_registry_preserves_ids_and_resolves_appended_names() {
+    let runtime = prototype().unwrap();
+    let attrs = runtime.attribute_registry();
+    let tags = runtime.tag_registry();
+    let base = EffectRegistry::builder(attrs, tags)
+        .effect(EffectDefinitionBuilder::new("alpha").infinite())
+        .effect(
+            EffectDefinitionBuilder::new("beta")
+                .infinite()
+                .ownership(EffectOwnership::Protected),
+        )
+        .build()
+        .unwrap();
+    let alpha = base.id("alpha").unwrap();
+    let beta = base.id("beta").unwrap();
+    assert_eq!(base.len(), 2);
+    assert_eq!(alpha.index(), 0);
+    assert_eq!(beta.index(), 1);
+
+    let extended = EffectRegistryBuilder::from_registry(&base)
+        .effect(EffectDefinitionBuilder::new("gamma").infinite())
+        .build()
+        .unwrap();
+    assert_eq!(extended.len(), 3);
+    assert_eq!(extended.id("alpha"), Some(alpha));
+    assert_eq!(extended.id("beta"), Some(beta));
+    assert_eq!(extended.name(alpha), Some("alpha"));
+    assert_eq!(extended.name(beta), Some("beta"));
+    assert_eq!(
+        extended.get(beta).unwrap().ownership,
+        EffectOwnership::Protected
+    );
+    assert_eq!(extended.definitions()[0].id, alpha);
+    assert_eq!(extended.definitions()[1].id, beta);
+    let gamma = extended.id("gamma").expect("appended name resolves");
+    assert_eq!(gamma.index(), 2);
+    assert_eq!(extended.name(gamma), Some("gamma"));
+    assert_eq!(
+        extended.get(gamma).unwrap().ownership,
+        EffectOwnership::Public
+    );
+    assert_eq!(base.len(), 2);
+    assert_eq!(base.id("gamma"), None);
+
+    let duplicate = EffectRegistryBuilder::from_registry(&base)
+        .effect(EffectDefinitionBuilder::new("alpha").infinite())
+        .build();
+    assert!(duplicate.is_err());
 }

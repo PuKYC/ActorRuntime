@@ -36,6 +36,8 @@ pub struct ActorBuilder {
     tags: crate::tags::TagRegistry,
     #[cfg(feature = "effects")]
     effects: crate::effects::EffectRegistry,
+    #[cfg(feature = "ability-gameplay")]
+    gameplay_abilities: Vec<crate::ability_gameplay::GameplayAbilityBuilder>,
 }
 
 impl ActorBuilder {
@@ -54,6 +56,8 @@ impl ActorBuilder {
             tags: crate::tags::TagRegistry::default(),
             #[cfg(feature = "effects")]
             effects: crate::effects::EffectRegistry::default(),
+            #[cfg(feature = "ability-gameplay")]
+            gameplay_abilities: Vec::new(),
         }
     }
 
@@ -75,6 +79,26 @@ impl ActorBuilder {
     #[cfg(feature = "effects")]
     pub fn effects(mut self, effects: crate::effects::EffectRegistry) -> Self {
         self.effects = effects;
+        self
+    }
+
+    /// Attach one gameplay ability declaration linked to an existing ability name.
+    #[cfg(feature = "ability-gameplay")]
+    pub fn gameplay_ability(
+        mut self,
+        ability: crate::ability_gameplay::GameplayAbilityBuilder,
+    ) -> Self {
+        self.gameplay_abilities.push(ability);
+        self
+    }
+
+    /// Attach several gameplay ability declarations in deterministic order.
+    #[cfg(feature = "ability-gameplay")]
+    pub fn gameplay_abilities(
+        mut self,
+        abilities: impl IntoIterator<Item = crate::ability_gameplay::GameplayAbilityBuilder>,
+    ) -> Self {
+        self.gameplay_abilities.extend(abilities);
         self
     }
 
@@ -340,6 +364,8 @@ impl ActorBuilder {
             tags: self.tags,
             #[cfg(feature = "effects")]
             effects: self.effects,
+            #[cfg(feature = "ability-gameplay")]
+            gameplay_abilities: self.gameplay_abilities,
         })
     }
 }

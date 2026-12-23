@@ -1,0 +1,428 @@
+//! Read-only compiled gameplay ability registry.
+
+use std::{collections::BTreeMap, fmt, sync::Arc};
+
+use crate::{
+    AbilityId, AttributeKind, AttributeRegistry, EffectId, EffectRegistry, TagId, TagRegistry,
+    effects::{
+        EffectCleanup, EffectDefinitionBuilder, EffectOwnership, EffectRegistryBuilder, StackScope,
+        StackingPolicy,
+    },
+};
+
+use super::definition::{
+    AbilityCost, AbilityEffectBinding, AbilityEffectTrigger, AbilityRequirements,
+    AbilityTargetPolicy, CooldownKind, CooldownSpec, CooldownStartTiming, CostTiming,
+    GameplayAbilityBuilder, GameplayAbilityDefinition, PeriodicAbility,
+};
+
+/// Build-time error for gameplay ability declarations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GameplayAbilityBuildError {
+    ability: String,
+    message: String,
+}
+
+impl GameplayAbilityBuildError {
+    fn new(ability: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ability: ability.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn ability(&self) -> &str {
+        &self.ability
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for GameplayAbilityBuildError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "gameplay ability `{}`: {}",
+            self.ability, self.message
+        )
+    }
+}
+
+impl std::error::Error for GameplayAbilityBuildError {}
+
+/// Fully resolved cooldown lookup key. Independent cooldowns include the
+/// owning ability so each ability gets its own deadline.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ResolvedCooldownKey {
+    Ability(AbilityId),
+    Shared(TagId),
+    Global,
+    Category(TagId),
+}
+
+/// One compiled cooldown rule owned by an ability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CooldownRule {
+    pub ability: AbilityId,
+    pub kind: CooldownKind,
+    pub key: ResolvedCooldownKey,
+    pub ticks: u64,
+    pub start_timing: CooldownStartTiming,
+    /// Internal protected effect definition carrying this cooldown's duration.
+    pub effect_name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct GameplayAbilityRegistryInner {
+    definitions: Vec<Option<GameplayAbilityDefinition>>,
+    rules: Vec<CooldownRule>,
+    rules_by_ability: Vec<Vec<usize>>,
+}
+
+/// Shared, immutable registry of gameplay ability definitions.
+#[derive(Clone, Debug, Default, bevy::prelude::Resource)]
+pub struct GameplayAbilityRegistry {
+    inner: Arc<GameplayAbilityRegistryInner>,
+}
+
+impl GameplayAbilityRegistry {
+    pub fn get(&self, ability: AbilityId) -> Option<&GameplayAbilityDefinition> {
+        self.inner.definitions.get(ability.index())?.as_ref()
+    }
+
+    pub fn definition(&self, ability: AbilityId) -> Option<&GameplayAbilityDefinition> {
+        self.get(ability)
+    }
+
+    pub fn contains(&self, ability: AbilityId) -> bool {
+        self.get(ability).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.definitions.iter().flatten().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &GameplayAbilityDefinition> {
+        self.inner.definitions.iter().flatten()
+    }
+
+    pub fn definitions(&self) -> impl Iterator<Item = &GameplayAbilityDefinition> {
+        self.iter()
+    }
+
+    /// Iterate cooldown rules owned by one ability.
+    pub fn cooldown_rules(&self, ability: AbilityId) -> impl Iterator<Item = &CooldownRule> + '_ {
+        self.cooldown_rule_indices(ability)
+            .iter()
+            .filter_map(|&index| self.cooldown_rule(index))
+    }
+
+    pub fn cooldown_rule_indices(&self, ability: AbilityId) -> &[usize] {
+        self.inner
+            .rules_by_ability
+            .get(ability.index())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn cooldown_rule(&self, index: usize) -> Option<&CooldownRule> {
+        self.inner.rules.get(index)
+    }
+
+    pub fn all_cooldown_rules(&self) -> &[CooldownRule] {
+        &self.inner.rules
+    }
+}
+
+/// Prepared registry plus the protected effects that must be appended to the
+/// runtime's effect registry before the registry is finalized.
+pub(crate) struct PreparedGameplayRegistry {
+    registry: GameplayAbilityRegistry,
+    cooldown_effects: Vec<EffectDefinitionBuilder>,
+}
+
+impl PreparedGameplayRegistry {
+    pub(crate) fn cooldown_effects(&self) -> &[EffectDefinitionBuilder] {
+        &self.cooldown_effects
+    }
+
+    pub(crate) fn finish(self) -> GameplayAbilityRegistry {
+        self.registry
+    }
+
+    pub(crate) fn extend_effect_registry(
+        cooldown_effects: &[EffectDefinitionBuilder],
+        effects: &EffectRegistry,
+    ) -> Result<EffectRegistry, crate::effects::EffectBuildError> {
+        let mut builder = EffectRegistryBuilder::from_registry(effects);
+        for declaration in cooldown_effects {
+            builder = builder.effect(declaration.clone());
+        }
+        builder.build()
+    }
+}
+
+fn resolved_key(ability: AbilityId, kind: CooldownKind) -> ResolvedCooldownKey {
+    match kind {
+        CooldownKind::Independent => ResolvedCooldownKey::Ability(ability),
+        CooldownKind::Shared(tag) => ResolvedCooldownKey::Shared(tag),
+        CooldownKind::Global => ResolvedCooldownKey::Global,
+        CooldownKind::Category(tag) => ResolvedCooldownKey::Category(tag),
+    }
+}
+
+fn validate_attribute(
+    ability: &str,
+    attributes: &AttributeRegistry,
+    id: crate::AttributeId,
+) -> Result<(), GameplayAbilityBuildError> {
+    if attributes.get(id).is_none() {
+        return Err(GameplayAbilityBuildError::new(
+            ability,
+            format!("unknown attribute {:?}", id),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tags(
+    ability: &str,
+    tags: &TagRegistry,
+    query: &crate::TagQuery,
+) -> Result<(), GameplayAbilityBuildError> {
+    if let Some(index) = query.ones().find(|&index| index >= tags.len()) {
+        return Err(GameplayAbilityBuildError::new(
+            ability,
+            format!("tag query references unknown tag index {index}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_effects(
+    ability: &str,
+    effects: &EffectRegistry,
+    bindings: &[AbilityEffectBinding],
+) -> Result<(), GameplayAbilityBuildError> {
+    for binding in bindings {
+        if effects.get(binding.effect).is_none() {
+            return Err(GameplayAbilityBuildError::new(
+                ability,
+                format!("unknown effect {:?}", binding.effect),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_periodic(
+    ability: &str,
+    periodic: &Option<PeriodicAbility>,
+    costs: &[AbilityCost],
+    bindings: &[AbilityEffectBinding],
+) -> Result<(), GameplayAbilityBuildError> {
+    let has_periodic_cost = costs.iter().any(|cost| cost.timing == CostTiming::Periodic);
+    if has_periodic_cost && periodic.is_none() {
+        return Err(GameplayAbilityBuildError::new(
+            ability,
+            "periodic costs require a periodic interval",
+        ));
+    }
+    if let Some(periodic) = periodic {
+        if periodic.interval_ticks == 0 {
+            return Err(GameplayAbilityBuildError::new(
+                ability,
+                "periodic interval must be greater than zero",
+            ));
+        }
+        for binding in &periodic.effects {
+            if binding.trigger != AbilityEffectTrigger::Periodic {
+                return Err(GameplayAbilityBuildError::new(
+                    ability,
+                    "periodic effects must use the Periodic trigger",
+                ));
+            }
+        }
+    } else if bindings
+        .iter()
+        .any(|binding| binding.trigger == AbilityEffectTrigger::Periodic)
+    {
+        return Err(GameplayAbilityBuildError::new(
+            ability,
+            "Periodic effect bindings require a periodic interval",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_gameplay_registry(
+    declarations: Vec<GameplayAbilityBuilder>,
+    ability_ids: &BTreeMap<String, AbilityId>,
+    ability_count: usize,
+    attributes: &AttributeRegistry,
+    tags: &TagRegistry,
+    effects: &EffectRegistry,
+) -> Result<PreparedGameplayRegistry, GameplayAbilityBuildError> {
+    let mut definitions: Vec<Option<GameplayAbilityDefinition>> =
+        (0..ability_count).map(|_| None).collect();
+    let mut rules: Vec<CooldownRule> = Vec::new();
+    let mut rules_by_ability: Vec<Vec<usize>> = vec![Vec::new(); ability_count];
+    let mut cooldown_effects = Vec::new();
+
+    for declaration in declarations {
+        let super::definition::GameplayAbilityBuilderParts {
+            ability: name,
+            tags: identity_tags,
+            requirements,
+            costs,
+            periodic,
+            cooldowns,
+            target,
+            effects: bindings,
+        } = declaration.into_parts();
+        let Some(&ability) = ability_ids.get(&name) else {
+            return Err(GameplayAbilityBuildError::new(
+                &name,
+                "references an unknown ability",
+            ));
+        };
+        if definitions[ability.index()].is_some() {
+            return Err(GameplayAbilityBuildError::new(
+                &name,
+                "duplicate gameplay definition for this ability",
+            ));
+        }
+        validate_tags(&name, tags, &requirements.tags.required_all)?;
+        validate_tags(&name, tags, &requirements.tags.required_any)?;
+        validate_tags(&name, tags, &requirements.tags.blocked)?;
+        for tag in &identity_tags {
+            if tags.get(*tag).is_none() {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    format!("unknown tag {:?}", tag),
+                ));
+            }
+        }
+        for requirement in requirements.attributes.iter() {
+            validate_attribute(&name, attributes, requirement.attribute)?;
+            if !requirement.value.is_finite() {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    "attribute requirement value must be finite",
+                ));
+            }
+            if requirement.percent_of_max && (requirement.value < 0.0 || requirement.value > 100.0)
+            {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    "percentage attribute requirement must be in 0..=100",
+                ));
+            }
+        }
+        for cost in &costs {
+            let Some(definition) = attributes.get(cost.attribute) else {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    format!("cost references unknown attribute {:?}", cost.attribute),
+                ));
+            };
+            if definition.kind != AttributeKind::Resource {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    format!("cost attribute {:?} is not a resource", cost.attribute),
+                ));
+            }
+            if !cost.amount.is_finite() || cost.amount < 0.0 {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    "cost amount must be finite and non-negative",
+                ));
+            }
+        }
+        validate_effects(&name, effects, &bindings)?;
+        if let Some(periodic) = &periodic {
+            validate_effects(&name, effects, &periodic.effects)?;
+        }
+        validate_periodic(&name, &periodic, &costs, &bindings)?;
+
+        let mut compiled_cooldowns = Vec::with_capacity(cooldowns.len());
+        for (index, spec) in cooldowns.iter().enumerate() {
+            if spec.ticks == 0 {
+                return Err(GameplayAbilityBuildError::new(
+                    &name,
+                    "cooldown ticks must be greater than zero",
+                ));
+            }
+            match spec.kind {
+                CooldownKind::Shared(tag) | CooldownKind::Category(tag) => {
+                    if tags.get(tag).is_none() {
+                        return Err(GameplayAbilityBuildError::new(
+                            &name,
+                            format!("cooldown references unknown tag {:?}", tag),
+                        ));
+                    }
+                }
+                CooldownKind::Independent | CooldownKind::Global => {}
+            }
+            let effect_name = format!("__actor_runtime.ability_gameplay.cooldown.{name}.{index}");
+            let key = resolved_key(ability, spec.kind);
+            let rule_index = rules.len();
+            rules.push(CooldownRule {
+                ability,
+                kind: spec.kind,
+                key,
+                ticks: spec.ticks,
+                start_timing: spec.start_timing,
+                effect_name: effect_name.clone(),
+            });
+            rules_by_ability[ability.index()].push(rule_index);
+            cooldown_effects.push(
+                EffectDefinitionBuilder::new(effect_name)
+                    .ticks(spec.ticks)
+                    .stacking(StackingPolicy::Replace)
+                    .scope(StackScope::ByTarget)
+                    .ownership(EffectOwnership::Protected)
+                    .cleanup(EffectCleanup::default()),
+            );
+            compiled_cooldowns.push(*spec);
+        }
+
+        definitions[ability.index()] = Some(GameplayAbilityDefinition {
+            ability,
+            tags: identity_tags.into_boxed_slice(),
+            requirements: AbilityRequirements {
+                tags: requirements.tags,
+                attributes: requirements.attributes,
+            },
+            costs: costs.into_boxed_slice(),
+            periodic: periodic.map(|periodic| PeriodicAbility {
+                interval_ticks: periodic.interval_ticks,
+                effects: periodic.effects,
+            }),
+            cooldowns: compiled_cooldowns.into_boxed_slice(),
+            target,
+            effects: bindings.into_boxed_slice(),
+        });
+    }
+
+    Ok(PreparedGameplayRegistry {
+        registry: GameplayAbilityRegistry {
+            inner: Arc::new(GameplayAbilityRegistryInner {
+                definitions,
+                rules,
+                rules_by_ability,
+            }),
+        },
+        cooldown_effects,
+    })
+}
+
+impl CooldownSpec {
+    pub(crate) fn _ensure_types_used(_: AbilityTargetPolicy, _: EffectId) {}
+}

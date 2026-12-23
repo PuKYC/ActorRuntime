@@ -73,6 +73,8 @@ fn ability_runtime(abilities: Vec<(&str, AbilityDef)>) -> ActorRuntime {
     use StateKind::{Atomic, Compound, Parallel};
     compile(Definition {
         machine_id: "probe".into(),
+        #[cfg(feature = "ability-gameplay")]
+        gameplay_abilities: Vec::new(),
         capabilities,
         abilities: abilities
             .into_iter()
@@ -525,6 +527,8 @@ fn revoking_ability_requirements_falls_back_and_releases_contributions() {
     };
     let runtime = compile(Definition {
         machine_id: "probe".into(),
+        #[cfg(feature = "ability-gameplay")]
+        gameplay_abilities: Vec::new(),
         capabilities: ["focus", "fly"].map(str::to_owned).to_vec(),
         abilities: vec![("buff".into(), buff)],
         events: [

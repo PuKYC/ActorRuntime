@@ -24,6 +24,17 @@ impl AbilityDef {
     pub(crate) fn contributes(&self) -> bool {
         !self.blocks.is_empty() || self.modifiers != MovementModifiers::default()
     }
+
+    /// Whether a repeat request can have a phase transition from any phase.
+    pub(crate) fn supports_repeat(&self) -> bool {
+        [
+            AbilityPhase::Preparing,
+            AbilityPhase::Executing,
+            AbilityPhase::Recovering,
+        ]
+        .into_iter()
+        .any(|phase| self.spec.repeat_transition(phase).is_some())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,5 +69,11 @@ impl AbilityRegistry {
     pub(crate) fn repeat_allowed(&self, id: AbilityId, phase: AbilityPhase) -> bool {
         self.get(id)
             .is_some_and(|def| def.spec.repeat_transition(phase).is_some())
+    }
+
+    /// Whether the ability's repeat policy admits a repeat transition in any
+    /// phase (charge preparation, channel/toggle execution).
+    pub(crate) fn supports_repeat(&self, id: AbilityId) -> bool {
+        self.get(id).is_some_and(AbilityDef::supports_repeat)
     }
 }

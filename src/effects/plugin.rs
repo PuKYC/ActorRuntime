@@ -7,6 +7,15 @@ use crate::{
     SourceTokenAllocator,
 };
 
+/// Ordered effect processing sets inside [`ActorSet::ApplyEffects`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EffectSet {
+    /// Collect this tick's effect requests into deterministic order.
+    CollectRequests,
+    /// Apply collected requests and lifecycle cleanup.
+    ApplyEffects,
+}
+
 use super::metrics;
 use super::{
     EffectCounters, EffectEvent, EffectPerfStats, EffectRequest, EffectSchedule,
@@ -89,13 +98,18 @@ impl Plugin for EffectPlugin {
                 .allocate_producer();
             app.insert_resource(EffectPermissionProducer(ActorProducer::new(producer)));
         }
+        app.configure_sets(
+            FixedUpdate,
+            (EffectSet::CollectRequests, EffectSet::ApplyEffects)
+                .chain()
+                .in_set(ActorSet::ApplyEffects),
+        );
         app.add_systems(
             FixedUpdate,
             (
                 pre_collect_effects.in_set(ActorSet::PreCollect),
-                (collect_effect_requests, apply_effects)
-                    .chain()
-                    .in_set(ActorSet::ApplyEffects),
+                collect_effect_requests.in_set(EffectSet::CollectRequests),
+                apply_effects.in_set(EffectSet::ApplyEffects),
             ),
         );
     }

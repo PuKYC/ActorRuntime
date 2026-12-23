@@ -124,9 +124,16 @@ pub enum ActorEvent {
     Swim,
     LeaveWater,
     RequestAbility(AbilityId),
+    /// Cancel the currently active ability action, if any. No active action is
+    /// a harmless no-op. Otherwise this performs the same cleanup as a normal
+    /// ability finish, including emitting `ActionStopped`.
+    CancelAbility,
     Die,
     Revive,
-    Custom { id: EventId, payload: u64 },
+    Custom {
+        id: EventId,
+        payload: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

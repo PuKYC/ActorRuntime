@@ -1,0 +1,9 @@
+{
+  "id": "actor",
+  "grant_capabilities": [
+    "skill"
+  ],
+  "enable_states": [
+    "actor.action.executing"
+  ]
+}

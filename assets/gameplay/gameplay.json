@@ -1,0 +1,121 @@
+{
+  "gameplay_abilities": [
+    {
+      "ability": "instant",
+      "costs": [
+        {
+          "attribute": "Mana",
+          "amount": 5,
+          "timing": "execute"
+        }
+      ],
+      "cooldowns": [
+        {
+          "kind": "independent",
+          "ticks": 3
+        }
+      ],
+      "effects": [
+        {
+          "trigger": "execute",
+          "effect": "guard_mark",
+          "target": "caster"
+        }
+      ]
+    },
+    {
+      "ability": "cast",
+      "tags": [
+        "Cooldown.Shared"
+      ],
+      "requirements": {
+        "required_all": [
+          "State.Ready"
+        ],
+        "attributes": [
+          {
+            "attribute": "Attack",
+            "comparison": "at_least",
+            "value": 10
+          }
+        ]
+      },
+      "costs": [
+        {
+          "attribute": "Mana",
+          "amount": 10,
+          "timing": "execute"
+        }
+      ],
+      "cooldowns": [
+        {
+          "kind": "shared",
+          "tag": "Cooldown.Shared",
+          "ticks": 4,
+          "timing": "execute"
+        }
+      ],
+      "effects": [
+        {
+          "trigger": "execute",
+          "effect": "battle_focus",
+          "target": "caster",
+          "remove_on_end": true
+        }
+      ]
+    },
+    {
+      "ability": "channel",
+      "periodic": {
+        "ticks": 2,
+        "effects": [
+          {
+            "trigger": "periodic",
+            "effect": "renew",
+            "target": "caster"
+          }
+        ]
+      },
+      "costs": [
+        {
+          "attribute": "Mana",
+          "amount": 2,
+          "timing": "periodic"
+        }
+      ],
+      "cooldowns": [
+        {
+          "kind": "category",
+          "tag": "Cooldown.Category",
+          "ticks": 6,
+          "timing": "start"
+        }
+      ]
+    },
+    {
+      "ability": "alt",
+      "requirements": {
+        "attributes": [
+          {
+            "attribute": "Mana",
+            "comparison": "at_least",
+            "percent_of_max": 50
+          }
+        ]
+      },
+      "target": {
+        "required": true,
+        "allow_self": false,
+        "require_alive": true
+      },
+      "effects": [
+        {
+          "trigger": "start",
+          "effect": "battle_focus",
+          "target": "target",
+          "remove_on_end": false
+        }
+      ]
+    }
+  ]
+}

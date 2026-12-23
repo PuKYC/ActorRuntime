@@ -4,17 +4,19 @@
 
 ## 运行
 
-当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.4.8（Dynamic Effect Scheduling Regression Fixes）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
+当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.5.3（Gameplay Ability Layer）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
 
 使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
 ```sh
 cargo run --locked --example demo
+cargo run --locked --example gameplay_abilities --features ability-gameplay
 cargo test --locked
 cargo test --locked --no-default-features
 cargo test --locked --features parallel-dispatch
 cargo test --locked --no-default-features --features parallel-dispatch
 cargo test --locked --no-default-features --features effects
+cargo test --locked --no-default-features --features ability-gameplay
 cargo test --locked --all-features
 cargo test --locked --doc
 cargo fmt --all -- --check
@@ -29,13 +31,13 @@ Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorS
 
 扩展公共 API 的补充：`ActorProducer` 为每个逻辑生产者维护单调序号并直接生成 `ActorOrder`；`ExtensionIdAllocator::allocate_source_token_allocator()` 为需要在运行时动态创建权限来源的插件预留互不相交的 `SourceToken` 命名空间，插件只需持有自己的 `SourceTokenAllocator`，分配结果不依赖 Bevy 系统调度顺序。`ActorSet` 标记为 `#[non_exhaustive]`，旧代码若对它做无通配符的穷举 `match` 需要补 `_ =>`，作为 Bevy `SystemSet` 使用则不受影响。
 
-默认启用 `assets-json`、`attributes`、`tags`；`effects`（依赖 `attributes` 与 `tags`）是独立可选模块，包含在 `full` 中。关闭默认 feature 后，JSON 加载器及其依赖不会编译，但 `ActorBuilder`、typed 图、`spawn_actor` 和 `ActorRuntimePlugin` 仍可用；[tests/builder.rs](<tests/builder.rs>) 覆盖这条路径。
+默认启用 `assets-json`、`attributes`、`tags`；`effects`（依赖 `attributes` 与 `tags`）和 `ability-gameplay`（依赖 `attributes`、`tags` 与 `effects`）是独立可选模块，包含在 `full` 中但不进入 `default`。关闭默认 feature 后，JSON 加载器及其依赖不会编译，但 `ActorBuilder`、typed 图、`spawn_actor` 和 `ActorRuntimePlugin` 仍可用；[tests/builder.rs](<tests/builder.rs>) 覆盖这条路径，未启用 `ability-gameplay` 或未声明 Gameplay 定义的技能始终保持原有行为。
 
 ## 持续性能基准
 
 [GitHub Actions 性能工作流](<.github/workflows/performance.yml>)在 PR 中配对测试基线与候选版本，推送到 `main` 时记录该版本，也可手动触发。在 Actions → Performance 的 Summary 查看延迟与分配，下载 Artifact 查看每次运行的 CSV。[测试口径与本地复现](<PERFORMANCE.md#github-actions-持续性能基准>)。
 
-[CI](<.github/workflows/ci.yml>)除六组 feature 组合的测试与 Clippy 外，还运行文档测试（README 与 EXTENDING 中的可运行示例）、`cargo doc -D warnings`、可运行示例以及 Rust 1.95.0 最低版本检查。
+[CI](<.github/workflows/ci.yml>)除七组 feature 组合的测试与 Clippy 外，还运行文档测试（README 与 EXTENDING 中的可运行示例）、`cargo doc -D warnings`、可运行示例以及 Rust 1.95.0 最低版本检查。
 
 ## 接入 Bevy
 
@@ -97,7 +99,7 @@ app.add_plugins(ActorRuntimePlugin)
 
 `effects` 是建立在 `attributes` 与 `tags` 之上的可选持续效果模块（`effects = ["attributes", "tags"]`，不进入 `default`）：它把时长、周期执行、独立来源、叠加策略、效果标签、权限限制、净化与生命周期清理统一到数据驱动的 Effect 定义中，不需要为每种 Buff/Debuff/装备编写专门 Rust 系统。`EffectPlugin` 可自动安装缺失的 `AttributePlugin` / `TagPlugin`，从 `ActorRuntime` 或独立 `EffectRegistry` 资源读取构建期已解析为强类型 ID 的定义，并预留自己的来源 token 命名空间。
 
-- **定义与实例**：`EffectDefinition` 使用 `DurationPolicy::{Instant, Duration { ticks }, Infinite}`、可选 `PeriodPolicy { ticks, execute_on_apply, failure_policy }`、`ExecutionScaling::{Fixed, PerStack}`、`EffectModifier`（复用属性模块的 `ModifierOp` 管线）、`EffectExecution::{Consume, Restore}`、`StackingPolicy::{Independent, Refresh, Replace, Stack { max_stacks, refresh_duration }}`、`StackScope::{ByTarget, ByInstigator}`、`EffectRequirements`、`EffectPermissions` 与 `EffectCleanup`。`effect_tags` 用于识别/净化效果，`granted_tags` 才是授予目标的标签；每条活跃实例保存在 `ActiveEffects` 组件中，记录唯一 `EffectInstanceId`、来源 token、`start_tick`、`expire_tick`、`next_period_tick` 与代次。
+- **定义与实例**：`EffectDefinition` 使用 `id`、`ownership: EffectOwnership::{Public, Protected}`（默认 `Public`；`Protected` 跳过 `Dispel` / `Clear`，仍允许显式 `Remove` 与生命周期清理）、`DurationPolicy::{Instant, Duration { ticks }, Infinite}`、可选 `PeriodPolicy { ticks, execute_on_apply, failure_policy }`、`ExecutionScaling::{Fixed, PerStack}`、`EffectModifier`（复用属性模块的 `ModifierOp` 管线）、`EffectExecution::{Consume, Restore}`、`StackingPolicy::{Independent, Refresh, Replace, Stack { max_stacks, refresh_duration }}`、`StackScope::{ByTarget, ByInstigator}`、`EffectRequirements`、`EffectPermissions` 与 `EffectCleanup`。`effect_tags` 用于识别/净化效果，`granted_tags` 才是授予目标的标签；每条活跃实例保存在 `ActiveEffects` 组件中，记录唯一 `EffectInstanceId`、来源 token、`start_tick`、`expire_tick`、`next_period_tick` 与代次。
 - **确定性时序**：插件系统进入 `ActorSet::PreCollect` 与 `ActorSet::ApplyEffects`，每 Tick 顺序为：清理失效/死亡/失去施加者的效果 → 自然到期 → 周期执行 → 按 `(target, ActorOrder)` 处理请求 → 更新可逆贡献 → 在 `PostEffects` 结算属性。生命周期为半开区间 `[start_tick, expire_tick)`，到期 Tick 不执行周期；新 Apply 在本 Tick 即生效。Refresh/重复施加保持 Override 排序稳定并推进代次，旧截止项通过代次校验忽略，`EffectSchedule` 中的过期项采用惰性清理；当待处理项超过 4096 且超过活跃截止项 4 倍时，`EffectSchedule::compact` 按实例、代次与 Tick 自适应压缩，长期高频刷新下过期项保持有界。同一目标上重复 `(target, ActorOrder)` 的请求组会整体拒绝，Apply 请求按确定性顺序收到 `Rejected(EffectError::DuplicateOrder)`，结果不受到达顺序影响。
 - **可逆修饰与永久执行**：Modifier 是持续的可逆贡献，每个修饰器使用独立子 `SourceToken`，移除/到期/替换/净化时完整撤销并恢复属性；`Consume` / `Restore` 执行的是已经发生的永久属性变化，清理时不会回滚；`ExecutionScaling::PerStack` 按当前层数缩放执行量（Instant 为 1，execute_on_apply 为叠层后的层数，周期执行为当前层数），非有限缩放值会被原子拒绝；`Instant` 只执行一次且不产生持久修饰器、标签或权限。周期执行失败按 `PeriodFailurePolicy::{Remove, SkipAndContinue}` 处理：均发布 `Rejected`，`Remove`（默认）以 `Cleanup` 移除实例，`SkipAndContinue` 跳过本次并在到期前继续调度下一周期且不发布 `PeriodExecuted`。属性/标签与权限仍使用主 `SourceToken`，多来源不会互相撤销。
 - **叠加、标签与权限**：`Refresh` 只刷新到期（默认不重置周期节奏）；`Replace` 先移除旧实例再应用新实例；`Stack` 受上限约束，`Add` / `AddPercent` 按层数线性缩放，`Multiply` 按层数次幂，`Override` 不缩放，标签/权限只贡献一次；叠层时先按目标层数预检修饰器与执行，执行失败会回滚修饰器变化且不更新层数。权限通过核心 `CapabilityMessage` 写入并在下一 Tick `Dispatch` 生效；单 Tick 控制效果在 `PreCollect` 过期时延迟到本 Tick 的 `ApplyEffects` 再撤销权限，确保至少获得一次受限的分派机会。
@@ -105,6 +107,20 @@ app.add_plugins(ActorRuntimePlugin)
 - **JSON 与示例**：manifest 支持 `effect_files`，字段名在加载期解析并校验；周期支持 `failure_policy`（`Remove` / `SkipAndContinue`），效果支持 `execution_scaling`（`Fixed` / `PerStack`）。演示定义位于 [effects.json](<assets/demo/effects.json>)，效果识别标签位于 [effect_tags.json](<assets/demo/effect_tags.json>)（`freeze`：180 Tick 独立来源、授予 `State.Frozen`、禁止 walk/attack 并覆盖移速；`poison`：300 Tick、每 60 Tick 消耗生命、按施加者独立叠加至 5 层、可净化；`flame_sword`：无限穿戴，两条可逆攻击修饰器）。完整 JSON 验收场景见 [gameplay_data.rs](<examples/gameplay_data.rs>)：`cargo run --locked --example gameplay_data --features effects`。效果模块专测见 [tests/effects.rs](<tests/effects.rs>)，性能场景与基线见 [effect_perf.rs](<examples/effect_perf.rs>) 和 [PERFORMANCE.md](<PERFORMANCE.md>)（含 500/1000 与 10,000/500 采样、配对 A/B 与分阶段数据）；可选 `perf-effects` feature 启用 `EffectPerfStats` 分阶段耗时与 `EffectCounters` 操作计数，未启用时计时标记不产生开销。
 
 版本演进：v2.4.0 注册表/Instant/时长/无限/Apply/Remove；v2.4.1 来源 token、修饰器、标签与权限；v2.4.2 周期、截止调度与代次；v2.4.3 叠加；v2.4.4 需求过滤/免疫、净化与死亡清理；v2.4.5 JSON 定义、完整验收示例、随机参考模型与串并行差分测试，以及性能基线与热路径优化；v2.4.6 直接移除组件撤销、重复 ActorOrder 原子拒绝、周期失败策略、按层执行缩放、截止队列自适应压缩与万实体压测；v2.4.7 分阶段效果 profiling 与分配计数、运行时模块拆分与缓冲复用、增量截止记账、事件驱动生命周期清理/施加者反向索引/实体批量移除、差分压力测试与万实体性能报告；v2.4.8 槽位化截止调度与刷新原地重排、借用式权限校验去重、`TagContribution` 内联标签存储、基准场景修正（周期毒同步/错峰、长时刷新/空闲拆分、分阶段列）与同主机配对 A/B 脚本。详细 API、JSON schema 与默认值见 [EXTENDING.md](<EXTENDING.md>) 的 Gameplay Effect System 章节。
+
+## Gameplay Ability Layer（v2.5.3）
+
+`ability-gameplay`（`ability-gameplay = ["attributes", "tags", "effects"]`，不进入 `default`、包含在 `full` 中）在现有状态机技能生命周期之上接入属性、标签、效果、权限与确定性调度，不引入第二套技能生命周期，也不复制已有存储或队列。源码位于 [src/ability_gameplay/](<src/ability_gameplay/>)，公共类型同时从 `actor_runtime::ability_gameplay`、crate 根与 `prelude`（feature 开启时）导出。
+
+- **插件与构建**：宿主安装 `ActorRuntimePlugin` 与 `GameplayAbilityPlugin`（可自动补装缺失的 `AttributePlugin` / `TagPlugin` / `EffectPlugin`）。`GameplayAbilityRegistry` 与 fluent `GameplayAbilityBuilder` 在构建期把定义绑定到已有 `AbilityId` 并校验所有引用；`ActorBuilder::gameplay_ability(..)` / `gameplay_abilities(..)` 挂接到 `ActorRuntime`，JSON manifest 通过 `gameplay_ability_files`（别名 `gameplay_files` / `ability_gameplay`）或片段内 `gameplay_abilities` 声明，名称解析、校验与 Rust Builder 一致。未声明定义的技能保持旧的 v2.4 行为；`GameplayAbilityState` 仅惰性附加到发起过 Gameplay 请求的 Actor。
+- **请求、事件与失败**：`GameplayAbilityRequest { actor, ability, order, target, expires_tick }`（可用构造器设置目标与过期 Tick）按 `(actor, order)` 确定性处理；`GameplayAbilityEventKind` 发布 `Rejected(AbilityFailureReason)`、`Started`、`Executed`、`PhaseChanged`、`Finished`、`Interrupted(AbilityInterruptReason)`、`CostCommitted`、`CooldownStarted` 与 `EffectTriggered`。失败原因细化到 `UnknownAbility`、`ActorUnavailable`、`AbilityNotGranted`、`StateNotAllowed`、`MissingRequiredTag`、`BlockedTag`、`AttributeRequirementNotMet`、`ResourceInsufficient`、`OnCooldown`、`GlobalCooldown`、`InvalidTarget`、`TargetExpired`、`RequestExpired` 与 `DuplicateOrder`。同一 Actor 同一 Tick 的多条新请求按顺序确定性处理，重复 `(actor, order)` 给出结构化拒绝；串行与并行分派结果一致。
+- **新释放与控制请求（v2.5.1）**：新释放统一检查标签（`required_all` / `required_any` / `blocked`，继承层级由现有 `TagSet` 提供）、属性阈值（`AtLeast` / `GreaterThan` / `AtMost` / `LessThan`，支持 `percent_of_max` 按有效上限百分比）、权限与状态机状态、目标策略（`required` / `allow_self` / `require_alive`）与资源/冷却。施法者已持有同一活跃技能且该技能允许重复（充能释放、引导停止、开关关闭）时，请求视为控制请求，绕过冷却、消耗、标签、属性与目标检查；控制/引导/开关的重复请求经现有 `Recovering` 阶段完成，普通技能活跃期间的新释放被拒绝为 `StateNotAllowed`。
+- **消耗与预留（v2.5.2）**：每个技能可声明多条资源消耗（`AttributeId`、数量、`CostTiming::{Start, Execute, Periodic, End}`）。创建施法时对 `Start` / `Execute` / `End` 消耗做预留；`Periodic` 消耗不在创建时预留或计入 `reserved()` / `committed()`，而是在每次周期到来时另行校验并支付（每次支付发布 `CostCommitted`）。`GameplayAbilityState::reserved(attribute)` 汇总未提交的非周期预留，`available()` 返回 `current - reserved`（下限 0），`committed()` 汇总已提交的非周期消耗。提交前重新校验资源，提交通过现有延迟 `AttributeSet::consume` 完成，并用本 Tick 已花记录避免同 Tick 超支。失败、打断、死亡、despawn、隔离会释放未提交预留；已被打断或死亡取消的技能不会自动退款已提交消耗。周期消耗在周期效果前支付，支付失败则按 `ResourceDepleted` 打断并执行清理。
+- **冷却（v2.5.3）**：支持独立（`Independent`）、按标签共享（`Shared`）、类别（`Category`）与全局（`Global`）冷却，单个技能可声明多条同时存在的冷却规则，开始时机为 `CooldownStartTiming::{Start, Execute, End}`；打断保留已开始的冷却，未到时的冷却不会误触发。冷却实现为 `EffectOwnership::Protected` 的受保护时长效果（名称前缀 `__actor_runtime.ability_gameplay.cooldown.*`），显式 `Remove` 仍可移除，`Dispel` / `Clear` 会跳过受保护效果；同 Tick 多请求、冷却竞争与效果顺序保持确定性。
+- **生命周期效果绑定与清理**：`AbilityEffectBinding` 在 `Start` / `Execute` / `Recover` / `End` / `Stop` / `Periodic` 触发点向施法者或目标施加 Effect，可选 `remove_on_end` 在技能结束时精确移除对应实例。绑定使用受跟踪的内部来源并通过内部绑定索引记录；打断、死亡、despawn 与隔离时通过活跃动作对账和孤立绑定清理撤销活跃动作和绑定效果（不按目标实体消失单独对账），状态丢失（`ActorInstance` 缺失、故障或动作实例不再匹配）报告 `AbilityInterruptReason::StateLost`，死亡报告 `AbilityInterruptReason::Death`。
+- **JSON 与示例**：独立验收数据位于 [assets/gameplay/](<assets/gameplay/>)（`manifest.json`、`states.json`、`archetypes/`、`attributes.json`、`tags.json`、`effects.json`、`gameplay.json`），演示属性条件、共享/类别冷却、周期消耗与效果、目标策略和受保护效果清理。运行 `cargo run --locked --example gameplay_abilities --features ability-gameplay`（[gameplay_abilities.rs](<examples/gameplay_abilities.rs>)）。专项测试见 [tests/ability_gameplay.rs](<tests/ability_gameplay.rs>)，覆盖构建校验、JSON/Builder 等价、旧技能兼容、确定性串/并行、消耗预留提交回滚、周期顺序、多冷却与保护、时机、打断、清理与控制请求。
+- **版本演进**：v2.5.0 插件、注册表/构建与按 `ActionInstanceId` 绑定的运行时及旧技能兼容；v2.5.1 统一释放校验、结构化失败原因、新释放与控制请求区分；v2.5.2 多资源消耗、四类时机、预留/提交复验/回滚与周期顺序；v2.5.3 四类冷却、多冷却并存、三类冷却开始时机、打断保留已开始冷却与受保护冷却效果。
+
 
 ## 扩展 JSON
 

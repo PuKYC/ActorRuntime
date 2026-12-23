@@ -214,6 +214,9 @@ struct Manifest {
     #[serde(default, alias = "effects_file", alias = "effects")]
     #[cfg_attr(not(feature = "effects"), allow(dead_code))]
     effect_files: PathList,
+    #[serde(default, alias = "gameplay_files", alias = "ability_gameplay")]
+    #[cfg_attr(not(feature = "ability-gameplay"), allow(dead_code))]
+    gameplay_ability_files: PathList,
 }
 
 #[cfg(feature = "attributes")]
@@ -754,6 +757,355 @@ impl RawEffect {
     }
 }
 
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGameplayAbilityFile {
+    #[serde(default)]
+    gameplay_abilities: Vec<RawGameplayAbility>,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGameplayAbility {
+    #[serde(alias = "id")]
+    ability: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    requirements: RawGameplayRequirements,
+    #[serde(default)]
+    costs: Vec<RawAbilityCost>,
+    periodic: Option<RawPeriodicAbility>,
+    #[serde(default)]
+    cooldowns: Vec<RawCooldown>,
+    #[serde(default)]
+    target: RawTargetPolicy,
+    #[serde(default)]
+    effects: Vec<RawEffectBinding>,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawGameplayRequirements {
+    #[serde(alias = "required_tags")]
+    required_all: Vec<String>,
+    #[serde(alias = "any_tags")]
+    required_any: Vec<String>,
+    #[serde(alias = "blocked_tags")]
+    blocked: Vec<String>,
+    attributes: Vec<RawAttributeRequirement>,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAttributeRequirement {
+    attribute: String,
+    #[serde(default)]
+    comparison: RawAttributeComparison,
+    value: Option<f32>,
+    #[serde(alias = "percent")]
+    percent_of_max: Option<f32>,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawAttributeComparison {
+    #[default]
+    #[serde(alias = "atleast")]
+    AtLeast,
+    #[serde(alias = "greaterthan")]
+    GreaterThan,
+    #[serde(alias = "atmost")]
+    AtMost,
+    #[serde(alias = "lessthan")]
+    LessThan,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAbilityCost {
+    attribute: String,
+    amount: f32,
+    #[serde(default)]
+    timing: RawCostTiming,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawCostTiming {
+    Start,
+    #[default]
+    Execute,
+    Periodic,
+    End,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPeriodicAbility {
+    #[serde(alias = "interval_ticks")]
+    ticks: Option<u64>,
+    #[serde(alias = "interval_ms")]
+    ms: Option<u64>,
+    #[serde(default)]
+    effects: Vec<RawEffectBinding>,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCooldown {
+    #[serde(default)]
+    kind: RawCooldownKind,
+    tag: Option<String>,
+    ticks: Option<u64>,
+    ms: Option<u64>,
+    #[serde(default)]
+    timing: RawCooldownTiming,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawCooldownKind {
+    #[default]
+    Independent,
+    Shared,
+    Category,
+    Global,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawCooldownTiming {
+    Start,
+    #[default]
+    Execute,
+    End,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTargetPolicy {
+    required: bool,
+    allow_self: bool,
+    require_alive: bool,
+}
+
+#[cfg(feature = "ability-gameplay")]
+impl Default for RawTargetPolicy {
+    fn default() -> Self {
+        Self {
+            required: false,
+            allow_self: true,
+            require_alive: true,
+        }
+    }
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffectBinding {
+    trigger: RawEffectTrigger,
+    effect: String,
+    #[serde(default)]
+    target: RawEffectTarget,
+    #[serde(default = "default_true")]
+    remove_on_end: bool,
+}
+
+#[cfg(feature = "ability-gameplay")]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawEffectTrigger {
+    Start,
+    Execute,
+    Recover,
+    End,
+    Stop,
+    Periodic,
+}
+
+#[cfg(feature = "ability-gameplay")]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawEffectTarget {
+    #[default]
+    Caster,
+    Target,
+}
+
+#[cfg(feature = "ability-gameplay")]
+impl RawGameplayAbility {
+    fn bind(
+        self,
+        at: &Site,
+        attributes: &crate::AttributeRegistry,
+        tags: &crate::TagRegistry,
+        effects: &crate::EffectRegistry,
+    ) -> Result<crate::GameplayAbilityBuilder, LoadError> {
+        let attribute_id = |name: &str, path: &Site| {
+            attributes
+                .id(name)
+                .ok_or_else(|| path.error(format!("unknown attribute {name:?}")))
+        };
+        let tag_id = |name: &str, path: &Site| {
+            tags.id(name)
+                .ok_or_else(|| path.error(format!("unknown tag {name:?}")))
+        };
+
+        let mut builder = crate::GameplayAbilityBuilder::new(self.ability);
+        let tags_at = at.field("tags");
+        for (i, name) in self.tags.iter().enumerate() {
+            builder = builder.tag(tag_id(name, &tags_at.index(i))?);
+        }
+
+        let req_at = at.field("requirements");
+        let required_all = crate::TagQuery::from_tags(tags, &self.requirements.required_all)
+            .map_err(|error| req_at.field("required_all").error(error.to_string()))?;
+        let required_any = crate::TagQuery::from_tags(tags, &self.requirements.required_any)
+            .map_err(|error| req_at.field("required_any").error(error.to_string()))?;
+        let blocked = crate::TagQuery::from_tags(tags, &self.requirements.blocked)
+            .map_err(|error| req_at.field("blocked").error(error.to_string()))?;
+        builder = builder.tag_requirements(
+            crate::AbilityTagRequirements::new()
+                .require_all(required_all)
+                .require_any(required_any)
+                .block(blocked),
+        );
+        for (i, requirement) in self.requirements.attributes.iter().enumerate() {
+            let path = req_at.field("attributes").index(i);
+            let attribute = attribute_id(&requirement.attribute, &path.field("attribute"))?;
+            let comparison = match requirement.comparison {
+                RawAttributeComparison::AtLeast => crate::AttributeComparison::AtLeast,
+                RawAttributeComparison::GreaterThan => crate::AttributeComparison::GreaterThan,
+                RawAttributeComparison::AtMost => crate::AttributeComparison::AtMost,
+                RawAttributeComparison::LessThan => crate::AttributeComparison::LessThan,
+            };
+            let requirement = match (requirement.value, requirement.percent_of_max) {
+                (Some(value), None) => {
+                    crate::AttributeRequirement::new(attribute, comparison, value)
+                }
+                (None, Some(percent)) => {
+                    crate::AttributeRequirement::percent_of_max(attribute, comparison, percent)
+                }
+                (Some(_), Some(_)) => {
+                    return Err(path.error("specify either value or percent_of_max, not both"));
+                }
+                (None, None) => {
+                    return Err(path.error("expected value or percent_of_max"));
+                }
+            };
+            builder = builder.add_attribute_requirement(requirement);
+        }
+
+        for (i, cost) in self.costs.iter().enumerate() {
+            let path = at.field("costs").index(i);
+            let attribute = attribute_id(&cost.attribute, &path.field("attribute"))?;
+            if !cost.amount.is_finite() || cost.amount < 0.0 {
+                return Err(path
+                    .field("amount")
+                    .error("cost amount must be finite and non-negative"));
+            }
+            let timing = match cost.timing {
+                RawCostTiming::Start => crate::CostTiming::Start,
+                RawCostTiming::Execute => crate::CostTiming::Execute,
+                RawCostTiming::Periodic => crate::CostTiming::Periodic,
+                RawCostTiming::End => crate::CostTiming::End,
+            };
+            builder = builder.cost_at(timing, attribute, cost.amount);
+        }
+
+        if let Some(periodic) = self.periodic {
+            let path = at.field("periodic");
+            let ticks = resolve_raw_ticks(periodic.ticks, periodic.ms, &path)?;
+            builder = builder.periodic(ticks);
+            for (i, binding) in periodic.effects.into_iter().enumerate() {
+                let binding =
+                    bind_raw_effect_binding(binding, &path.field("effects").index(i), effects)?;
+                builder = builder.periodic_binding(binding);
+            }
+        }
+
+        for (i, cooldown) in self.cooldowns.iter().enumerate() {
+            let path = at.field("cooldowns").index(i);
+            let ticks = resolve_raw_ticks(cooldown.ticks, cooldown.ms, &path)?;
+            let cooldown_tag = || -> Result<crate::TagId, LoadError> {
+                let name = cooldown.tag.as_deref().ok_or_else(|| {
+                    path.field("tag")
+                        .error("shared and category cooldowns require a tag")
+                })?;
+                tag_id(name, &path.field("tag"))
+            };
+            let kind = match cooldown.kind {
+                RawCooldownKind::Independent => crate::CooldownKind::Independent,
+                RawCooldownKind::Shared => crate::CooldownKind::Shared(cooldown_tag()?),
+                RawCooldownKind::Category => crate::CooldownKind::Category(cooldown_tag()?),
+                RawCooldownKind::Global => crate::CooldownKind::Global,
+            };
+            let timing = match cooldown.timing {
+                RawCooldownTiming::Start => crate::CooldownStartTiming::Start,
+                RawCooldownTiming::Execute => crate::CooldownStartTiming::Execute,
+                RawCooldownTiming::End => crate::CooldownStartTiming::End,
+            };
+            builder = builder.cooldown_at(timing, kind, ticks);
+        }
+
+        builder = builder.target_policy(crate::AbilityTargetPolicy {
+            required: self.target.required,
+            allow_self: self.target.allow_self,
+            require_alive: self.target.require_alive,
+        });
+
+        for (i, binding) in self.effects.into_iter().enumerate() {
+            let binding = bind_raw_effect_binding(binding, &at.field("effects").index(i), effects)?;
+            builder = builder.effect_binding(binding);
+        }
+        Ok(builder)
+    }
+}
+
+#[cfg(feature = "ability-gameplay")]
+fn bind_raw_effect_binding(
+    raw: RawEffectBinding,
+    at: &Site,
+    effects: &crate::EffectRegistry,
+) -> Result<crate::AbilityEffectBinding, LoadError> {
+    let effect = effects.id(&raw.effect).ok_or_else(|| {
+        at.field("effect")
+            .error(format!("unknown effect {:?}", raw.effect))
+    })?;
+    let trigger = match raw.trigger {
+        RawEffectTrigger::Start => crate::AbilityEffectTrigger::Start,
+        RawEffectTrigger::Execute => crate::AbilityEffectTrigger::Execute,
+        RawEffectTrigger::Recover => crate::AbilityEffectTrigger::Recover,
+        RawEffectTrigger::End => crate::AbilityEffectTrigger::End,
+        RawEffectTrigger::Stop => crate::AbilityEffectTrigger::Stop,
+        RawEffectTrigger::Periodic => crate::AbilityEffectTrigger::Periodic,
+    };
+    let target = match raw.target {
+        RawEffectTarget::Caster => crate::AbilityEffectTarget::Caster,
+        RawEffectTarget::Target => crate::AbilityEffectTarget::Target,
+    };
+    Ok(crate::AbilityEffectBinding::new(trigger, effect, target).remove_on_end(raw.remove_on_end))
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Fragment {
@@ -762,6 +1114,9 @@ struct Fragment {
     events: Vec<String>,
     states: Vec<RawState>,
     transitions: Vec<RawTransition>,
+    #[cfg(feature = "ability-gameplay")]
+    #[serde(default)]
+    gameplay_abilities: Vec<RawGameplayAbility>,
 }
 
 #[derive(Deserialize)]
@@ -1049,6 +1404,10 @@ struct Merge {
     effect_defs: Vec<(Site, RawEffect)>,
     #[cfg(feature = "effects")]
     effect_sites: BTreeMap<String, Site>,
+    #[cfg(feature = "ability-gameplay")]
+    gameplay_defs: Vec<(Site, RawGameplayAbility)>,
+    #[cfg(feature = "ability-gameplay")]
+    gameplay_sites: BTreeMap<String, Site>,
 }
 
 impl Merge {
@@ -1076,6 +1435,11 @@ impl Merge {
             self.transitions
                 .declare(&transition.id, at.field("id"), false)?;
             self.transition_defs.push((at, transition));
+        }
+        #[cfg(feature = "ability-gameplay")]
+        for (i, ability) in fragment.gameplay_abilities.into_iter().enumerate() {
+            self.gameplay_defs
+                .push((at.field("gameplay_abilities").index(i), ability));
         }
         Ok(())
     }
@@ -1123,6 +1487,7 @@ impl Merge {
         Ok(registry)
     }
 
+    #[cfg_attr(not(feature = "effects"), allow(unused_mut))]
     fn compile(
         mut self,
         machine: &Site,
@@ -1131,6 +1496,29 @@ impl Merge {
     ) -> Result<ActorRuntime, LoadError> {
         #[cfg(feature = "effects")]
         let effects = self.build_effects(machine)?;
+        #[cfg(feature = "ability-gameplay")]
+        let gameplay_abilities = {
+            let defs = std::mem::take(&mut self.gameplay_defs);
+            let mut sites = BTreeMap::new();
+            let mut builders = Vec::with_capacity(defs.len());
+            for (at, raw) in defs {
+                let name = raw.ability.clone();
+                if !valid_name(&name) {
+                    return Err(at
+                        .field("ability")
+                        .error("ability ID must not be empty or have surrounding whitespace"));
+                }
+                if sites.contains_key(&name) {
+                    return Err(at.field("ability").error(format!(
+                        "duplicate gameplay ability definition for {name:?}"
+                    )));
+                }
+                sites.insert(name, at.clone());
+                builders.push(raw.bind(&at, &self.attributes, &self.tags, &effects)?);
+            }
+            self.gameplay_sites = sites;
+            builders
+        };
         if let Err(error) = validate_event_names(&self.events.ordered) {
             let at = self.events.site(&error.item).unwrap_or(machine);
             return Err(at.error(error.to_string()));
@@ -1175,6 +1563,8 @@ impl Merge {
             tags: self.tags,
             #[cfg(feature = "effects")]
             effects,
+            #[cfg(feature = "ability-gameplay")]
+            gameplay_abilities,
         })
         .map_err(|error| {
             let at = match error.section {
@@ -1191,6 +1581,8 @@ impl Merge {
                 BuildSection::Event => self.events.entries.get(&error.item).map(|(_, site)| site),
                 #[cfg(feature = "effects")]
                 BuildSection::Effect => self.effect_sites.get(&error.item),
+                #[cfg(feature = "ability-gameplay")]
+                BuildSection::GameplayAbility => self.gameplay_sites.get(&error.item),
             }
             .unwrap_or(machine);
             at.error(error.to_string())
@@ -1494,6 +1886,19 @@ pub fn load_actor_runtime(
                 merge
                     .effect_defs
                     .push((at.field("effects").index(index), effect));
+            }
+        }
+    }
+    #[cfg(feature = "ability-gameplay")]
+    {
+        let files = manifest.field("gameplay_ability_files");
+        for (i, path) in raw.gameplay_ability_files.iter().enumerate() {
+            let at = asset_site(&root, path, &files.index(i))?;
+            let value: RawGameplayAbilityFile = read_json(&at)?;
+            for (index, ability) in value.gameplay_abilities.into_iter().enumerate() {
+                merge
+                    .gameplay_defs
+                    .push((at.field("gameplay_abilities").index(index), ability));
             }
         }
     }

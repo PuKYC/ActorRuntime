@@ -19,6 +19,8 @@ attributes = []
 tags = []
 # Optional Gameplay Effect System coordinating attributes, tags, and permissions.
 effects = ["attributes", "tags"]
+# Optional gameplay ability layer linking abilities to requirements, costs, cooldowns, and effects.
+ability-gameplay = ["attributes", "tags", "effects"]
 # Enable effect phase timing and operation counters.
 perf-effects = ["effects"]
 # Instrument only the perf example; use an uninstrumented build for latency.
@@ -28,7 +30,7 @@ parallel-dispatch = ["bevy/multi_threaded", "dep:bumpalo"]
 # Attribute dispatch time to prepare/query/kernel/commit for measurement.
 perf-sections = []
 # Convenience feature for hosts that use the default JSON loader and parallel dispatch.
-full = ["assets-json", "parallel-dispatch", "attributes", "tags", "effects"]
+full = ["assets-json", "parallel-dispatch", "attributes", "tags", "effects", "ability-gameplay"]
 
 [dependencies]
 bevy = { version = "=0.19.0", default-features = false }
@@ -54,6 +56,10 @@ required-features = ["assets-json"]
 [[example]]
 name = "gameplay_data"
 required-features = ["assets-json", "attributes", "tags", "effects"]
+
+[[example]]
+name = "gameplay_abilities"
+required-features = ["assets-json", "attributes", "tags", "effects", "ability-gameplay"]
 
 [[example]]
 name = "effect_perf"

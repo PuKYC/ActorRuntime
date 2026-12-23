@@ -47,6 +47,10 @@ pub(crate) enum KernelEvent {
         next: Option<AbilityPhase>,
     },
     AbilityFinish(ActionInstanceId),
+    /// Internal counterpart to the public cancel request. Dispatch translates
+    /// an active cancel into `AbilityFinish(instance)`; without an active
+    /// action this private event is an unhandled no-op.
+    CancelAbility,
     Die,
     Revive,
     Custom {
@@ -68,6 +72,7 @@ impl From<ActorEvent> for KernelEvent {
             ActorEvent::Swim => Self::Swim,
             ActorEvent::LeaveWater => Self::LeaveWater,
             ActorEvent::RequestAbility(id) => Self::RequestAbility(id),
+            ActorEvent::CancelAbility => Self::CancelAbility,
             ActorEvent::Die => Self::Die,
             ActorEvent::Revive => Self::Revive,
             ActorEvent::Custom { id, payload } => Self::Custom { id, payload },
@@ -85,6 +90,7 @@ impl KernelEvent {
             Self::Swim => ActorEvent::Swim,
             Self::LeaveWater => ActorEvent::LeaveWater,
             Self::RequestAbility(id) => ActorEvent::RequestAbility(id),
+            Self::CancelAbility => ActorEvent::CancelAbility,
             Self::Die => ActorEvent::Die,
             Self::Revive => ActorEvent::Revive,
             Self::Custom { id, payload } => ActorEvent::Custom { id, payload },

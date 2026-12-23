@@ -2,6 +2,32 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.5.3 — Deterministic Cooldowns and Protection (crate `0.1.0`)
+
+- 在既有 Gameplay Ability 运行时上完成 v2.5.3：新增独立、共享（按标签）、类别（按标签）与全局四类冷却，单技能可同时声明多条冷却规则，支持 `Start` / `Execute` / `End` 三种开始时机；打断保留已开始的冷却，未到时机不启动；`Global` 与其他技能的 `Global` 共享并以 `GlobalCooldown` 拒绝。
+- 冷却复用既有 Effect 系统，以 `EffectOwnership::Protected` 的受保护时长效果实现（`__actor_runtime.ability_gameplay.cooldown.{ability}.{index}` 自动生成到 `EffectRegistry`），不新增冷却存储。`Dispel` / `Clear` 跳过受保护效果，显式 `Remove` 仍可移除，受保护定义可通过受保护贡献参与属性/标签/权限查询。
+- 同 Tick 多请求、冷却竞争、周期/生命周期效果绑定与串行/并行分派保持确定性一致；补充共享/类别/全局多冷却与保护、`Start`/`Execute`/`End` 时机、打断保留及跨技能全局冷却测试。
+
+## v2.5.2 — Costs, Reservations, Periodic Ordering and Rollback (crate `0.1.0`)
+
+- 新增多资源消耗声明 `AbilityCost { attribute, amount, timing: CostTiming::{Start, Execute, Periodic, End} }`：创建施法时为 `Start` / `Execute` / `End` 消耗做预留，`Periodic` 消耗在每次周期触发时校验并支付（不进入创建预留）；`GameplayAbilityState::reserved` / `available` / `committed` 与 `ActiveAbilityRuntime` 提供只读视图，`available = current - reserved`；提交前重新校验资源并通过既有延迟 `AttributeSet::consume` 提交，本 Tick 已花记录避免同 Tick 超支。
+- 失败、取消、打断、死亡、despawn 与隔离释放未提交预留并清理周期调度；已提交消耗不自动退还。周期技能 `PeriodicAbility` 先支付周期消耗，成功后再执行周期效果；消耗失败以 `ResourceDepleted(AttributeId)` 打断并清理。
+- 生命期效果绑定 `AbilityEffectBinding` 支持 `Start` / `Execute` / `Recover` / `End` / `Stop` / `Periodic` 触发、施法者/目标选择与 `remove_on_end`，经内部绑定索引跟踪并通过 `EffectEvent` 更新/清理，覆盖孤立绑定与死亡/despawn/隔离清理。
+- 补充消耗分层预留/提交/回滚、周期顺序与失败打断、绑定清理、死亡/despawn/隔离以及 `ActorEvent::CancelAbility` 映射测试。
+
+## v2.5.1 — Unified Requirements, Failure Reasons and Control Requests (crate `0.1.0`)
+
+- 统一新释放校验：标签要求（`required_all` / `required_any` / `blocked`，沿用 `TagSet` 继承）、属性阈值（`AtLeast` / `GreaterThan` / `AtMost` / `LessThan` 与 `percent_of_max`）、权限/状态机状态及目标策略（`required` / `allow_self` / `require_alive`）；失败以 `GameplayAbilityEventKind::Rejected(AbilityFailureReason)` 结构化发布，原因细分到 `MissingRequiredTag`、`BlockedTag`、`AttributeRequirementNotMet`、`ResourceInsufficient`、`OnCooldown`、`GlobalCooldown`、`InvalidTarget`、`TargetExpired`、`RequestExpired`、`DuplicateOrder` 等。
+- 区分新释放与控制请求：施法者已持有同一活跃技能且现有状态机允许重复转移（充能释放、引导停止、开关关闭）时，控制请求绕过冷却、消耗、标签、属性与目标检查并走既有重复转移；引导/开关控制经 `Recovering` 正常完成。普通技能活跃期间的新请求以 `StateNotAllowed` 拒绝。
+- 请求支持 `target` 与 `expires_tick`；同 Tick 多请求按 `(actor, order)` 确定性处理，重复 `(actor, order)` 原子拒绝。补充失败原因、目标策略、属性百分比、同 Tick 确定性与控制请求测试。
+
+## v2.5.0 — Optional Gameplay Ability Layer (crate `0.1.0`)
+
+- 新增可选 Cargo feature `ability-gameplay = ["attributes", "tags", "effects"]`（不进入 `default`，包含在 `full` 中）、`GameplayAbilityPlugin` 与 `src/ability_gameplay/` 模块；feature 关闭或技能未声明 Gameplay 定义时不产生行为与开销，既有技能保持兼容，`GameplayAbilityState` 仅惰性附加到发起过 Gameplay 请求的 Actor。
+- 现有单一技能状态机与 `AbilityId` 直接关联 Gameplay 定义，不引入第二套技能生命周期；共享只读 `GameplayAbilityRegistry`，按 Actor/施法实例绑定 `ActionInstanceId` 维护运行时状态。Rust `GameplayAbilityBuilder` 经 `ActorBuilder::gameplay_ability(s)` 接入，JSON 支持 manifest `gameplay_ability_files`（别名 `gameplay_files` / `ability_gameplay`）与片段内 `gameplay_abilities`，两者解析/校验一致。
+- 请求/事件模型 `GameplayAbilityRequest`、`GameplayAbilityEvent` / `GameplayAbilityEventKind`（`Started`、`Executed`、`PhaseChanged`、`Finished`、`Interrupted`、`CostCommitted`、`CooldownStarted`、`EffectTriggered`、`Rejected`）绑定动作实例，覆盖生命周期与控制结果；`ActorEvent::CancelAbility` 映射到活跃动作取消。
+- 新增独立验收数据 [assets/gameplay/](assets/gameplay/) 与可运行示例 [examples/gameplay_abilities.rs](examples/gameplay_abilities.rs)（`cargo run --locked --example gameplay_abilities --features ability-gameplay`），以及 [tests/ability_gameplay.rs](tests/ability_gameplay.rs) 覆盖构建校验、JSON/Builder 等价、旧行为兼容、串行/并行确定性、即时/施法与冷却/效果/要求/控制流程。
+
 ## v2.4.8 — Dynamic Effect Scheduling Regression Fixes (crate `0.1.0`)
 
 - 调度器热路径重构：`EffectSchedule` 改用槽位索引（`slots: Vec<Option<LiveSlot>>` + 空闲槽复用）、`buckets: BTreeMap<u64, Vec<usize>>`、槽位化的 `live_index`/`by_target` 与非加密 `FastMap` 哈希；桶向量经 `bucket_pool` 复用，`take_due_into` 直接按槽位修复索引并归还桶缓冲，`by_target` 在上一个目标项移除后删除空条目。新增内部 `reschedule`/`reschedule_all` 快速路径，刷新只更新槽位内截止 Tick/代次并移动桶项，保持 `live_index` 键、`by_target` 顺序及 `pending/live/stale` 记账不变。

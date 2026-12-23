@@ -1,0 +1,119 @@
+{
+  "capabilities": [
+    "skill",
+    "secret"
+  ],
+  "events": [
+    "ability.request",
+    "ability.phase",
+    "ability.finish",
+    "actor.die",
+    "actor.revive"
+  ],
+  "states": [
+    {
+      "id": "actor",
+      "kind": "compound",
+      "initial": "actor.alive"
+    },
+    {
+      "id": "actor.alive",
+      "parent": "actor",
+      "kind": "parallel"
+    },
+    {
+      "id": "actor.dead",
+      "parent": "actor",
+      "kind": "atomic"
+    },
+    {
+      "id": "actor.action",
+      "parent": "actor.alive",
+      "kind": "compound",
+      "initial": "actor.action.none"
+    },
+    {
+      "id": "actor.action.none",
+      "parent": "actor.action",
+      "kind": "atomic"
+    },
+    {
+      "id": "actor.action.executing",
+      "parent": "actor.action",
+      "kind": "atomic",
+      "executes_ability": true,
+      "on_revoke": {
+        "policy": "fallback",
+        "target": "actor.action.none"
+      }
+    }
+  ],
+  "transitions": [
+    {
+      "id": "die",
+      "source": "actor.alive",
+      "event": "actor.die",
+      "target": "actor.dead",
+      "priority": 0
+    },
+    {
+      "id": "revive",
+      "source": "actor.dead",
+      "event": "actor.revive",
+      "target": "actor.alive",
+      "priority": 0
+    },
+    {
+      "id": "ability.start",
+      "source": "actor.action.none",
+      "event": "ability.request",
+      "target": "actor.action.executing",
+      "priority": 0
+    },
+    {
+      "id": "ability.repeat",
+      "source": "actor.action.executing",
+      "event": "ability.request",
+      "priority": 0
+    },
+    {
+      "id": "ability.phase",
+      "source": "actor.action.executing",
+      "event": "ability.phase",
+      "priority": 0
+    },
+    {
+      "id": "ability.finish",
+      "source": "actor.action.executing",
+      "event": "ability.finish",
+      "target": "actor.action.none",
+      "priority": 0
+    }
+  ],
+  "abilities": [
+    {
+      "id": "instant",
+      "template": "instant"
+    },
+    {
+      "id": "cast",
+      "template": "cast",
+      "preparation_ms": 20,
+      "execution_ms": 20,
+      "recovery_ms": 10,
+      "requires": [
+        "skill"
+      ]
+    },
+    {
+      "id": "channel",
+      "template": "channel",
+      "execution_ms": 0,
+      "recovery_ms": 10
+    },
+    {
+      "id": "alt",
+      "template": "instant"
+    }
+  ]
+}

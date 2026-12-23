@@ -35,6 +35,10 @@ impl EffectRegistry {
         }
     }
 
+    pub(crate) fn inner(&self) -> &EffectRegistryInner {
+        &self.inner
+    }
+
     pub(crate) fn same_inner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }

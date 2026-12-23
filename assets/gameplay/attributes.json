@@ -1,0 +1,29 @@
+{
+  "attributes": [
+    {
+      "name": "MaxMana",
+      "kind": "stat",
+      "default": 100,
+      "min": 0
+    },
+    {
+      "name": "Mana",
+      "kind": "resource",
+      "default": 100,
+      "min": 0,
+      "max_attribute": "MaxMana"
+    },
+    {
+      "name": "Attack",
+      "kind": "stat",
+      "default": 10,
+      "min": 0
+    },
+    {
+      "name": "Health",
+      "kind": "resource",
+      "default": 100,
+      "min": 0
+    }
+  ]
+}

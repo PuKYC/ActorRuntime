@@ -1,7 +1,8 @@
 //! Serial dispatch loop and per-actor statechart stepping.
 
 use crate::{
-    ActorRuntime,
+    ActorEvent, ActorRuntime,
+    adapter::KernelEvent,
     perf::{self, Sections},
 };
 use bevy::{
@@ -233,7 +234,14 @@ fn dispatch_actor(
                     continue;
                 }
                 charge_event(&mut used, tick)?;
-                scratch.step(snapshot, msg.event.into(), &stable, false)?
+                let event = match msg.event {
+                    ActorEvent::CancelAbility => match snapshot.context().intents.action {
+                        Some(action) => KernelEvent::AbilityFinish(action.instance),
+                        None => KernelEvent::CancelAbility,
+                    },
+                    event => event.into(),
+                };
+                scratch.step(snapshot, event, &stable, false)?
             }
             Work::Timer(_, timer) => {
                 // The due batch is not authoritative. An earlier permission

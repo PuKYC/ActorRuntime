@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use crate::{AttributeKind, AttributeRegistry, TagId, TagRegistry};
 
 use super::{
-    definition::{EffectDefinition, EffectModifier, EffectPermissions, EffectRequirements},
+    definition::{
+        EffectDefinition, EffectModifier, EffectOwnership, EffectPermissions, EffectRequirements,
+    },
     error::EffectBuildError,
     execution::{EffectExecution, ExecutionScaling},
     id::EffectId,
@@ -18,6 +20,7 @@ use super::{
 #[derive(Clone, Debug)]
 pub struct EffectDefinitionBuilder {
     name: String,
+    ownership: EffectOwnership,
     duration: DurationPolicy,
     period: Option<PeriodPolicy>,
     stacking: StackingPolicy,
@@ -36,6 +39,7 @@ impl EffectDefinitionBuilder {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            ownership: EffectOwnership::Public,
             duration: DurationPolicy::Infinite,
             period: None,
             stacking: StackingPolicy::Independent,
@@ -53,6 +57,11 @@ impl EffectDefinitionBuilder {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn ownership(mut self, ownership: EffectOwnership) -> Self {
+        self.ownership = ownership;
+        self
     }
 
     pub fn duration(mut self, duration: DurationPolicy) -> Self {
@@ -144,6 +153,9 @@ impl EffectDefinitionBuilder {
 pub struct EffectRegistryBuilder {
     attributes: AttributeRegistry,
     tags: TagRegistry,
+    base_names: BTreeMap<String, EffectId>,
+    base_name_by_id: Vec<String>,
+    base_defs: Vec<EffectDefinition>,
     declarations: Vec<EffectDefinitionBuilder>,
 }
 
@@ -152,6 +164,24 @@ impl EffectRegistryBuilder {
         Self {
             attributes: attributes.clone(),
             tags: tags.clone(),
+            base_names: BTreeMap::new(),
+            base_name_by_id: Vec::new(),
+            base_defs: Vec::new(),
+            declarations: Vec::new(),
+        }
+    }
+
+    /// Start from an existing registry, preserving all existing definitions,
+    /// IDs, names, and attribute/tag registries. Additional effects appended
+    /// with [`effect`](Self::effect) receive subsequent IDs.
+    pub fn from_registry(registry: &EffectRegistry) -> Self {
+        let inner = registry.inner();
+        Self {
+            attributes: inner.attributes.clone(),
+            tags: inner.tags.clone(),
+            base_names: inner.names.clone(),
+            base_name_by_id: inner.name_by_id.clone(),
+            base_defs: inner.defs.clone(),
             declarations: Vec::new(),
         }
     }
@@ -166,8 +196,11 @@ impl EffectRegistryBuilder {
     }
 
     pub fn build(self) -> Result<EffectRegistry, EffectBuildError> {
-        let mut names = BTreeMap::new();
-        let mut name_by_id = Vec::with_capacity(self.declarations.len());
+        let offset = self.base_defs.len();
+        let mut names = self.base_names;
+        let mut name_by_id = self.base_name_by_id;
+        name_by_id.reserve(self.declarations.len());
+        let mut ids = Vec::with_capacity(self.declarations.len());
         for (index, declaration) in self.declarations.iter().enumerate() {
             let name = declaration.name.as_str();
             if name.is_empty() || name.trim() != name {
@@ -180,17 +213,18 @@ impl EffectRegistryBuilder {
                 return Err(EffectBuildError::new(name, "duplicate effect name"));
             }
             let id =
-                EffectId(u32::try_from(index).map_err(|_| {
+                EffectId(u32::try_from(offset + index).map_err(|_| {
                     EffectBuildError::new(name, "too many effects for a 32-bit ID")
                 })?);
             names.insert(name.to_owned(), id);
             name_by_id.push(name.to_owned());
+            ids.push(id);
         }
 
-        let mut definitions = Vec::with_capacity(self.declarations.len());
-        for (index, declaration) in self.declarations.into_iter().enumerate() {
+        let mut definitions = self.base_defs;
+        definitions.reserve(self.declarations.len());
+        for (declaration, id) in self.declarations.into_iter().zip(ids) {
             let name = declaration.name.clone();
-            let id = EffectId(index as u32);
             if matches!(declaration.duration, DurationPolicy::Duration { ticks: 0 }) {
                 return Err(EffectBuildError::new(
                     name,
@@ -343,6 +377,7 @@ impl EffectRegistryBuilder {
 
             definitions.push(EffectDefinition {
                 id,
+                ownership: declaration.ownership,
                 duration: declaration.duration,
                 period: declaration.period,
                 stacking: declaration.stacking,

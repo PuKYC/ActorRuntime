@@ -66,10 +66,26 @@ impl EffectPermissions {
     }
 }
 
+/// Removal protection for an effect definition.
+///
+/// Protected effects are ignored by area removal commands such as
+/// `EffectCommand::Dispel` and `EffectCommand::Clear`; explicit
+/// `EffectCommand::Remove` and lifecycle cleanup still apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EffectOwnership {
+    /// May be removed by `Dispel` and `Clear` as well as explicit removal.
+    #[default]
+    Public,
+    /// Ignored by `Dispel` and `Clear`; only explicit removal or lifecycle
+    /// cleanup may remove it.
+    Protected,
+}
+
 /// Immutable, validated definition shared by every instance of one effect.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EffectDefinition {
     pub id: EffectId,
+    pub ownership: EffectOwnership,
     pub duration: DurationPolicy,
     pub period: Option<PeriodPolicy>,
     pub stacking: StackingPolicy,

@@ -16,9 +16,7 @@ use thiserror::Error;
 
 use crate::abilities::{AbilityDef, AbilityRegistry};
 use crate::adapter::{self, ActorContext, Kernel, KernelEvent, KernelEventKind};
-use crate::permissions::{
-    PermissionScratch, PermissionView, StateContribution, validate_permission_lists,
-};
+use crate::permissions::{PermissionScratch, PermissionView, StateContribution};
 use crate::{
     AbilityId, AbilitySpec, ActionIntent, ActorEvent, ArchetypeId, CapabilityId, EventId, GuardFn,
     MovementModifiers, PermissionSource, RegisteredAction, SourceToken, StateKey,
@@ -43,6 +41,8 @@ pub(crate) enum BuildSection {
     Archetype,
     #[cfg(feature = "effects")]
     Effect,
+    #[cfg(feature = "ability-gameplay")]
+    GameplayAbility,
 }
 
 impl BuildError {
@@ -73,6 +73,8 @@ pub(crate) struct Definition {
     pub(crate) tags: crate::tags::TagRegistry,
     #[cfg(feature = "effects")]
     pub(crate) effects: crate::effects::EffectRegistry,
+    #[cfg(feature = "ability-gameplay")]
+    pub(crate) gameplay_abilities: Vec<crate::ability_gameplay::GameplayAbilityBuilder>,
 }
 
 pub(crate) struct StateDef {
@@ -235,6 +237,8 @@ pub struct ActorRuntime {
     tags: crate::tags::TagRegistry,
     #[cfg(feature = "effects")]
     effects: crate::effects::EffectRegistry,
+    #[cfg(feature = "ability-gameplay")]
+    gameplay: crate::ability_gameplay::GameplayAbilityRegistry,
     pub(crate) state_ids: StateIds,
     keys_by_id: Vec<StateKey>,
     metadata: Vec<StateMetadata>,
@@ -260,6 +264,17 @@ impl ActorRuntime {
     }
     pub fn ability_spec(&self, id: AbilityId) -> Option<&AbilitySpec> {
         self.abilities.get(id).map(|def| &def.spec)
+    }
+
+    /// Required capabilities for `id`, or `None` for an unknown ability.
+    pub fn ability_requires(&self, id: AbilityId) -> Option<&[CapabilityId]> {
+        self.abilities.get(id).map(|def| def.requires.as_slice())
+    }
+
+    /// Whether `id`'s repeat policy admits a repeat transition in any phase.
+    /// Returns `false` for unknown abilities.
+    pub fn ability_repeat_allowed(&self, id: AbilityId) -> bool {
+        self.abilities.supports_repeat(id)
     }
 
     /// Resolve an ability name once at an API boundary into a public request.
@@ -318,6 +333,19 @@ impl ActorRuntime {
         let id = self.event_id(name)?;
         matches!(EventMatch::named(id, name), Some(EventMatch::Custom(_)))
             .then_some(ActorEvent::Custom { id, payload })
+    }
+
+    #[cfg(feature = "ability-gameplay")]
+    pub fn gameplay_ability_registry(&self) -> &crate::ability_gameplay::GameplayAbilityRegistry {
+        &self.gameplay
+    }
+
+    #[cfg(feature = "ability-gameplay")]
+    pub fn gameplay_ability(
+        &self,
+        id: AbilityId,
+    ) -> Option<&crate::ability_gameplay::GameplayAbilityDefinition> {
+        self.gameplay.get(id)
     }
 
     pub(crate) fn base(&self, id: ArchetypeId) -> Option<&PermissionSource> {
@@ -395,6 +423,7 @@ impl ActorRuntime {
         source.validate(self.names.len(), self.capability_names.len())
     }
 
+    #[cfg(feature = "effects")]
     pub(crate) fn validate_permission_lists(
         &self,
         grant_states: &[StateKey],
@@ -403,7 +432,7 @@ impl ActorRuntime {
         block_capabilities: &[CapabilityId],
         modifiers: MovementModifiers,
     ) -> Result<(), &'static str> {
-        validate_permission_lists(
+        crate::permissions::validate_permission_lists(
             self.names.len(),
             self.capability_names.len(),
             grant_states,
@@ -950,6 +979,8 @@ impl Lowering<'_> {
 }
 
 pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
+    #[cfg(feature = "ability-gameplay")]
+    let mut def = def;
     let names = index_names(
         def.states.iter().map(|s| s.name.as_str()),
         StateKey,
@@ -1004,6 +1035,32 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
             .validate(names.len(), capability_names.len())
             .map_err(|reason| BuildError::new(BuildSection::Archetype, name, reason))?;
     }
+    #[cfg(feature = "ability-gameplay")]
+    let gameplay = {
+        let prepared = crate::ability_gameplay::prepare_gameplay_registry(
+            std::mem::take(&mut def.gameplay_abilities),
+            &ability_names,
+            abilities.len(),
+            &def.attributes,
+            &def.tags,
+            &def.effects,
+        )
+        .map_err(|error| {
+            BuildError::new(
+                BuildSection::GameplayAbility,
+                error.ability(),
+                error.message(),
+            )
+        })?;
+        def.effects = crate::ability_gameplay::PreparedGameplayRegistry::extend_effect_registry(
+            prepared.cooldown_effects(),
+            &def.effects,
+        )
+        .map_err(|error| {
+            BuildError::new(BuildSection::Effect, "cooldown effect", error.to_string())
+        })?;
+        prepared.finish()
+    };
     #[cfg(feature = "effects")]
     for effect in def.effects.definitions() {
         if let Some(permissions) = &effect.permissions {
@@ -1087,6 +1144,8 @@ pub(crate) fn compile(def: Definition) -> Result<ActorRuntime, BuildError> {
         tags: def.tags,
         #[cfg(feature = "effects")]
         effects: def.effects,
+        #[cfg(feature = "ability-gameplay")]
+        gameplay,
         metadata: def
             .states
             .into_iter()

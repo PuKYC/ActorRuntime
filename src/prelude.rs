@@ -40,10 +40,22 @@ pub use crate::{
     ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectBuildError, EffectCleanup,
     EffectCommand, EffectCounters, EffectDeadline, EffectDefinition, EffectDefinitionBuilder,
     EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId,
-    EffectModifier, EffectPerfStats, EffectPermissions, EffectPlugin, EffectRegistry,
-    EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule, EffectsPlugin,
-    ExecutionScaling, ModifierSources, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy,
-    RemovalReason, StackScope, StackingPolicy,
+    EffectModifier, EffectOwnership, EffectPerfStats, EffectPermissions, EffectPlugin,
+    EffectRegistry, EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule,
+    EffectSet, EffectsPlugin, ExecutionScaling, ModifierSources, PeriodFailurePolicy, PeriodPolicy,
+    RemovalPolicy, RemovalReason, StackScope, StackingPolicy,
+};
+
+#[cfg(feature = "ability-gameplay")]
+pub use crate::{
+    AbilityCost, AbilityEffectBinding, AbilityEffectTarget, AbilityEffectTrigger,
+    AbilityFailureReason, AbilityInterruptReason, AbilityRequirements, AbilityTagRequirements,
+    AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison, AttributeRequirement,
+    BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec, CooldownStartTiming, CostTiming,
+    GameplayAbilityBuildError, GameplayAbilityBuilder, GameplayAbilityDefinition,
+    GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityPlugin, GameplayAbilityRegistry,
+    GameplayAbilityRequest, GameplayAbilityState, PeriodicAbility, ReservedCost,
+    ResolvedCooldownKey,
 };
 
 #[cfg(feature = "tags")]

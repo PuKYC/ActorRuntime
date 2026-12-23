@@ -1,6 +1,8 @@
 //! A shared, immutable statechart with ordered per-actor dispatch for Bevy.
 
 mod abilities;
+#[cfg(feature = "ability-gameplay")]
+pub mod ability_gameplay;
 #[cfg(feature = "assets-json")]
 mod assets;
 #[cfg(feature = "attributes")]
@@ -19,6 +21,17 @@ pub mod tags;
 
 pub(crate) use core::{adapter, graph, model, timers};
 
+#[cfg(feature = "ability-gameplay")]
+pub use ability_gameplay::{
+    AbilityCost, AbilityEffectBinding, AbilityEffectTarget, AbilityEffectTrigger,
+    AbilityFailureReason, AbilityInterruptReason, AbilityRequirements, AbilityTagRequirements,
+    AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison, AttributeRequirement,
+    BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec, CooldownStartTiming, CostTiming,
+    GameplayAbilityBuildError, GameplayAbilityBuilder, GameplayAbilityDefinition,
+    GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityPlugin, GameplayAbilityRegistry,
+    GameplayAbilityRequest, GameplayAbilityState, PeriodicAbility, ReservedCost,
+    ResolvedCooldownKey,
+};
 #[cfg(all(feature = "assets-json", feature = "attributes"))]
 pub use assets::load_attribute_registry;
 #[cfg(all(feature = "assets-json", feature = "tags"))]
@@ -52,10 +65,10 @@ pub use effects::{
     ActiveEffect, ActiveEffects, DeadlineKind, DurationPolicy, EffectBuildError, EffectCleanup,
     EffectCommand, EffectCounters, EffectDeadline, EffectDefinition, EffectDefinitionBuilder,
     EffectError, EffectEvent, EffectEventKind, EffectExecution, EffectId, EffectInstanceId,
-    EffectModifier, EffectPerfStats, EffectPermissions, EffectPlugin, EffectRegistry,
-    EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule, EffectsPlugin,
-    ExecutionScaling, ModifierSources, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy,
-    RemovalReason, StackScope, StackingPolicy,
+    EffectModifier, EffectOwnership, EffectPerfStats, EffectPermissions, EffectPlugin,
+    EffectRegistry, EffectRegistryBuilder, EffectRequest, EffectRequirements, EffectSchedule,
+    EffectSet, EffectsPlugin, ExecutionScaling, ModifierSources, PeriodFailurePolicy, PeriodPolicy,
+    RemovalPolicy, RemovalReason, StackScope, StackingPolicy,
 };
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};

@@ -692,6 +692,61 @@ fn shared_machine_keeps_1024_actors_independent(runtime: ActorRuntime) {
     }
 }
 
+fn cancel_ability_stops_channel_and_is_noop_when_idle(runtime: ActorRuntime) {
+    let mut h = Harness::new(runtime);
+    let player = h.spawn("player");
+    h.assert_default_alive(player);
+
+    // Canceling without an active action is a harmless no-op.
+    h.step(player, ActorEvent::CancelAbility);
+    h.assert_default_alive(player);
+    assert!(h.effects(player).next().is_none());
+    assert!(h.output().diagnostics().is_empty());
+
+    h.step(player, h.ability("attack"));
+    let attack = h.actor(player).action().expect("attack started");
+    assert_eq!(attack.ability, h.ability_id("attack"));
+    assert_eq!(attack.phase, AbilityPhase::Executing);
+    h.assert_active(player, &["actor.action.executing"]);
+
+    // Canceling runs the normal ability.finish cleanup and stops the channel.
+    h.step(player, ActorEvent::CancelAbility);
+    h.assert_default_alive(player);
+    assert_eq!(
+        h.effects(player).collect::<Vec<_>>(),
+        [ActorEffect::ActionStopped(attack)]
+    );
+    assert!(h.output().diagnostics().is_empty());
+
+    // A second cancel while idle remains harmless.
+    h.tick();
+    h.assert_default_alive(player);
+    assert!(h.effects(player).next().is_none());
+    assert!(h.output().diagnostics().is_empty());
+}
+
+fn ability_introspection_accessors_report_demo_policy(runtime: ActorRuntime) {
+    let h = Harness::new(runtime);
+    let attack = h.ability_id("attack");
+    let heavy = h.ability_id("heavy");
+    let attack_capability = h.capability("attack");
+    let heavy_capability = h.capability("heavy_attack");
+
+    let attack_requires = [attack_capability];
+    assert_eq!(
+        h.runtime().ability_requires(attack),
+        Some(attack_requires.as_slice())
+    );
+    let heavy_requires = [attack_capability, heavy_capability];
+    assert_eq!(
+        h.runtime().ability_requires(heavy),
+        Some(heavy_requires.as_slice())
+    );
+    // Both demo abilities are zero-duration channels.
+    assert!(h.runtime().ability_repeat_allowed(attack));
+    assert!(h.runtime().ability_repeat_allowed(heavy));
+}
+
 macro_rules! scenario_tests {
     ($build:ident; $($scenario:ident),+ $(,)?) => {
         $(
@@ -718,6 +773,8 @@ macro_rules! runtime_suite {
                 death_revive_and_stale_action_instance,
                 actors_have_independent_events_and_permissions,
                 shared_machine_keeps_1024_actors_independent,
+                cancel_ability_stops_channel_and_is_noop_when_idle,
+                ability_introspection_accessors_report_demo_policy,
             );
         }
     };
@@ -725,6 +782,94 @@ macro_rules! runtime_suite {
 
 fn typed_runtime() -> ActorRuntime {
     prototype().expect("the typed Actor chart compiles")
+}
+
+#[test]
+fn cancel_cast_ability_during_preparation_stops_without_executing() {
+    use actor_runtime::{
+        AbilityBuilder, AbilitySpec, AbilityTemplate, ActorBuilder, ArchetypeBuilder, StateBuilder,
+        TransitionBuilder,
+    };
+
+    let spec = AbilitySpec {
+        template: AbilityTemplate::Cast,
+        preparation: Duration::from_millis(50),
+        execution: Duration::from_millis(20),
+        recovery: Duration::from_millis(10),
+    };
+    let mut builder = ActorBuilder::new("actor");
+    for event in [
+        "ability.request",
+        "ability.phase",
+        "ability.finish",
+        "actor.die",
+        "actor.revive",
+    ] {
+        builder = builder.event(event);
+    }
+    let runtime = builder
+        .ability(AbilityBuilder::new("cast", spec))
+        .state(StateBuilder::compound("actor", "actor.alive"))
+        .state(StateBuilder::parallel("actor.alive").parent("actor"))
+        .state(StateBuilder::atomic("actor.dead").parent("actor"))
+        .state(StateBuilder::compound("actor.action", "actor.action.none").parent("actor.alive"))
+        .state(StateBuilder::atomic("actor.action.none").parent("actor.action"))
+        .state(
+            StateBuilder::atomic("actor.action.executing")
+                .parent("actor.action")
+                .fallback("actor.action.none")
+                .executes_ability(true),
+        )
+        .transition(
+            TransitionBuilder::event("actor.die", "actor.alive", "actor.die").target("actor.dead"),
+        )
+        .transition(
+            TransitionBuilder::event("actor.revive", "actor.dead", "actor.revive")
+                .target("actor.alive"),
+        )
+        .transition(
+            TransitionBuilder::event("ability.start", "actor.action.none", "ability.request")
+                .target("actor.action.executing"),
+        )
+        .transition(TransitionBuilder::event(
+            "ability.repeat",
+            "actor.action.executing",
+            "ability.request",
+        ))
+        .transition(TransitionBuilder::event(
+            "ability.phase",
+            "actor.action.executing",
+            "ability.phase",
+        ))
+        .transition(
+            TransitionBuilder::event("ability.finish", "actor.action.executing", "ability.finish")
+                .target("actor.action.none"),
+        )
+        .archetype(ArchetypeBuilder::new("actor").grant_states(["actor.action.executing"]))
+        .build()
+        .expect("cast runtime builds");
+
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.step(actor, h.ability("cast"));
+    let preparing = h.actor(actor).action().expect("cast started");
+    assert_eq!(preparing.phase, AbilityPhase::Preparing);
+    h.assert_active(actor, &["actor.action.executing"]);
+    assert_eq!(h.output().pending_timers(actor), 1);
+
+    h.step(actor, ActorEvent::CancelAbility);
+    h.assert_active(actor, &["actor.action.none"]);
+    assert_eq!(h.actor(actor).action(), None);
+    assert_eq!(h.output().pending_timers(actor), 0);
+    assert_eq!(
+        h.effects(actor).collect::<Vec<_>>(),
+        [ActorEffect::ActionStopped(preparing)]
+    );
+    assert!(
+        !h.effects(actor)
+            .any(|effect| matches!(effect, ActorEffect::ActionExecuted(_)))
+    );
+    assert!(h.output().diagnostics().is_empty());
 }
 
 #[cfg(feature = "assets-json")]
