@@ -20,9 +20,9 @@ pub use registry::{
     CooldownRule, GameplayAbilityBuildError, GameplayAbilityRegistry, ResolvedCooldownKey,
 };
 pub use state::{
-    AbilityFailureReason, AbilityInterruptReason, ActiveAbilityRuntime, BoundEffectRuntime,
-    GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityRequest, GameplayAbilityState,
-    ReservedCost,
+    AbilityFailureReason, AbilityInternalError, AbilityInterruptReason, ActiveAbilityRuntime,
+    BoundEffectRuntime, GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityRequest,
+    GameplayAbilityState, ReservedCost,
 };
 
 pub(crate) use registry::{PreparedGameplayRegistry, prepare_gameplay_registry};

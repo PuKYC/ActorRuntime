@@ -885,3 +885,64 @@ fn one_source_can_modify_multiple_attributes_but_one_modifier_per_attribute() {
     assert_eq!(set.get(attack), 10.0);
     assert_eq!(set.get(move_speed), 5.0);
 }
+
+#[test]
+fn try_consume_batch_is_atomic_and_sums_duplicate_attributes() {
+    let registry = AttributeRegistry::builder()
+        .attribute(AttributeBuilder::resource("Mana", 100.0).min(0.0))
+        .attribute(AttributeBuilder::resource("Health", 50.0).min(0.0))
+        .attribute(AttributeBuilder::stat("Attack", 10.0).min(0.0))
+        .build()
+        .unwrap();
+    let mana = registry.id("Mana").unwrap();
+    let health = registry.id("Health").unwrap();
+    let attack = registry.id("Attack").unwrap();
+    let mut set = AttributeSet::new(&registry);
+
+    set.try_consume_batch(&[(mana, 30.0), (health, 20.0)])
+        .unwrap();
+    assert_eq!(set.base(mana), 70.0);
+    assert_eq!(set.base(health), 30.0);
+    set.recalculate();
+    assert_eq!(set.get(mana), 70.0);
+    assert_eq!(set.get(health), 30.0);
+    assert!(!set.is_dirty());
+
+    // One insufficient entry rejects the entire batch without partial writes.
+    assert_eq!(
+        set.try_consume_batch(&[(mana, 10.0), (health, 40.0)]),
+        Err(AttributeError::InsufficientResource(health))
+    );
+    assert_eq!(set.base(mana), 70.0);
+    assert_eq!(set.base(health), 30.0);
+    assert!(!set.is_dirty());
+
+    // Repeated attributes are summed before affordability is checked.
+    assert_eq!(
+        set.try_consume_batch(&[(mana, 40.0), (mana, 40.0)]),
+        Err(AttributeError::InsufficientResource(mana))
+    );
+    assert_eq!(set.base(mana), 70.0);
+    assert!(!set.is_dirty());
+
+    set.try_consume_batch(&[(mana, 20.0), (mana, 30.0), (health, 10.0)])
+        .unwrap();
+    assert_eq!(set.base(mana), 20.0);
+    assert_eq!(set.base(health), 20.0);
+    set.recalculate();
+    assert_eq!(set.get(mana), 20.0);
+    assert_eq!(set.get(health), 20.0);
+
+    // Validation errors are atomic as well.
+    assert_eq!(
+        set.try_consume_batch(&[(mana, 1.0), (attack, 1.0)]),
+        Err(AttributeError::NotResource(attack))
+    );
+    assert_eq!(
+        set.try_consume_batch(&[(mana, 1.0), (health, -1.0)]),
+        Err(AttributeError::InvalidAmount)
+    );
+    assert_eq!(set.base(mana), 20.0);
+    assert_eq!(set.base(health), 20.0);
+    assert!(!set.is_dirty());
+}

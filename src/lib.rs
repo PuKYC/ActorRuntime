@@ -24,13 +24,13 @@ pub(crate) use core::{adapter, graph, model, timers};
 #[cfg(feature = "ability-gameplay")]
 pub use ability_gameplay::{
     AbilityCost, AbilityEffectBinding, AbilityEffectTarget, AbilityEffectTrigger,
-    AbilityFailureReason, AbilityInterruptReason, AbilityRequirements, AbilityTagRequirements,
-    AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison, AttributeRequirement,
-    BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec, CooldownStartTiming, CostTiming,
-    GameplayAbilityBuildError, GameplayAbilityBuilder, GameplayAbilityDefinition,
-    GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityPlugin, GameplayAbilityRegistry,
-    GameplayAbilityRequest, GameplayAbilityState, PeriodicAbility, ReservedCost,
-    ResolvedCooldownKey,
+    AbilityFailureReason, AbilityInternalError, AbilityInterruptReason, AbilityRequirements,
+    AbilityTagRequirements, AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison,
+    AttributeRequirement, BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec,
+    CooldownStartTiming, CostTiming, GameplayAbilityBuildError, GameplayAbilityBuilder,
+    GameplayAbilityDefinition, GameplayAbilityEvent, GameplayAbilityEventKind,
+    GameplayAbilityPlugin, GameplayAbilityRegistry, GameplayAbilityRequest, GameplayAbilityState,
+    PeriodicAbility, ReservedCost, ResolvedCooldownKey,
 };
 #[cfg(all(feature = "assets-json", feature = "attributes"))]
 pub use assets::load_attribute_registry;

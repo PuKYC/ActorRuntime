@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use bevy::prelude::{Component, Entity, Message};
 
 use crate::{
-    AbilityId, AbilityPhase, ActionInstanceId, ActorOrder, AttributeId, CooldownKind, EffectId,
-    EffectInstanceId, EffectReceipt,
+    AbilityId, AbilityPhase, ActionInstanceId, ActorOrder, AttributeId, CooldownKind, EffectError,
+    EffectId, EffectInstanceId, EffectReceipt,
 };
 
 /// Public request for one gameplay ability cast or control action.
@@ -73,8 +73,25 @@ pub enum AbilityInterruptReason {
     Cancelled,
     Death,
     ResourceDepleted(AttributeId),
+    TargetLost,
+    CooldownBlocked(CooldownKind),
+    InternalError,
     StateLost,
     Replaced,
+}
+
+/// Diagnostic for a post-commit runtime failure that is not a request
+/// rejection. The committed costs are kept; active casts are interrupted and
+/// cleaned up as the recovery policy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AbilityInternalError {
+    CooldownEffectMissing {
+        kind: CooldownKind,
+    },
+    CooldownRejected {
+        kind: CooldownKind,
+        error: EffectError,
+    },
 }
 
 /// Message emitted for ability lifecycle and rejections.
@@ -121,6 +138,10 @@ pub enum GameplayAbilityEventKind {
         effect: EffectId,
         target: Entity,
     },
+    InternalError {
+        action: ActionInstanceId,
+        error: AbilityInternalError,
+    },
 }
 
 /// One reserved cost owned by a pending or active ability cast.
@@ -156,6 +177,11 @@ pub struct ActiveAbilityRuntime {
     pub costs: Box<[ReservedCost]>,
     pub periodic_next_tick: Option<u64>,
     pub bound_effects: Box<[BoundEffectRuntime]>,
+    /// Cooldown rules whose requests have already been created for this cast.
+    pub(crate) started_cooldown_rules: Vec<usize>,
+    /// Confirmed cooldown effect instances owned by this cast. Used to exclude
+    /// the cast's own cooldowns when revalidating at execution time.
+    pub(crate) cooldown_instances: Vec<EffectInstanceId>,
 }
 
 impl ActiveAbilityRuntime {
@@ -307,6 +333,18 @@ pub(crate) struct PendingEffectBinding {
     pub remove_when_applied: bool,
 }
 
+/// One cooldown apply request waiting for its `EffectReceipt`. `CooldownStarted`
+/// is only published once the receipt confirms the protected cooldown effect
+/// was actually applied.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingCooldown {
+    pub actor: Entity,
+    pub action: ActionInstanceId,
+    pub ability: AbilityId,
+    pub kind: CooldownKind,
+    pub ticks: u64,
+}
+
 /// One remove-on-end binding whose effect instance must remain removable even
 /// if the owning actor loses its runtime state (death, despawn, or isolation).
 #[derive(Clone, Copy, Debug)]
@@ -373,6 +411,7 @@ impl GameplayBindingIndex {
 pub(crate) struct GameplayAbilityScratch {
     pub requests: Vec<GameplayAbilityRequest>,
     pub pending_bindings: BTreeMap<(u64, ActorOrder), PendingEffectBinding>,
+    pub pending_cooldowns: BTreeMap<(u64, ActorOrder), PendingCooldown>,
     pub receipt_cursor: bevy::ecs::message::MessageCursor<EffectReceipt>,
     pub request_cursor: bevy::ecs::message::MessageCursor<GameplayAbilityRequest>,
 }

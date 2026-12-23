@@ -127,6 +127,14 @@ impl Fixture {
     }
 
     fn builder(&self, gameplay: Vec<GameplayAbilityBuilder>) -> ActorBuilder {
+        self.builder_with_effects(self.effects.clone(), gameplay)
+    }
+
+    fn builder_with_effects(
+        &self,
+        effects: EffectRegistry,
+        gameplay: Vec<GameplayAbilityBuilder>,
+    ) -> ActorBuilder {
         let instant = AbilitySpec {
             template: AbilityTemplate::Instant,
             preparation: Duration::ZERO,
@@ -161,7 +169,7 @@ impl Fixture {
         let mut builder = ActorBuilder::new("actor")
             .attributes(self.attributes.clone())
             .tags(self.tags.clone())
-            .effects(self.effects.clone())
+            .effects(effects)
             .event("ability.request")
             .event("ability.phase")
             .event("ability.finish")
@@ -803,14 +811,31 @@ fn same_tick_multiple_new_requests_are_deterministic_and_single_pending() {
 #[cfg(all(feature = "parallel-dispatch", not(target_arch = "wasm32")))]
 #[test]
 fn parallel_and_serial_dispatch_produce_identical_events_and_state() {
-    fn run(mode: ActorDispatchMode) -> (Vec<(u64, AbilityId, GameplayAbilityEventKind)>, Vec<f32>) {
+    type RunResult = (
+        Vec<(u64, AbilityId, GameplayAbilityEventKind)>,
+        Vec<(f32, f32, usize)>,
+    );
+
+    fn run(mode: ActorDispatchMode) -> RunResult {
         let fixture = Fixture::new();
         let mana = fixture.mana();
+        let attack = fixture.attack();
         let runtime = fixture.runtime(vec![
             GameplayAbilityBuilder::new("cast")
                 .cost(mana, 20.0)
-                .cooldown(4),
-            GameplayAbilityBuilder::new("instant").cost(mana, 10.0),
+                .cooldown(4)
+                .effect_binding(AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )),
+            GameplayAbilityBuilder::new("instant")
+                .cost(mana, 10.0)
+                .effect_binding(AbilityEffectBinding::new(
+                    AbilityEffectTrigger::Execute,
+                    fixture.buff(),
+                    AbilityEffectTarget::Caster,
+                )),
         ]);
         let mut h = Harness::new(runtime);
         let actors = (0..8).map(|_| h.spawn("actor")).collect::<Vec<_>>();
@@ -833,7 +858,13 @@ fn parallel_and_serial_dispatch_produce_identical_events_and_state() {
             .collect::<Vec<_>>();
         let values = actors
             .iter()
-            .map(|&actor| h.attributes(actor).get(mana))
+            .map(|&actor| {
+                (
+                    h.attributes(actor).get(mana),
+                    h.attributes(actor).get(attack),
+                    h.effects(actor).map_or(0, ActiveEffects::len),
+                )
+            })
             .collect::<Vec<_>>();
         (events, values)
     }
@@ -2173,4 +2204,655 @@ fn concurrent_identical_effect_bindings_keep_exact_instance_ownership() {
         .unwrap();
     assert_ne!(rebound, instance_a);
     assert_eq!(h.attributes(target).get(fixture.attack()), 12.0);
+}
+
+#[test]
+fn mana_drained_during_preparation_prevents_execute_success_and_cost() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .cost_at(CostTiming::Execute, mana, 20.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 5)
+            .effect_binding(AbilityEffectBinding::new(
+                AbilityEffectTrigger::Execute,
+                fixture.buff(),
+                AbilityEffectTarget::Caster,
+            )),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.request(actor, "cast");
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+
+    // Drain the reserved resource while the cast is still preparing.
+    {
+        let mut attributes = h.app.world_mut().get_mut::<AttributeSet>(actor).unwrap();
+        attributes.set_base(mana, 0.0).unwrap();
+        attributes.recalculate();
+    }
+    for _ in 0..8 {
+        if h.action(actor).is_none() {
+            break;
+        }
+        h.tick();
+    }
+    assert!(h.action(actor).is_none());
+    assert_eq!(h.attributes(actor).get(mana), 0.0);
+    assert_eq!(h.effects(actor).map_or(0, ActiveEffects::len), 0);
+    let kinds = h.kinds(actor);
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::ResourceDepleted(attribute),
+            ..
+        } if *attribute == mana
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CostCommitted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::EffectTriggered { .. }))
+    );
+    let state = h.state(actor).unwrap();
+    assert!(state.is_idle());
+    assert_eq!(state.reserved(mana), 0.0);
+}
+
+#[test]
+fn multiple_resources_must_all_be_available_before_any_cost_is_committed() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let health = fixture.health();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .cost_at(CostTiming::Execute, mana, 20.0)
+            .cost_at(CostTiming::Execute, health, 30.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 5)
+            .effect_binding(AbilityEffectBinding::new(
+                AbilityEffectTrigger::Execute,
+                fixture.buff(),
+                AbilityEffectTarget::Caster,
+            )),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.request(actor, "cast");
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+    {
+        let mut attributes = h.app.world_mut().get_mut::<AttributeSet>(actor).unwrap();
+        attributes.set_base(health, 10.0).unwrap();
+        attributes.recalculate();
+    }
+    for _ in 0..8 {
+        if h.action(actor).is_none() {
+            break;
+        }
+        h.tick();
+    }
+    assert!(h.action(actor).is_none());
+    assert_eq!(h.attributes(actor).get(mana), 100.0);
+    assert_eq!(h.attributes(actor).get(health), 10.0);
+    let kinds = h.kinds(actor);
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::ResourceDepleted(attribute),
+            ..
+        } if *attribute == health
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CostCommitted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::EffectTriggered { .. }))
+    );
+    assert!(h.state(actor).unwrap().is_idle());
+}
+
+#[test]
+fn multi_resource_commit_failure_leaves_no_partial_write_residue() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let health = fixture.health();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .cost_at(CostTiming::Execute, mana, 20.0)
+            .cost_at(CostTiming::Execute, health, 30.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 5)
+            .effect_binding(AbilityEffectBinding::new(
+                AbilityEffectTrigger::Execute,
+                fixture.buff(),
+                AbilityEffectTarget::Caster,
+            )),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.request(actor, "cast");
+    h.tick();
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+
+    // Keep Health's settled current value stale while its pending base only
+    // covers 20. Prevalidation observes the settled value; the atomic batch
+    // write rejects the whole commitment and must not touch Mana's base.
+    {
+        let mut attributes = h.app.world_mut().get_mut::<AttributeSet>(actor).unwrap();
+        attributes.consume(health, 80.0).unwrap();
+        assert_eq!(attributes.base(health), 20.0);
+        assert_eq!(attributes.get(health), 100.0);
+    }
+    h.tick();
+    assert_eq!(h.attributes(actor).get(mana), 100.0);
+    assert_eq!(h.attributes(actor).get(health), 20.0);
+    assert_eq!(h.attributes(actor).base(mana), 100.0);
+    let kinds = h.kinds(actor);
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::ResourceDepleted(attribute),
+            ..
+        } if *attribute == health
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CostCommitted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+    assert!(h.state(actor).unwrap().is_idle());
+}
+
+#[test]
+fn target_destroyed_during_preparation_interrupts_without_execute_cost() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .requires_target(true)
+            .allow_self_target(false)
+            .cost_at(CostTiming::Execute, mana, 20.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 5)
+            .effect_binding(AbilityEffectBinding::new(
+                AbilityEffectTrigger::Execute,
+                fixture.target_buff(),
+                AbilityEffectTarget::Target,
+            )),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    let target = h.spawn("actor");
+    h.request_target(actor, "cast", target);
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+    h.app.world_mut().entity_mut(target).despawn();
+    for _ in 0..8 {
+        if h.action(actor).is_none() {
+            break;
+        }
+        h.tick();
+    }
+    assert!(h.action(actor).is_none());
+    assert_eq!(h.attributes(actor).get(mana), 100.0);
+    assert_eq!(h.effects(actor).map_or(0, ActiveEffects::len), 0);
+    let kinds = h.kinds(actor);
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::TargetLost,
+            ..
+        }
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CostCommitted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::EffectTriggered { .. }))
+    );
+    let state = h.state(actor).unwrap();
+    assert!(state.is_idle());
+    assert_eq!(state.reserved(mana), 0.0);
+}
+
+#[test]
+fn committed_cast_keeps_costs_and_cooldown_when_target_effect_is_rejected() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let attack = fixture.attack();
+    let blocked = fixture.blocked();
+    let effects = EffectRegistry::builder(&fixture.attributes, &fixture.tags)
+        .effect(
+            EffectDefinitionBuilder::new("immune_buff")
+                .infinite()
+                .modifier(EffectModifier {
+                    attribute: attack,
+                    operation: ModifierOp::Add(3.0),
+                    priority: 0,
+                })
+                .requirements(EffectRequirements {
+                    required_tags: TagQuery::new(),
+                    blocked_tags: TagQuery::new().with(blocked),
+                }),
+        )
+        .build()
+        .unwrap();
+    let immune_buff = effects.id("immune_buff").unwrap();
+    let runtime = fixture
+        .builder_with_effects(
+            effects,
+            vec![
+                GameplayAbilityBuilder::new("cast")
+                    .requires_target(true)
+                    .allow_self_target(false)
+                    .cost_at(CostTiming::Execute, mana, 10.0)
+                    .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 4)
+                    .effect_binding(AbilityEffectBinding::new(
+                        AbilityEffectTrigger::Execute,
+                        immune_buff,
+                        AbilityEffectTarget::Target,
+                    )),
+            ],
+        )
+        .build()
+        .unwrap();
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    let target = h.spawn("actor");
+    h.request_target(actor, "cast", target);
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+    {
+        let mut tags = h.app.world_mut().get_mut::<TagSet>(target).unwrap();
+        tags.grant(SourceToken(1), blocked);
+    }
+    h.tick();
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Executing);
+    assert_eq!(h.attributes(actor).get(mana), 90.0);
+    assert_eq!(h.attributes(target).get(attack), 10.0);
+    assert_eq!(h.state(actor).unwrap().committed(mana), 10.0);
+    assert_eq!(h.effects(actor).unwrap().len(), 1);
+    assert_eq!(
+        h.effects(target)
+            .map_or(0, |effects| effects.iter().count()),
+        0
+    );
+    let kinds = h.kinds(actor);
+    assert!(
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::CostCommitted { attribute, amount, .. }
+            if *attribute == mana && (*amount - 10.0).abs() < 1e-5
+    )));
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::CooldownStarted {
+            kind: CooldownKind::Independent,
+            ticks: 4,
+            ..
+        }
+    )));
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::EffectTriggered { effect, target: triggered, .. }
+            if *effect == immune_buff && *triggered == target
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Interrupted { .. }))
+    );
+    let effect_events = h
+        .app
+        .world_mut()
+        .resource_mut::<Messages<EffectEvent>>()
+        .drain()
+        .collect::<Vec<_>>();
+    assert!(effect_events.iter().any(|event| {
+        event.target == target
+            && matches!(
+                event.kind,
+                EffectEventKind::Rejected(EffectError::RequirementsNotMet)
+            )
+    }));
+}
+
+#[derive(Resource, Default)]
+struct FaultBeforeEffectApply {
+    actor: Option<Entity>,
+}
+
+fn fault_actor_before_effect_apply(world: &mut World) {
+    let Some(actor) = world
+        .get_resource::<FaultBeforeEffectApply>()
+        .and_then(|trigger| trigger.actor)
+    else {
+        return;
+    };
+    let executing = world
+        .get::<ActorInstance>(actor)
+        .and_then(ActorInstance::action)
+        .is_some_and(|action| action.phase == AbilityPhase::Executing);
+    if !executing {
+        return;
+    }
+    let removed = world.entity_mut(actor).take::<ActorInstance>().unwrap();
+    world.entity_mut(actor).insert(removed);
+    world.resource_mut::<FaultBeforeEffectApply>().actor = None;
+}
+
+#[test]
+fn rejected_cooldown_request_reports_internal_error_and_recovers_after_payment() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .cost_at(CostTiming::Execute, mana, 10.0)
+            .cooldown_at(CooldownStartTiming::Execute, CooldownKind::Independent, 4),
+    ]);
+    let mut h = Harness::new(runtime);
+    h.app.init_resource::<FaultBeforeEffectApply>();
+    h.app.add_systems(
+        FixedUpdate,
+        fault_actor_before_effect_apply
+            .after(EffectSet::CollectRequests)
+            .before(EffectSet::ApplyEffects),
+    );
+    let actor = h.spawn("actor");
+    h.request(actor, "cast");
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+    h.app
+        .world_mut()
+        .resource_mut::<FaultBeforeEffectApply>()
+        .actor = Some(actor);
+    h.tick();
+    h.tick();
+
+    assert_eq!(h.attributes(actor).get(mana), 90.0);
+    assert_eq!(h.effects(actor).map_or(0, ActiveEffects::len), 0);
+    let kinds = h.kinds(actor);
+    assert!(
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::CostCommitted { attribute, amount, .. }
+            if *attribute == mana && (*amount - 10.0).abs() < 1e-5
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::InternalError {
+            error: AbilityInternalError::CooldownRejected {
+                kind: CooldownKind::Independent,
+                error: EffectError::TargetFaulted,
+            },
+            ..
+        }
+    )));
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::InternalError,
+            ..
+        }
+    )));
+    assert!(h.state(actor).unwrap().is_idle());
+    let effect_events = h
+        .app
+        .world_mut()
+        .resource_mut::<Messages<EffectEvent>>()
+        .drain()
+        .collect::<Vec<_>>();
+    assert!(effect_events.iter().any(|event| matches!(
+        event.kind,
+        EffectEventKind::Rejected(EffectError::TargetFaulted)
+    )));
+}
+
+#[test]
+fn execution_excludes_own_started_cooldown_and_blocks_external_cooldown() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast")
+            .cost_at(CostTiming::Execute, mana, 10.0)
+            .cooldown_at(CooldownStartTiming::Start, CooldownKind::Independent, 5),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    h.request(actor, "cast");
+    h.tick();
+    h.tick();
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Executing);
+    assert_eq!(h.attributes(actor).get(mana), 90.0);
+    let kinds = h.kinds(actor);
+    assert!(
+        kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Interrupted { .. }))
+    );
+
+    // An external global cooldown applied during preparation blocks execution
+    // before Execute costs are committed.
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("cast").cost_at(CostTiming::Execute, mana, 20.0),
+        GameplayAbilityBuilder::new("alt").global_cooldown(5),
+    ]);
+    let mut h = Harness::new(runtime);
+    let actor = h.spawn("actor");
+    let global_cooldown = h
+        .runtime()
+        .effect_id("__actor_runtime.ability_gameplay.cooldown.alt.0")
+        .unwrap();
+    h.request(actor, "cast");
+    h.tick();
+    assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+    let order = h.producer.next_order();
+    h.app.world_mut().write_message(EffectRequest {
+        target: actor,
+        order,
+        command: EffectCommand::Apply {
+            effect: global_cooldown,
+            instigator: Some(actor),
+        },
+    });
+    h.tick();
+    h.tick();
+    assert_eq!(h.attributes(actor).get(mana), 100.0);
+    let kinds = h.kinds(actor);
+    assert!(kinds.iter().any(|kind| matches!(
+        kind,
+        GameplayAbilityEventKind::Interrupted {
+            reason: AbilityInterruptReason::CooldownBlocked(CooldownKind::Global),
+            ..
+        }
+    )));
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CostCommitted { .. }))
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+    );
+    assert!(h.state(actor).unwrap().is_idle());
+}
+
+#[test]
+fn five_existing_templates_remain_compatible_with_commit_consistency() {
+    let fixture = Fixture::new();
+    let mana = fixture.mana();
+    let runtime = fixture.runtime(vec![
+        GameplayAbilityBuilder::new("instant")
+            .cost_at(CostTiming::Execute, mana, 5.0)
+            .cooldown(3),
+        GameplayAbilityBuilder::new("cast")
+            .cost_at(CostTiming::Execute, mana, 5.0)
+            .cooldown(3),
+        GameplayAbilityBuilder::new("charge")
+            .cost_at(CostTiming::Execute, mana, 5.0)
+            .cooldown(3),
+        GameplayAbilityBuilder::new("channel")
+            .cost_at(CostTiming::Execute, mana, 5.0)
+            .cooldown(3),
+        GameplayAbilityBuilder::new("toggle")
+            .cost_at(CostTiming::Execute, mana, 5.0)
+            .cooldown(3),
+    ]);
+    let mut h = Harness::new(runtime);
+    for name in ["instant", "cast", "charge", "channel", "toggle"] {
+        let actor = h.spawn("actor");
+        h.request(actor, name);
+        h.tick();
+        if name == "charge" {
+            assert_eq!(h.action(actor).unwrap().phase, AbilityPhase::Preparing);
+            h.request(actor, name);
+            h.tick();
+        }
+        for _ in 0..8 {
+            if h.kinds(actor)
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. }))
+            {
+                break;
+            }
+            h.tick();
+        }
+        let kinds = h.kinds(actor);
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::Started { .. })),
+            "{name} should start"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::Executed { .. })),
+            "{name} should execute"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::CostCommitted { .. })),
+            "{name} should commit cost"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| matches!(kind, GameplayAbilityEventKind::CooldownStarted { .. }))
+                .count(),
+            1,
+            "{name} should start exactly one cooldown"
+        );
+        assert_eq!(h.attributes(actor).get(mana), 95.0, "{name} cost once");
+        if matches!(name, "channel" | "toggle") {
+            h.request(actor, name);
+        }
+        for _ in 0..12 {
+            if h.action(actor).is_none() {
+                break;
+            }
+            h.tick();
+        }
+        assert!(h.action(actor).is_none(), "{name} should finish");
+        assert!(
+            h.kinds(actor)
+                .iter()
+                .any(|kind| matches!(kind, GameplayAbilityEventKind::Finished { .. })),
+            "{name} should emit Finished"
+        );
+        let state = h.state(actor).unwrap();
+        assert!(state.is_idle(), "{name} should be idle");
+        assert_eq!(
+            state.reserved(mana),
+            0.0,
+            "{name} should release reservations"
+        );
+    }
 }

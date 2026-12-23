@@ -2,6 +2,14 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.5.3 P0-2 修正版 — Gameplay Ability Execution Commit Consistency (crate `0.1.0`)
+
+- 新增 `AttributeSet::try_consume_batch`：先按与 `try_consume` 相同的待结算截断池/下界规则校验全部资源并合并重复属性，再一次性写入所有 `base` 与 dirty 位；任一资源不足、非资源或非法数量时完全不修改状态。`Start` / `Execute` / `Periodic` / `End` 技能消耗统一改为聚合、预检并原子提交，不再逐项写入后失败留下部分扣减。
+- 修正 `ActionExecuted` 处理顺序：定位活跃实例 → 校验当前动作实例仍有效（重复/过期实例直接忽略）→ 复核目标策略 → 复核资源与适用冷却（排除本施法已确认的冷却实例）→ 原子提交 `Execute` 消耗并发布 `CostCommitted` → 创建冷却请求 → 创建 `Execute` 效果请求 → 设置 `executed_tick` → 发布 `Executed` → 初始化周期调度。提交前失败只打断并释放预留，不发布 `Executed`、不启动冷却、不触发执行效果、不初始化周期。
+- 冷却确认改由 `EffectReceipt` 驱动：只有冷却 Apply 回执为 `Applied` 后才发布 `CooldownStarted`；回执 `Rejected` 时发布 `InternalError`（`AbilityInternalError::CooldownRejected { kind, error }`），保留已提交消耗并打断清理，不再静默假装冷却已生效。新增 `AbilityInterruptReason::{TargetLost, CooldownBlocked(CooldownKind), InternalError}`、`AbilityInternalError::{CooldownEffectMissing, CooldownRejected}` 与 `GameplayAbilityEventKind::InternalError`。
+- 执行处理按 `ActionInstanceId` 幂等：重复 `ActionExecuted` 不重复扣费/冷却/效果/`Executed`/周期设置；被打断或失败的实例不会被过期 `ActionStarted` / `ActionExecuted` 通知重新激活，也不影响当前新实例。支付成功后目标免疫或效果被拒绝时保留已提交消耗与已确认冷却。
+- 回归测试覆盖：准备期 Mana 耗尽、多资源任一不足、批量写入失败无残留、准备期目标销毁、重复 `ActionExecuted`、过期实例通知、支付后目标免疫/效果拒绝、支付后冷却请求拒绝的内部错误与恢复、周期消耗失败无周期效果、开始冷却不阻塞自身执行、外部冷却阻断执行、五个现有模板兼容，以及串行/并行分派事件与状态一致。
+
 ## v2.5.3 修正版 — Effect Request Correlation & Receipts (crate `0.1.0`)
 
 - 新增独立 `EffectReceipt` / `EffectReceiptOutcome` / `EffectApplyChange` 消息：每个被 Effect 调度器处理的 `EffectRequest`（包括重复 `(target, ActorOrder)` 整组拒绝中的每个命令）都产生且只产生一条最终回执，携带 `target`、`order`、`tick`、`effect`、`instance` 与结果；`EffectEvent` 继续只表达生命周期变化，`EffectRequest` 与 `EffectEvent` 公开结构保持源码兼容。

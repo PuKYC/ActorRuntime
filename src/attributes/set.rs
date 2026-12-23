@@ -238,6 +238,71 @@ impl AttributeSet {
         Ok(())
     }
 
+    /// Atomically check and consume several `Resource` costs.
+    ///
+    /// Every entry is validated and the combined cost per attribute is checked
+    /// against the pending clamped pool before any write occurs, using the same
+    /// rules as [`try_consume`](Self::try_consume). If any entry fails, no
+    /// attribute is modified. Duplicate attributes are summed together.
+    pub fn try_consume_batch(
+        &mut self,
+        costs: &[(AttributeId, f32)],
+    ) -> Result<(), AttributeError> {
+        if costs.is_empty() {
+            return Ok(());
+        }
+        let mut totals: Vec<(AttributeId, f32)> = Vec::with_capacity(costs.len());
+        for &(attribute, amount) in costs {
+            let definition = *self.definition(attribute)?;
+            if definition.kind != AttributeKind::Resource {
+                return Err(AttributeError::NotResource(attribute));
+            }
+            if !amount.is_finite() || amount < 0.0 {
+                return Err(AttributeError::InvalidAmount);
+            }
+            if let Some((_, total)) = totals
+                .iter_mut()
+                .find(|(existing, _)| *existing == attribute)
+            {
+                *total += amount;
+                if !total.is_finite() {
+                    return Err(AttributeError::NonFinite);
+                }
+            } else {
+                totals.push((attribute, amount));
+            }
+        }
+
+        let mut writes: Vec<(AttributeId, f32)> = Vec::with_capacity(totals.len());
+        for &(attribute, amount) in &totals {
+            let definition = *self.definition(attribute)?;
+            let dynamic_max = definition
+                .max_attribute
+                .map(|max_attribute| self.values[max_attribute.index()].current);
+            let settled = clamp_value(
+                &definition,
+                self.values[attribute.index()].base,
+                dynamic_max,
+            )?;
+            let floor = definition.min.unwrap_or(0.0);
+            let available = (settled - floor).max(0.0);
+            if amount > available {
+                return Err(AttributeError::InsufficientResource(attribute));
+            }
+            let next = settled - amount;
+            if !next.is_finite() {
+                return Err(AttributeError::NonFinite);
+            }
+            writes.push((attribute, next));
+        }
+
+        for (attribute, next) in writes {
+            self.values[attribute.index()].base = next;
+            self.mark_dirty(attribute);
+        }
+        Ok(())
+    }
+
     /// Add or replace a modifier. The pair `(source, attribute)` is unique:
     /// applying another modifier with the same pair replaces the old one.
     /// Removing a missing source is idempotent and reported as `false`.

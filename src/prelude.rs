@@ -50,13 +50,13 @@ pub use crate::{
 #[cfg(feature = "ability-gameplay")]
 pub use crate::{
     AbilityCost, AbilityEffectBinding, AbilityEffectTarget, AbilityEffectTrigger,
-    AbilityFailureReason, AbilityInterruptReason, AbilityRequirements, AbilityTagRequirements,
-    AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison, AttributeRequirement,
-    BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec, CooldownStartTiming, CostTiming,
-    GameplayAbilityBuildError, GameplayAbilityBuilder, GameplayAbilityDefinition,
-    GameplayAbilityEvent, GameplayAbilityEventKind, GameplayAbilityPlugin, GameplayAbilityRegistry,
-    GameplayAbilityRequest, GameplayAbilityState, PeriodicAbility, ReservedCost,
-    ResolvedCooldownKey,
+    AbilityFailureReason, AbilityInternalError, AbilityInterruptReason, AbilityRequirements,
+    AbilityTagRequirements, AbilityTargetPolicy, ActiveAbilityRuntime, AttributeComparison,
+    AttributeRequirement, BoundEffectRuntime, CooldownKind, CooldownRule, CooldownSpec,
+    CooldownStartTiming, CostTiming, GameplayAbilityBuildError, GameplayAbilityBuilder,
+    GameplayAbilityDefinition, GameplayAbilityEvent, GameplayAbilityEventKind,
+    GameplayAbilityPlugin, GameplayAbilityRegistry, GameplayAbilityRequest, GameplayAbilityState,
+    PeriodicAbility, ReservedCost, ResolvedCooldownKey,
 };
 
 #[cfg(feature = "tags")]
