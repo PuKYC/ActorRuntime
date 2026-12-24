@@ -1,4 +1,5 @@
-//! `cargo run --release --features ability-gameplay --example parts_perf -- 10000 100`
+//! `cargo run --release --features ability-gameplay --example parts_perf -- 10000 100 10`
+//! Optional third argument: total live effects per gameplay actor, including cooldowns.
 use actor_runtime::{prelude::*, prototype};
 use bevy::prelude::*;
 use std::time::{Duration, Instant};
@@ -29,8 +30,15 @@ fn main() {
         |_, _| {},
     );
     #[cfg(feature = "ability-gameplay")]
+    let density = std::env::args()
+        .nth(3)
+        .map(|s| s.parse::<std::num::NonZeroUsize>().unwrap().get());
+    #[cfg(feature = "ability-gameplay")]
     bench(
-        "gameplay",
+        &density.map_or_else(
+            || "gameplay".to_owned(),
+            |d| format!("gameplay effects_per_actor={d}"),
+        ),
         n,
         samples,
         || {
@@ -59,7 +67,21 @@ fn main() {
                 let ability = rt
                     .ability_id(["cooldown", "toggle", "channel", "long_cast"][i % 4])
                     .unwrap();
+                let buff = rt.effect_registry().id("buff").unwrap();
                 world.entity_mut(actor).insert(sets);
+                if let Some(count) = density {
+                    // Cooldown and toggle already create one effect each.
+                    for _ in usize::from(i % 4 < 2)..count {
+                        world.write_message(EffectRequest {
+                            target: actor,
+                            order: producer.next_order(),
+                            command: EffectCommand::Apply {
+                                effect: buff,
+                                instigator: Some(actor),
+                            },
+                        });
+                    }
+                }
                 world.write_message(GameplayAbilityRequest {
                     actor,
                     ability,
@@ -83,7 +105,7 @@ fn main() {
                     world
                         .get::<ActiveEffects>(actor)
                         .map_or(0, ActiveEffects::len),
-                    usize::from(i % 4 < 2)
+                    density.unwrap_or(usize::from(i % 4 < 2))
                 );
             }
         },

@@ -8,6 +8,170 @@ fn app() -> App {
     a
 }
 #[test]
+fn collected_messages_skip_removed_actors_but_keep_live_work() {
+    let mut src = app();
+    let rt = src.world().resource::<ActorRuntime>();
+    let player = rt.archetype_id("player").unwrap();
+    let attack = rt.request_ability("attack").unwrap();
+    let w = src.world_mut();
+    let gone = spawn_actor(w, player).unwrap();
+    let detached = spawn_actor(w, player).unwrap();
+    let live = spawn_actor(w, player).unwrap();
+    let mut producer = ActorProducer::new(8);
+    for target in [gone, live, detached] {
+        w.write_message(ActorMessage {
+            target,
+            order: producer.next_order(),
+            event: attack,
+        });
+        w.write_message(CapabilityMessage {
+            target,
+            order: producer.next_order(),
+            update: CapabilityUpdate::Remove(SourceToken(10)),
+        });
+    }
+    w.run_schedule(Last);
+    w.despawn(gone);
+    w.entity_mut(detached).remove::<ActorInstance>();
+    let parts = WorldParts::capture(w).unwrap();
+    assert_eq!(parts.runtime.inbox.len(), 2);
+    let mut dst = app();
+    let new = dst.world_mut().spawn_empty().id();
+    let mapped = parts
+        .try_map_entities(|e| (e == live).then_some(new).ok_or(e))
+        .unwrap();
+    mapped.restore(dst.world_mut()).unwrap();
+    w.run_schedule(FixedUpdate);
+    dst.world_mut().run_schedule(FixedUpdate);
+    assert!(w.get::<ActorInstance>(live).unwrap().action().is_some());
+    assert_eq!(
+        WorldParts::capture(w)
+            .unwrap()
+            .try_map_entities(|e| (e == live).then_some(new).ok_or(e))
+            .unwrap(),
+        WorldParts::capture(dst.world()).unwrap()
+    );
+}
+
+#[test]
+fn deferred_work_does_not_outlive_a_same_tick_spawn() {
+    let mut src = app();
+    src.add_systems(
+        FixedUpdate,
+        (|w: &mut World| {
+            let player = w.resource::<ActorRuntime>().archetype_id("player").unwrap();
+            let target = spawn_actor(w, player).unwrap();
+            w.write_message(ActorMessage {
+                target,
+                order: ActorProducer::new(8).next_order(),
+                event: ActorEvent::Move,
+            });
+        })
+        .in_set(ActorSet::Collect),
+    );
+    let w = src.world_mut();
+    w.run_schedule(FixedUpdate);
+    let before = WorldParts::capture(w).unwrap();
+    assert_eq!(before.runtime.inbox.len(), 1);
+    w.despawn(before.entities[0].entity);
+    let after = WorldParts::capture(w).unwrap();
+    assert!(after.runtime.inbox.is_empty());
+    assert_eq!(after.restore(app().world_mut()).unwrap().actors, 0);
+}
+
+#[test]
+fn capture_rejects_invalid_live_inbox_entries() {
+    for capability in [false, true] {
+        let mut src = app();
+        let player = src
+            .world()
+            .resource::<ActorRuntime>()
+            .archetype_id("player")
+            .unwrap();
+        let w = src.world_mut();
+        let target = spawn_actor(w, player).unwrap();
+        let order = ActorProducer::new(8).next_order();
+        if capability {
+            w.write_message(CapabilityMessage {
+                target,
+                order,
+                update: CapabilityUpdate::Set(
+                    SourceToken(10),
+                    PermissionSource {
+                        grant_capabilities: vec![CapabilityId::from_raw(u32::MAX)],
+                        ..default()
+                    },
+                ),
+            });
+        } else {
+            w.write_message(ActorMessage {
+                target,
+                order,
+                event: ActorEvent::RequestAbility(AbilityId::from_raw(u32::MAX)),
+            });
+        }
+        w.run_schedule(Last);
+        assert_eq!(WorldParts::capture(w), Err(CaptureError::InvalidInbox));
+    }
+}
+
+#[test]
+fn reverse_mapping_preserves_independent_actors_but_reorders_output() {
+    let mut src = app();
+    let mut dst = app();
+    let player = src
+        .world()
+        .resource::<ActorRuntime>()
+        .archetype_id("player")
+        .unwrap();
+    let mut producer = ActorProducer::new(8);
+    let ids = std::array::from_fn::<_, 3, _>(|_| spawn_actor(src.world_mut(), player).unwrap());
+    let mut reversed = ids.map(|_| dst.world_mut().spawn_empty().id());
+    reversed.reverse();
+    for target in ids {
+        src.world_mut().write_message(ActorMessage {
+            target,
+            order: producer.next_order(),
+            event: ActorEvent::Move,
+        });
+    }
+    src.world_mut().run_schedule(Last);
+    let index = |list: &[Entity], e| list.iter().position(|&id| id == e).unwrap();
+    WorldParts::capture(src.world())
+        .unwrap()
+        .try_map_entities(|e| Ok::<_, ()>(reversed[index(&ids, e)]))
+        .unwrap()
+        .restore(dst.world_mut())
+        .unwrap();
+    let run = |app: &mut App, list: &[Entity]| {
+        app.world_mut().run_schedule(FixedUpdate);
+        let mut p = WorldParts::capture(app.world())
+            .unwrap()
+            .try_map_entities(|e| Ok::<_, ()>(index(list, e)))
+            .unwrap();
+        p.entities.sort_by_key(|e| e.entity);
+        let mut output: Vec<_> = app
+            .world()
+            .resource::<ActorEffects>()
+            .effects()
+            .iter()
+            .map(|&(e, effect)| (index(list, e), effect))
+            .collect();
+        let mut order: Vec<_> = output.iter().map(|x| x.0).collect();
+        order.dedup();
+        output.sort_by_key(|x| x.0);
+        (p, output, order)
+    };
+    let (a, events, mut order) = run(&mut src, &ids);
+    let (b, restored, actual) = run(&mut dst, &reversed);
+    assert_eq!(a, b);
+    assert_eq!(events, restored);
+    assert_eq!(order.len(), 3);
+    order.reverse();
+    assert_eq!(order, actual);
+}
+
+#[test]
 fn fixed_update_is_busy_even_without_messages() {
     let mut a = app();
     a.add_systems(

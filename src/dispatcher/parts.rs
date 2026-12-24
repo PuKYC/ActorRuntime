@@ -486,10 +486,32 @@ impl RuntimeParts {
             world.get_resource(),
             world.get_resource().ok_or(CaptureError::UnsupportedState)?,
         );
+        let rt = world
+            .get_resource::<ActorRuntime>()
+            .ok_or(CaptureError::UnsupportedState)?;
         for work in i.work.iter().chain(&i.deferred) {
+            // Match run_actor: queued messages can outlive their actor, even
+            // when the host entity survives removal of ActorInstance.
             p.inbox.push(match work {
-                Work::Actor(m) => InboxParts::Actor(m.target, m.order, m.event),
-                Work::Capability(m) => InboxParts::Capability(m.target, m.order, m.update.clone()),
+                Work::Actor(m) => {
+                    if world.get::<ActorInstance>(m.target).is_none() {
+                        continue;
+                    }
+                    if !rt.valid_event(m.event) {
+                        return Err(CaptureError::InvalidInbox);
+                    }
+                    InboxParts::Actor(m.target, m.order, m.event)
+                }
+                Work::Capability(m) => {
+                    if world.get::<ActorInstance>(m.target).is_none() {
+                        continue;
+                    }
+                    if let CapabilityUpdate::Set(_, source) = &m.update {
+                        rt.validate_source(source)
+                            .map_err(|_| CaptureError::InvalidInbox)?;
+                    }
+                    InboxParts::Capability(m.target, m.order, m.update.clone())
+                }
                 _ => return Err(CaptureError::RuntimeBusy),
             });
         }

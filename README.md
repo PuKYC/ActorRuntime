@@ -4,7 +4,7 @@
 
 ## 运行
 
-当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.5.11（Final Verification & Stabilization）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
+当前 package version 为 `0.1.0`，对应内部架构里程碑 v2.6.1（Restoration Correctness & Hardening）；版本对应关系与变更记录见 [CHANGELOG.md](<CHANGELOG.md>)。
 
 使用 Rust 1.95.0（由 [rust-toolchain.toml](<rust-toolchain.toml>) 指定）。示例无窗口，也不需要实时帧循环。依赖 `plusthree` 0.1.9 的发布清单声明 MSRV 1.98；[vendor](<vendor>) 中的本地副本只调整 MSRV 元数据并去掉下游不构建的示例/测试声明，内核源码保持不变，通过 [Cargo.toml](<Cargo.toml>) 的 `[patch.crates-io]` 启用。
 
@@ -35,7 +35,7 @@ Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorS
 
 默认启用 `assets-json`、`attributes`、`tags`；`effects`（依赖 `attributes` 与 `tags`）和 `ability-gameplay`（依赖 `attributes`、`tags` 与 `effects`）是独立可选模块，包含在 `full` 中但不进入 `default`。关闭默认 feature 后，JSON 加载器及其依赖不会编译，但 `ActorBuilder`、typed 图、`spawn_actor` 和 `ActorRuntimePlugin` 仍可用；[tests/builder.rs](<tests/builder.rs>) 覆盖这条路径，未启用 `ability-gameplay` 或未声明 Gameplay 定义的技能始终保持原有行为。
 
-## Runtime Parts 与恢复（v2.6）
+## Runtime Parts 与恢复（v2.6.1）
 
 `actor_runtime::parts` 提供逻辑状态的只读访问和独立的 Rust 数据。宿主负责存储格式、版本迁移、稳定实体 ID 和定义版本匹配。运行时 ID 仅在相同编译定义下有意义；`machine_id` 相同并不能保证定义相同。无需开启 JSON 或 serde。
 
@@ -51,6 +51,12 @@ let setup = || {
 let mut src = setup();
 let player = src.world().resource::<ActorRuntime>().archetype_id("player").unwrap();
 let old = spawn_actor(src.world_mut(), player).unwrap();
+src.world_mut().write_message(ActorMessage {
+    target: old,
+    order: ActorProducer::new(8).next_order(),
+    event: ActorEvent::Move,
+});
+src.world_mut().run_schedule(Last);
 let parts = WorldParts::capture(src.world()).unwrap();
 let saved = parts.try_map_entities(|e| (e == old).then_some(42_u64).ok_or(e)).unwrap();
 
@@ -59,12 +65,16 @@ let new = dst.world_mut().spawn_empty().id();
 let mapped = saved.try_map_entities(|id| (id == 42).then_some(new).ok_or(id)).unwrap();
 let plan = mapped.prepare(dst.world_mut()).unwrap();
 assert_eq!(plan.apply().actors, 1);
+dst.world_mut().run_schedule(FixedUpdate);
+assert_eq!(dst.world().resource::<ActorEffects>().tick(), 1);
 ```
 
-- 在 `FixedUpdate` 之外调用 `capture`，最好在 `Last` 收取消息后。已进入 Inbox 的 Actor/权限消息会保留；未读取的请求返回 `PendingExternalMessages`，等待正常收取后再试。进行中的技能授权、绑定回执及清理工作不能跨边界恢复。隔离 Actor 不支持导出。
+- 在 `FixedUpdate` 之外调用 `capture`，最好在 `Last` 收取消息后。未读取的请求返回 `PendingExternalMessages`，等待正常收取后再试。已收取的 Actor/权限消息按分发规则跳过已销毁或已移除 `ActorInstance` 的目标；仍有 Actor 的目标若收到无效事件或权限来源，捕获返回 `InvalidInbox`。进行中的技能授权、绑定回执及清理工作不能跨边界恢复。隔离 Actor 不支持导出。
+- `try_map_entities` 只转换引用。分发按目标 `Entity` 排序；反向映射会改变跨 Actor 输出顺序，也可能影响依赖该顺序的结算。需要逐 Tick 复现时应保留目标的相对 `Entity` 排序，并保持宿主输入及顺序一致。
 - 目标运行时需在 Tick 0，使用相同定义、插件顺序、固定步长及命名空间，且没有已安装的运行时组件。先创建所有目标实体（包括外部引用），再映射每个引用。`prepare` 独占借用 World，校验失败或丢弃计划不会写入。`apply` 期间宿主观察器不得销毁目标或修改运行时。可用 `restore` 合并这两步。
 - 捕获包含已挂载的属性、标签、效果及技能组件，也包括非 Actor 目标。保留源令牌及计数器；宿主手动分配的令牌应避开插件保留区间。效果贡献只恢复一次，冷却由受保护的效果实例重建。不会重放技能费用、周期执行或上次 Tick 输出。`ActorInstance::from_parts` 只构造独立组件，安装定时器和跨实体绑定请使用完整的 World API。
-- `cargo run --release --example parts_perf -- 10000` 分别测量捕获、映射、准备与安装。只有显式调用 Parts API 才会扫描 World。
+- `cargo run --release --features full --example parts_perf -- 10000 30 10` 分别测量捕获、映射、准备与安装；第三个参数指定 Gameplay 每个 Actor 的效果总数（含冷却）。只有显式调用 Parts API 才会扫描 World。
+- `cargo test --release --features full --test restoration -- --include-ignored` 包含 128 Actor / 10,000 Tick / 100 次恢复的固定种子差分测试。
 
 ## 持续性能基准
 

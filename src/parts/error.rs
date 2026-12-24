@@ -183,6 +183,9 @@ pub enum CaptureError {
     #[error("host messages are still pending outside the runtime inbox")]
     PendingExternalMessages,
 
+    #[error("collected event or permission source is invalid for this runtime")]
+    InvalidInbox,
+
     #[error("an actor entry is invalid or not owned by this runtime")]
     InvalidActor,
 

@@ -2,6 +2,12 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.6.1 — Restoration Correctness & Hardening (crate `0.1.0`)
+
+- 捕获 Inbox 时跳过已失去 Actor 的目标，仍有 Actor 的非法事件或权限来源返回 `CaptureError::InvalidInbox`。恢复继续严格检查目标引用。
+- 新增反向实体映射、连续恢复、串并行随机差分及损坏数据拒绝测试。明确跨 Actor 输出顺序依赖目标 `Entity`，未引入稳定身份或排序 API。
+- `parts_perf` 支持指定每个 Gameplay Actor 的效果总数。
+
 ## v2.6 — Runtime Parts & Restoration API (crate `0.1.0`)
 
 - 新增 `parts` 模块，支持在固定 Tick 之间导出逻辑状态、映射实体、校验并恢复到宿主准备好的新 World。恢复时重建权限、定时器及可选模块的索引，保留尚未发布的初始化通知和已收取的消息。

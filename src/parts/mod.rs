@@ -10,6 +10,8 @@
 //!    stable host key, then back to a live entity in the destination. Use the
 //!    same mapping for repeated references. The host owns schema compatibility:
 //!    compiled IDs are local to the same chart and registry definitions.
+//!    Dispatch groups are ordered by destination `Entity`. Preserve relative
+//!    entity order when replay depends on cross-actor publication order.
 //! 3. Install the same plugins and settings in a fresh destination and create
 //!    the target entities without runtime components. [`WorldParts::prepare`]
 //!    checks the entire batch before [`RestorePlan::apply`] installs it.

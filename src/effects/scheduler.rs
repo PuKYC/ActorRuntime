@@ -135,17 +135,17 @@ impl EffectSchedule {
         }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     fn assert_accounting(&self) {
-        debug_assert_eq!(self.pending, self.live + self.stale);
-        debug_assert_eq!(self.live, self.live_index.len());
+        assert_eq!(self.pending, self.live + self.stale);
+        assert_eq!(self.live, self.live_index.len());
         let target_keys: usize = self.by_target.values().map(|keys| keys.len()).sum();
-        debug_assert_eq!(self.live, target_keys);
-        debug_assert_eq!(
+        assert_eq!(self.live, target_keys);
+        assert_eq!(
             self.live,
             self.slots.iter().filter(|slot| slot.is_some()).count()
         );
-        debug_assert_eq!(
+        assert_eq!(
             self.slots.len(),
             self.live + self.free_slots.len(),
             "slot free list must cover unused slots"
