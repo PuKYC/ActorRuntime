@@ -38,8 +38,8 @@ pub struct ActorOrder {
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActorProducer {
-    id: u32,
-    sequence: u64,
+    pub(super) id: u32,
+    pub(super) sequence: u64,
 }
 
 impl ActorProducer {
@@ -81,7 +81,7 @@ pub struct ActorMessage {
     pub event: ActorEvent,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CapabilityUpdate {
     Set(SourceToken, PermissionSource),
     Remove(SourceToken),
@@ -96,8 +96,8 @@ pub struct CapabilityMessage {
 
 #[derive(Resource, Default)]
 pub(super) struct Inbox {
-    actor_cursor: MessageCursor<ActorMessage>,
-    capability_cursor: MessageCursor<CapabilityMessage>,
+    pub(super) actor_cursor: MessageCursor<ActorMessage>,
+    pub(super) capability_cursor: MessageCursor<CapabilityMessage>,
     pub(super) work: Vec<Work>,
     /// Work addressed to actors spawned during the current tick. It is merged
     /// back into `work` on the next tick so initial notifications always

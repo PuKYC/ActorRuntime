@@ -39,6 +39,18 @@ pub(crate) struct TimerQueue {
 }
 
 impl TimerQueue {
+    pub(crate) fn live_entries(&self) -> impl Iterator<Item = (&DueTimer, u64)> {
+        self.buckets
+            .values()
+            .flatten()
+            .chain(&self.staged)
+            .filter(|t| self.is_current(t))
+            .map(|t| (t, t.generation))
+    }
+
+    pub(crate) fn live_len(&self) -> usize {
+        self.live_count
+    }
     pub(crate) fn schedule(&mut self, entity: Entity, key: TimerKey, due_tick: u64) {
         let Self {
             deadlines,

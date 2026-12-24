@@ -30,6 +30,52 @@ fn demo_ids(registry: &AttributeRegistry) -> (AttributeId, AttributeId, Attribut
 }
 
 #[test]
+fn restored_dirty_values_respect_settled_bounds_and_keep_pending_inputs() {
+    let registry = demo_registry();
+    let (cap, health, _, _) = demo_ids(&registry);
+    let mut set = AttributeSet::new(&registry);
+    set.set_base(cap, 40.0).unwrap();
+    set.restore(health, 50.0).unwrap();
+    let mut parts = set.to_parts();
+    for (id, invalid) in [(cap, 0.0), (health, 101.0), (health, -1.0)] {
+        let mut bad = parts.clone();
+        bad.values[id.index()].current = Some(invalid);
+        assert!(AttributeSet::from_parts(&registry, bad).is_err());
+    }
+    let mut incomplete = parts.clone();
+    incomplete.dirty = vec![cap];
+    assert!(AttributeSet::from_parts(&registry, incomplete).is_err());
+
+    parts.values.reverse();
+    let mut restored = AttributeSet::from_parts(&registry, parts).unwrap();
+    assert_eq!(restored.to_parts(), set.to_parts());
+    assert_eq!(restored.recalculate(), set.recalculate());
+}
+
+#[test]
+fn restore_derives_omitted_values_and_rejects_duplicate_modifier_keys() {
+    let registry = demo_registry();
+    let (cap, _, attack, _) = demo_ids(&registry);
+    let mut parts = AttributeSet::new(&registry).into_parts();
+    for value in &mut parts.values {
+        value.current = None;
+    }
+    let modifier = AttributeModifierParts::new(SourceToken(7), attack, ModifierOp::Add(4.0));
+    parts.modifiers.push(modifier);
+    parts.modifiers.push(AttributeModifierParts::new(
+        SourceToken(7),
+        cap,
+        ModifierOp::Add(1.0),
+    ));
+    let set = AttributeSet::from_parts(&registry, parts.clone()).unwrap();
+    assert_eq!(set.get(attack), 14.0);
+    assert_eq!(set.get(cap), 101.0);
+    assert!(!set.is_dirty());
+    parts.modifiers.push(modifier.priority(2));
+    assert!(AttributeSet::from_parts(&registry, parts).is_err());
+}
+
+#[test]
 fn registry_resolves_names_and_validates_references() {
     let registry = demo_registry();
     assert_eq!(registry.len(), 4);

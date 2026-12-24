@@ -1795,6 +1795,244 @@ fn cooldown_start_execute_end_timings_and_interrupt_preserves_started() {
 }
 
 #[test]
+fn parts_restore_cross_actor_binding_and_cooldown_without_replay() {
+    let fixture = Fixture::new();
+    let setup = || {
+        Harness::new(fixture.runtime(vec![GameplayAbilityBuilder::new("channel")
+        .cost(fixture.mana(),10.).cooldown(5).effect_binding(AbilityEffectBinding::new(
+            AbilityEffectTrigger::Execute,fixture.target_buff(),AbilityEffectTarget::Target))]))
+    };
+    let mut a = setup();
+    let caster = a.spawn("actor");
+    let target = a.spawn("actor");
+    a.request_target(caster, "channel", target);
+    a.tick();
+    let mut b = setup();
+    let t = b.app.world_mut().spawn_empty().id();
+    let c = b.app.world_mut().spawn_empty().id();
+    let p = WorldParts::capture(a.app.world())
+        .unwrap()
+        .try_map_entities(|e| {
+            if e == caster {
+                Ok(c)
+            } else if e == target {
+                Ok(t)
+            } else {
+                Err(())
+            }
+        })
+        .unwrap();
+    let mut bad = p.clone();
+    bad.entities
+        .iter_mut()
+        .find_map(|e| e.gameplay.as_mut())
+        .unwrap()
+        .active[0]
+        .bound_effects[0]
+        .target = c;
+    assert!(bad.restore(b.app.world_mut()).is_err());
+    assert!(b.app.world().get::<ActorInstance>(t).is_none());
+    p.restore(b.app.world_mut()).unwrap();
+    assert!(b.app.world().resource::<Messages<EffectEvent>>().is_empty());
+    assert!(
+        b.app
+            .world()
+            .resource::<Messages<EffectReceipt>>()
+            .is_empty()
+    );
+    assert_eq!(b.attributes(c).get(fixture.mana()), 90.);
+    assert_eq!(b.attributes(t).get(fixture.attack()), 12.);
+    assert_eq!(
+        CooldownQuery::new(b.app.world()).independent_remaining(c, b.ability("channel")),
+        5
+    );
+    b.app.world_mut().despawn(c);
+    b.tick();
+    assert_eq!(b.attributes(t).get(fixture.attack()), 10.);
+}
+
+#[test]
+fn parts_restore_preparing_cast_requires_its_live_start_cooldown() {
+    let fixture = Fixture::new();
+    let setup = || {
+        Harness::new(fixture.runtime(vec![
+            GameplayAbilityBuilder::new("cast")
+                .cost_at(CostTiming::Execute, fixture.mana(), 10.)
+                .cooldown_at(CooldownStartTiming::Start, CooldownKind::Independent, 5),
+        ]))
+    };
+    let mut source = setup();
+    let actor = source.spawn("actor");
+    source.request(actor, "cast");
+    source.tick();
+    let mut dest = setup();
+    let restored = dest.app.world_mut().spawn_empty().id();
+    let parts = WorldParts::capture(source.app.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(restored))
+        .unwrap();
+    let mut bad = parts.clone();
+    bad.entities[0].gameplay.as_mut().unwrap().active[0]
+        .cooldown_instances
+        .clear();
+    assert!(matches!(
+        bad.restore(dest.app.world_mut()),
+        Err(RestoreError::Ability { path, .. }) if path == "cooldown_instances"
+    ));
+    parts.restore(dest.app.world_mut()).unwrap();
+    dest.tick();
+    dest.tick();
+    assert_eq!(
+        dest.action(restored).unwrap().phase,
+        AbilityPhase::Executing
+    );
+    assert_eq!(dest.attributes(restored).get(fixture.mana()), 90.);
+}
+
+#[test]
+fn parts_restore_does_not_assign_a_replacement_cooldown_to_the_cast() {
+    let fixture = Fixture::new();
+    let setup =
+        || Harness::new(fixture.runtime(vec![GameplayAbilityBuilder::new("channel").cooldown(1)]));
+    let mut source = setup();
+    let actor = source.spawn("actor");
+    source.request(actor, "channel");
+    source.tick();
+    source.tick();
+    let effect = source
+        .runtime()
+        .effect_id("__actor_runtime.ability_gameplay.cooldown.channel.0")
+        .unwrap();
+    source.app.world_mut().write_message(EffectRequest {
+        target: actor,
+        order: source.producer.next_order(),
+        command: EffectCommand::Apply {
+            effect,
+            instigator: Some(actor),
+        },
+    });
+    source.tick();
+    let mut dest = setup();
+    let restored = dest.app.world_mut().spawn_empty().id();
+    let parts = WorldParts::capture(source.app.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(restored))
+        .unwrap();
+    let mut bad = parts.clone();
+    let replacement = bad.entities[0].effects.as_ref().unwrap().instances[0].instance;
+    bad.entities[0].gameplay.as_mut().unwrap().active[0]
+        .cooldown_instances
+        .push(replacement);
+    assert!(matches!(
+        bad.restore(dest.app.world_mut()),
+        Err(RestoreError::Ability { path, .. }) if path == "cooldown_instances"
+    ));
+    parts.restore(dest.app.world_mut()).unwrap();
+    assert_eq!(
+        CooldownQuery::new(dest.app.world())
+            .independent_remaining(restored, dest.ability("channel")),
+        1
+    );
+}
+
+#[test]
+fn parts_restore_rejects_declared_bindings_before_their_trigger() {
+    let fixture = Fixture::new();
+    let triggers = [
+        AbilityEffectTrigger::Execute,
+        AbilityEffectTrigger::Recover,
+        AbilityEffectTrigger::Periodic,
+        AbilityEffectTrigger::End,
+        AbilityEffectTrigger::Stop,
+        AbilityEffectTrigger::Interrupt,
+    ];
+    let setup = || {
+        let mut cast = GameplayAbilityBuilder::new("cast").periodic(2);
+        for trigger in [AbilityEffectTrigger::Start].into_iter().chain(triggers) {
+            cast = cast.effect_binding(AbilityEffectBinding::new(
+                trigger,
+                fixture.buff(),
+                AbilityEffectTarget::Caster,
+            ));
+        }
+        Harness::new(fixture.runtime(vec![cast]))
+    };
+    let mut source = setup();
+    let actor = source.spawn("actor");
+    source.request(actor, "cast");
+    source.tick();
+    let mut dest = setup();
+    let restored = dest.app.world_mut().spawn_empty().id();
+    let parts = WorldParts::capture(source.app.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(restored))
+        .unwrap();
+    for trigger in triggers {
+        let mut bad = parts.clone();
+        bad.entities[0].gameplay.as_mut().unwrap().active[0].bound_effects[0].trigger = trigger;
+        assert!(
+            matches!(
+                bad.restore(dest.app.world_mut()),
+                Err(RestoreError::Ability { path, .. }) if path == "binding"
+            ),
+            "{trigger:?}"
+        );
+    }
+    parts.restore(dest.app.world_mut()).unwrap();
+    assert_eq!(dest.attributes(restored).get(fixture.attack()), 15.);
+}
+
+#[test]
+fn parts_restore_resumes_periodic_costs_on_the_original_cadence() {
+    let fixture = Fixture::new();
+    let setup = || {
+        Harness::new(fixture.runtime(vec![
+        GameplayAbilityBuilder::new("channel")
+            .periodic(2)
+            .cost_at(CostTiming::Periodic, fixture.mana(), 5.)
+            .periodic_effect(fixture.buff(), AbilityEffectTarget::Caster),
+    ]))
+    };
+    let mut source = setup();
+    let actor = source.spawn("actor");
+    source.request(actor, "channel");
+    for _ in 0..4 {
+        source.tick();
+    }
+    let mut dest = setup();
+    let restored = dest.app.world_mut().spawn_empty().id();
+    let parts = WorldParts::capture(source.app.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(restored))
+        .unwrap();
+    let mut bad = parts.clone();
+    bad.entities[0].gameplay.as_mut().unwrap().active[0].periodic_next_tick =
+        Some(parts.runtime.tick + 2);
+    assert!(matches!(
+        bad.restore(dest.app.world_mut()),
+        Err(RestoreError::Ability { path, .. }) if path == "periodic_next_tick"
+    ));
+    let mut bad = parts.clone();
+    bad.entities[0].effects.as_mut().unwrap().instances[0].start_tick = parts.runtime.tick;
+    assert!(matches!(
+        bad.restore(dest.app.world_mut()),
+        Err(RestoreError::Ability { path, .. }) if path == "binding"
+    ));
+    parts.restore(dest.app.world_mut()).unwrap();
+    assert_eq!(dest.attributes(restored).get(fixture.mana()), 95.);
+    assert_eq!(dest.attributes(restored).get(fixture.attack()), 15.);
+    for mana in [90., 90., 85.] {
+        source.tick();
+        dest.tick();
+        assert_eq!(dest.attributes(restored).get(fixture.mana()), mana);
+        assert_eq!(
+            dest.attributes(restored).get(fixture.attack()),
+            source.attributes(actor).get(fixture.attack())
+        );
+    }
+}
+
+#[test]
 fn death_despawn_and_isolation_cleanup_active_abilities_and_bound_effects() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime(vec![

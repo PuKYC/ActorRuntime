@@ -8,6 +8,14 @@ macro_rules! id {
             pub const fn index(self) -> usize {
                 self.0 as usize
             }
+
+            /// Construct an identifier from its raw compiled-runtime index.
+            ///
+            /// IDs are validated against the owning runtime when restored
+            /// from public Parts.
+            pub const fn from_raw(raw: u32) -> Self {
+                Self(raw)
+            }
         }
     };
 }
@@ -23,6 +31,18 @@ id!(ArchetypeId);
 /// that Actor, including across death and revival.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ActionInstanceId(pub(crate) u64);
+
+impl ActionInstanceId {
+    /// Construct an action instance identifier from its raw sequential value.
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Raw sequential value, useful for host persistence DTOs.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Shared behavior template for an ability. All templates use the
 /// parameterized ExecutingAbility phases; the template records the intended

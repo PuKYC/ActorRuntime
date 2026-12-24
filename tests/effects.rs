@@ -46,6 +46,175 @@ fn request(app: &mut App, target: Entity, order: ActorOrder, command: EffectComm
 }
 
 #[test]
+fn parts_period_and_permission_continuation() {
+    let mut a = demo_app();
+    let actor = spawn_with_sets(&mut a, "player");
+    let mut producer = ActorProducer::new(40);
+    for name in ["poison", "freeze"] {
+        let effect = a
+            .world()
+            .resource::<ActorRuntime>()
+            .effect_id(name)
+            .unwrap();
+        request(
+            &mut a,
+            actor,
+            producer.next_order(),
+            EffectCommand::Apply {
+                effect,
+                instigator: Some(actor),
+            },
+        );
+    }
+    tick(&mut a);
+    assert_eq!(
+        WorldParts::capture(a.world()),
+        Err(CaptureError::PendingExternalMessages)
+    );
+    a.world_mut().run_schedule(Last);
+    let mut b = demo_app();
+    let target = b.world_mut().spawn_empty().id();
+    let saved = WorldParts::capture(a.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(target))
+        .unwrap();
+    let mut bad = saved.clone();
+    bad.entities[0].effects.as_mut().unwrap().instances[0].stacks = 0;
+    assert!(bad.restore(b.world_mut()).is_err());
+    assert_eq!(b.world().resource::<EffectSchedule>().live(), 0);
+    saved.restore(b.world_mut()).unwrap();
+    assert_eq!(b.world().resource::<EffectSchedule>().live(), 3);
+    for _ in 0..181 {
+        assert_eq!(
+            a.world().get::<AttributeSet>(actor).unwrap().to_parts(),
+            b.world().get::<AttributeSet>(target).unwrap().to_parts()
+        );
+        assert_eq!(
+            a.world().get::<ActorInstance>(actor).unwrap().to_parts(),
+            b.world().get::<ActorInstance>(target).unwrap().to_parts()
+        );
+        tick(&mut a);
+        tick(&mut b);
+    }
+}
+
+#[test]
+fn parts_reject_impossible_effect_history_and_contributions_atomically() {
+    let mut app = demo_app();
+    let actor = spawn_with_sets(&mut app, "player");
+    let mut order = ActorProducer::new(40);
+    let poison = effect_id(&app, "poison");
+    let freeze = effect_id(&app, "freeze");
+    apply(&mut app, actor, &mut order, poison, None);
+    tick(&mut app);
+    apply(&mut app, actor, &mut order, poison, None);
+    apply(&mut app, actor, &mut order, freeze, None);
+    tick(&mut app);
+    app.world_mut().run_schedule(Last);
+    let mut dest = demo_app();
+    let target = dest.world_mut().spawn_empty().id();
+    let saved = WorldParts::capture(app.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(target))
+        .unwrap();
+    let before = WorldParts::capture(dest.world()).unwrap();
+    let mut reject = |edit: fn(&mut EntityParts)| {
+        let mut bad = saved.clone();
+        edit(&mut bad.entities[0]);
+        assert!(bad.restore(dest.world_mut()).is_err());
+        assert_eq!(WorldParts::capture(dest.world()).unwrap(), before);
+        assert_eq!(dest.world().resource::<EffectSchedule>().live(), 0);
+    };
+    reject(|e| e.effects.as_mut().unwrap().instances[0].generation = 0);
+    reject(|e| e.effects.as_mut().unwrap().instances[0].stacks = 3);
+    reject(|e| e.effects.as_mut().unwrap().instances[0].expire_tick = Some(303));
+    reject(|e| e.effects.as_mut().unwrap().instances[0].expire_tick = Some(300));
+    reject(|e| e.effects.as_mut().unwrap().instances[0].next_period_tick = Some(62));
+    reject(|e| e.effects.as_mut().unwrap().instances[1].generation = 1);
+    reject(|e| e.attributes.as_mut().unwrap().modifiers[0].priority += 1);
+    reject(|e| {
+        let tags = &mut e.tags.as_mut().unwrap().contributions;
+        tags[0].tags = tags[1].tags.clone();
+    });
+    saved.restore(dest.world_mut()).unwrap();
+    assert_eq!(dest.world().resource::<EffectSchedule>().live(), 3);
+}
+
+#[test]
+fn parts_validate_permission_updates_even_when_the_effect_was_cleared() {
+    let mut app = demo_app();
+    let actor = spawn_with_sets(&mut app, "player");
+    let mut order = ActorProducer::new(40);
+    let freeze = effect_id(&app, "freeze");
+    apply(&mut app, actor, &mut order, freeze, None);
+    request(&mut app, actor, order.next_order(), EffectCommand::Clear);
+    tick(&mut app);
+    app.world_mut().run_schedule(Last);
+    let mut dest = demo_app();
+    let target = dest.world_mut().spawn_empty().id();
+    let saved = WorldParts::capture(app.world())
+        .unwrap()
+        .try_map_entities(|_| Ok::<_, ()>(target))
+        .unwrap();
+    let [
+        InboxParts::Capability(_, set, CapabilityUpdate::Set(token, _)),
+        InboxParts::Capability(_, remove, CapabilityUpdate::Remove(_)),
+    ] = saved.runtime.inbox.as_slice()
+    else {
+        panic!("expected same-tick Set and Remove")
+    };
+    let mut reject = |message: InboxParts| {
+        let mut bad = saved.clone();
+        bad.runtime.inbox.push(message);
+        assert!(bad.restore(dest.world_mut()).is_err());
+    };
+    reject(saved.runtime.inbox[0].clone());
+    reject(InboxParts::Actor(target, *set, ActorEvent::Die));
+    reject(InboxParts::Capability(
+        target,
+        order.next_order(),
+        CapabilityUpdate::Remove(*token),
+    ));
+    let mut bad = saved.clone();
+    bad.runtime.inbox[1] = InboxParts::Capability(target, *set, CapabilityUpdate::Remove(*token));
+    assert!(bad.restore(dest.world_mut()).is_err());
+    for token in [
+        SourceToken(token.0 + 1), // allocated to the removed freeze's modifier
+        SourceToken(saved.effects.unwrap().tokens.next),
+        SourceToken(u64::MAX),
+    ] {
+        let mut bad = saved.clone();
+        let InboxParts::Capability(_, _, CapabilityUpdate::Set(s, _)) = &mut bad.runtime.inbox[0]
+        else {
+            unreachable!()
+        };
+        *s = token;
+        bad.runtime.inbox[1] =
+            InboxParts::Capability(target, *remove, CapabilityUpdate::Remove(token));
+        assert!(bad.restore(dest.world_mut()).is_err());
+    }
+    let mut bad = saved.clone();
+    let InboxParts::Capability(_, _, CapabilityUpdate::Set(_, source)) = &mut bad.runtime.inbox[0]
+    else {
+        unreachable!()
+    };
+    source.block_capabilities.clear();
+    assert!(bad.restore(dest.world_mut()).is_err());
+    saved.restore(dest.world_mut()).unwrap();
+    tick(&mut dest);
+    assert!(
+        dest.world()
+            .get::<ActorInstance>(target)
+            .unwrap()
+            .to_parts()
+            .unwrap()
+            .permissions
+            .sources
+            .is_empty()
+    );
+}
+
+#[test]
 fn demo_json_loads_and_has_all_definitions() {
     let app = demo_app();
     let runtime = app.world().resource::<ActorRuntime>();

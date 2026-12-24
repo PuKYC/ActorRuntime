@@ -2,6 +2,11 @@
 
 ActorRuntime 的 package version 目前固定为 `0.1.0`；下表记录 crate 版本与内部架构里程碑的对应关系。公开发布前会再决定 semver 策略。
 
+## v2.6 — Runtime Parts & Restoration API (crate `0.1.0`)
+
+- 新增 `parts` 模块，支持在固定 Tick 之间导出逻辑状态、映射实体、校验并恢复到宿主准备好的新 World。恢复时重建权限、定时器及可选模块的索引，保留尚未发布的初始化通知和已收取的消息。
+- 属性、标签、效果和 Gameplay 技能沿用各自的 feature。新增 `parts_perf` 示例，分别计量捕获、映射、校验与安装。
+
 ## v2.5.11 — Final Verification & Stabilization (crate `0.1.0`)
 
 - 新增新索引结构的随机参考模型差分测试：`TimerQueue` 覆盖调度/替换/取消/实体取消/按截止与代次批量提取及消费、`EffectSchedule` 覆盖插入/原地重排/实例取消/实体批量移除/压缩/到期提取与清空重建（含相同截止 Tick、相同排序键与反复取消重排）、`GameplayActivityIndex` 周期索引最小堆覆盖更新/移除/到期弹出/Actor 清理与堆不变量；全部按固定随机种子与独立有序参考模型逐步比对。

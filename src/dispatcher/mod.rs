@@ -3,6 +3,7 @@
 mod dispatch;
 mod inbox;
 pub(crate) mod lifecycle;
+pub(crate) mod parts;
 mod plugin;
 mod reconcile;
 

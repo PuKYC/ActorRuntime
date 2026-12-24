@@ -250,6 +250,15 @@ pub struct ActorRuntime {
 }
 
 impl ActorRuntime {
+    pub(crate) fn valid_event(&self, event: ActorEvent) -> bool {
+        match event {
+            ActorEvent::RequestAbility(id) => self.ability_spec(id).is_some(),
+            ActorEvent::Custom { id, .. } => self.event_names.iter().any(|(name, &key)| {
+                key == id && matches!(EventMatch::named(id, name), Some(EventMatch::Custom(_)))
+            }),
+            _ => true,
+        }
+    }
     pub fn machine_id(&self) -> &str {
         self.machine.def().id()
     }

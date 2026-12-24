@@ -6,6 +6,13 @@ use plusthree::ir::{StateId, StateSet};
 
 use crate::{CapabilityId, StateKey};
 
+pub mod parts;
+
+pub use parts::{
+    ActorProducerParts, ExtensionIdAllocatorParts, PermissionParts, PermissionSourceParts,
+    SourceAllocatorParts, SourceTokenAllocatorParts,
+};
+
 pub const MAX_SPEED_MULTIPLIER: f32 = 8.0;
 
 /// Key for one permission source on an actor. Distinct live sources on the

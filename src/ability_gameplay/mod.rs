@@ -5,6 +5,11 @@
 //! without a gameplay declaration keep the original v2.4 behavior unchanged.
 
 mod cooldown;
+pub mod parts;
+pub use parts::{
+    ActiveAbilityParts, BoundEffectParts, GameplayAbilityParts, PendingActivationParts,
+    ResolvedTargetsParts,
+};
 mod definition;
 mod plugin;
 mod query;

@@ -73,5 +73,6 @@ pub use crate::{
 pub use crate::load_attribute_registry;
 #[cfg(all(feature = "assets-json", feature = "tags"))]
 pub use crate::load_tag_registry;
+pub use crate::parts::*;
 #[cfg(feature = "assets-json")]
 pub use crate::{CallbackRegistry, LoadError, RegistryError, load_actor_runtime};

@@ -1,6 +1,6 @@
 //! Request collection, deterministic ordering, conflict rejection, and command dispatch.
 
-use bevy::{ecs::message::MessageReader, prelude::*};
+use bevy::prelude::*;
 
 use super::metrics;
 use super::{
@@ -74,10 +74,13 @@ fn command_identity(
 }
 
 pub(crate) fn collect_effect_requests(
-    mut reader: MessageReader<EffectRequest>,
+    messages: Res<Messages<EffectRequest>>,
     mut scratch: ResMut<EffectScratch>,
 ) {
-    scratch.requests.extend(reader.read().cloned());
+    let scratch = &mut *scratch;
+    scratch
+        .requests
+        .extend(scratch.request_cursor.read(&messages).cloned());
 }
 
 pub(crate) fn apply_effects(world: &mut World) {

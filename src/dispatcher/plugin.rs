@@ -98,8 +98,8 @@ pub enum ActorDispatchMode {
 /// Bevy does not order unrelated systems that contend for this resource.
 #[derive(Resource, Debug, Default)]
 pub struct ExtensionIdAllocator {
-    next_producer: u32,
-    next_source_token: u64,
+    pub(super) next_producer: u32,
+    pub(super) next_source_token: u64,
 }
 
 impl ExtensionIdAllocator {

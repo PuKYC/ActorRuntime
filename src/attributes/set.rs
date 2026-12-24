@@ -37,17 +37,21 @@ pub struct AttributeChange {
 /// attribute per settlement.
 #[derive(Component, Clone, Debug)]
 pub struct AttributeSet {
-    registry: AttributeRegistry,
-    values: Vec<AttributeValue>,
-    modifiers: SmallVec<[AttributeModifier; 2]>,
-    dirty: FixedBitSet,
+    pub(super) registry: AttributeRegistry,
+    pub(super) values: Vec<AttributeValue>,
+    pub(super) modifiers: SmallVec<[AttributeModifier; 2]>,
+    pub(super) dirty: FixedBitSet,
     /// Reusable snapshot used while settling dirty bits so `self.dirty` can
     /// receive resource dependents without cloning per settlement.
-    dirty_scratch: FixedBitSet,
+    pub(super) dirty_scratch: FixedBitSet,
 }
 
 fn modifier_order(modifier: &AttributeModifier) -> (u32, i16, u64) {
     (modifier.attribute.0, modifier.priority, modifier.source.0)
+}
+
+pub(super) fn sort_modifiers(modifiers: &mut [AttributeModifier]) {
+    modifiers.sort_unstable_by_key(modifier_order);
 }
 
 impl AttributeSet {

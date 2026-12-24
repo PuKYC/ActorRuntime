@@ -1,0 +1,5 @@
+suite,case,paired_delta_pct,slower_pairs,median_or_batch_us_before,median_or_batch_us_after,p95_us_before,p95_us_after,p99_us_before,p99_us_after,calls_before,calls_after,bytes_before,bytes_after
+gameplay-1000,unused_actors,-0.03,1,3.958,3.854,4.062,3.959,4.428,4.063,0.0,0.0,0.0,0.0
+gameplay-1000,repeated_interrupt,0.45,4,3885.157,3921.458,4189.583,4074.427,4844.01,4489.322,0.01,0.01,368.0,368.0
+effects-10000,mass_dispel,-0.84,2,3774.9,3686.61,4672.08,4052.29,5070.52,4480.78,2500.02,2500.02,1215485.89,1215485.89
+parallel-timers-10000,timers,0.84,3,10323.542,10343.333,23064.114,13980.0,30881.042,24310.937,,,,

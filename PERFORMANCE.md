@@ -2,6 +2,59 @@
 
 > **基线说明**：文首 `v2.2.1 本机基线（2026-12-21）` 是当前 crate `0.1.0` 的参考采样，`plusthree 0.1.9 升级回归` 是同日版本间配对记录。其余表格为共享技能模板重构（提交 `1c201fa`）之前、Rust 1.98.0 下采集的历史数据，对应 `056f6bc` 及更早的实现，未在 Rust 1.95 与新的技能生命周期通知/Ability 注册表改动后重新测量。后续版本加入的 `ActionPhaseChanged` / `ActionExecuted` 通知、阶段策略重构和共享执行状态不在这些历史数字的覆盖范围内；比较新版本时应重新运行配对基准，不能直接把这些表格当作当前版本性能。
 
+## v2.6 未调用 Parts 时的 Tick 配对测试（2026-12-24）
+
+同机 ARM64 Linux，Rust 1.95.0，Release，`taskset -c 4-6`。A 为 v2.5.11 `df6fdf1`，B 为 v2.6 工作区。按 AB、BA、AB 顺序运行，保留全部轮次。共 88 项，每项 3 对，计 528 条记录：[逐轮数据](benchmarks/v2.6/full-ticks.csv) · [汇总](benchmarks/v2.6/full-summary.csv)。64 项技能与效果场景中，61 项的分配次数和字节数中位数均相同（按示例输出精度）。
+
+每轮先算 `B / A - 1`，再取三轮中位数，正数表示耗时增加。两版各自耗时列为独立中位数，单位 ms；其比值可能与配对变化不同，甚至方向不同。表内均为 10,000 Actor。Data 统计整批操作，其他行统计 Tick P50。
+
+| 场景 | A | B | 配对变化 |
+|---|---:|---:|---:|
+| 串行移动 | 5.729 | 5.921 | +2.59% |
+| 串行组合 | 17.290 | 15.741 | -2.96% |
+| 串行权限撤销 | 15.408 | 15.924 | +3.15% |
+| 并行组合 | 10.173 | 9.662 | -4.45% |
+| 并行定时器 | 8.355 | 9.639 | +2.12% |
+| 属性结算 | 1.590 | 1.588 | -2.89% |
+| 技能混战 | 41.412 | 42.628 | -1.65% |
+| 持续引导 | 24.762 | 26.045 | +4.01% |
+| 效果混战 | 42.916 | 41.243 | -4.83% |
+| 效果长刷新 | 4.334 | 4.314 | -0.15% |
+
+**波动与复测。** 首轮矩阵中，千人未使用技能（+31.58%）和万人批量驱散（+11.12%）超过 +5%。另做 5 对、每组 300 样本的专项测试，顺序 AB/BA 交替。只在临时示例中筛选 `UnusedActors`、`RepeatedInterrupt` 和 `MassDispel`，调度器沿用原二进制。两项分别为 -0.03%、-0.84%，未复现同等幅度的回退。千人反复中断分配从初测 80.0 / 1104.1 B 每 Tick 变为复测两版均 368.0 B。万人并行定时器复测 +0.84%，两版 P99 为 30.881 / 24.311 ms。原矩阵存在超过 100 ms 的尾延迟尖峰，原因未定位。串行移动、权限撤销、持续引导等仍有三轮同向的小幅上升，无法据此保证零开销。[复测逐轮数据](benchmarks/v2.6/probes-ticks.csv) · [复测汇总](benchmarks/v2.6/probes-summary.csv)
+
+**复现主矩阵。** 两个独立目录使用相同命令构建，保留各自的 `target`。调度器使用单线程 schedule executor，串行和并行均配置 3 个 worker，非空并行场景核验任务实际提交。常规场景 100 样本，Data 每轮一次。效果长场景各 10,000 Tick；技能长期引导 1 Actor / 100,000 Tick，长期混战 128 Actor / 10,000 Tick，延迟按原示例分段采样。CSV 中空白表示未测。
+
+```sh
+# 分别在 A、B 中执行
+cargo build --release --locked --features ability-gameplay,parallel-dispatch --example perf
+cargo build --release --locked --features ability-gameplay --example gameplay_perf --example effect_perf --example data_perf
+# 在 B 中执行，首个参数指向 A 的产物
+python3 scripts/runtime_ab.py ../v2511/target/release/examples target/release/examples out-v26
+```
+
+## v2.6 Parts 捕获与恢复（2026-12-24）
+
+ARM64 Linux，Rust 1.95.0，Release，默认 feature 加 `ability-gameplay`。每场景预热 3 次，采样 100 次，按最近秩计算分位数。每次从同一源 World 捕获，恢复到独立的新 World。计时包含捕获、实体映射、准备（校验和构建组件与索引）及安装。排除创建 App、预建实体和映射表、销毁 World 及宿主存储开销。总耗时按每次实际起止时间统计。
+
+```sh
+cargo run --release --locked --features ability-gameplay --example parts_perf -- 1000 100
+target/release/examples/parts_perf 10000 100
+```
+
+`core` 使用刚生成的原型 player。`gameplay` 为所有 Actor 挂载属性与标签，均分为冷却等待、带绑定增益的 Toggle、周期 Channel、长准备 Cast，执行一次 FixedUpdate 和 Last 后捕获。单位 ms，四阶段列为 P50。
+
+| 场景 | Actor | 捕获 | 映射 | 准备 | 安装 | 总 P50 | 总 P95 | 总 P99 | 最大 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| core | 1,000 | 0.197 | 0.067 | 0.655 | 0.145 | 1.067 | 1.241 | 1.747 | 2.211 |
+| gameplay | 1,000 | 0.629 | 0.253 | 3.039 | 1.425 | 5.345 | 6.118 | 6.438 | 19.434 |
+| core | 10,000 | 3.896 | 0.799 | 9.452 | 3.008 | 17.175 | 17.604 | 17.771 | 18.270 |
+| gameplay | 10,000 | 7.088 | 3.307 | 26.725 | 13.345 | 50.777 | 62.600 | 75.226 | 233.189 |
+| core 复测 | 10,000 | 3.639 | 0.819 | 9.402 | 3.310 | 17.315 | 229.072 | 249.470 | 284.766 |
+| gameplay 复测 | 10,000 | 6.998 | 3.264 | 26.638 | 14.163 | 51.263 | 57.636 | 61.379 | 63.298 |
+
+两轮万人场景的中位数接近，准备阶段约占一半。尾延迟波动明显：首轮 gameplay 安装最大 197.970 ms，复测 core 捕获和安装最大分别为 268.756 和 236.312 ms。尖峰原因未定位，不能据此承诺帧内完成。本表仅测显式调用 Parts 的成本，未对比未调用时的 Tick 性能。
+
 ## Gameplay Effect System 动态调度回归修复（v2.4.8，2026-12-22）
 
 v2.4.8 针对 v2.4.7 在动态负载上的回退做了三类改动：`EffectSchedule` 改为槽位索引 + 空闲槽/桶缓冲复用 + 内部非加密哈希，刷新通过 `reschedule` 原地更新截止 Tick/代次并只移动桶项；权限校验借用 `EffectPermissions` 字段，只在提交 `CapabilityUpdate::Set` 时构造一次 `PermissionSource`；`TagContribution.tags` 内联 `SmallVec<[TagId; 2]>`，延迟权限缓冲复用容量。同时修正压测口径：原 `long_refresh` 场景只施加长时效果而从未刷新，实际测的是空闲维护；现拆为 `long_refresh`（每 Tick 真实刷新全部 Actor）与 `long_duration_idle`（空闲对照），长周期场景强制至少采样 10,000 Tick；周期毒拆分为 `poison_synchronized`（全部 Actor 同 Tick 施加，周期同相位）与 `poison_staggered`（对半错峰施加，保持原周期定义），并新增 `EffectPerfStats` 分阶段耗时列。

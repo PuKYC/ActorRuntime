@@ -81,7 +81,7 @@ impl From<ActorEvent> for KernelEvent {
 }
 
 impl KernelEvent {
-    fn public(&self) -> Option<ActorEvent> {
+    pub(crate) fn public(&self) -> Option<ActorEvent> {
         Some(match *self {
             Self::Move => ActorEvent::Move,
             Self::Stop => ActorEvent::Stop,
@@ -116,7 +116,7 @@ pub(crate) enum InternalAbilityEvent {
 pub(crate) struct ActorContext {
     pub(crate) permissions: PermissionView,
     pub(crate) intents: Intents,
-    last_action: u64,
+    pub(crate) last_action: u64,
 }
 
 impl ActorContext {

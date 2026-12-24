@@ -5,6 +5,7 @@ pub mod builder;
 pub mod calculation;
 pub mod id;
 pub mod modifier;
+pub mod parts;
 pub mod plugin;
 pub mod registry;
 pub mod set;
@@ -13,6 +14,7 @@ pub use builder::{AttributeBuildError, AttributeBuilder, AttributeRegistryBuilde
 pub use calculation::calculate_attribute;
 pub use id::{AttributeDefinition, AttributeId, AttributeKind};
 pub use modifier::{AttributeModifier, ModifierOp};
+pub use parts::{AttributeModifierParts, AttributeParts, AttributeValueParts, AttributeView};
 pub use plugin::{AttributeChanged, AttributePlugin, AttributesPlugin, settle_attributes};
 pub use registry::AttributeRegistry;
 pub use set::{AttributeChange, AttributeSet, AttributeValue};

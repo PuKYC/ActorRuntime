@@ -16,6 +16,32 @@ fn registry() -> TagRegistry {
 }
 
 #[test]
+fn restoring_tags_preserves_order_and_rejects_invalid_contributions() {
+    let registry = registry();
+    let fire = registry.id("Damage.Magic.Fire").unwrap();
+    let ice = registry.id("Damage.Magic.Ice").unwrap();
+    let mut parts = TagParts::new();
+    parts
+        .contributions
+        .push(TagContributionParts::new(SourceToken(9), [ice, fire]));
+    parts
+        .contributions
+        .push(TagContributionParts::new(SourceToken(2), [fire]));
+    let set = TagSet::from_parts(&registry, parts.clone()).unwrap();
+    assert_eq!(set.into_parts(), parts);
+    for invalid in [
+        TagContributionParts::new(SourceToken(2), [ice]),
+        TagContributionParts::new(SourceToken(3), []),
+        TagContributionParts::new(SourceToken(3), [ice, fire, ice]),
+        TagContributionParts::new(SourceToken(3), [TagId::from_raw(u32::MAX)]),
+    ] {
+        let mut bad = parts.clone();
+        bad.contributions.push(invalid);
+        assert!(TagSet::from_parts(&registry, bad).is_err());
+    }
+}
+
+#[test]
 fn builder_auto_registers_parents_and_validates_hierarchy() {
     let registry = registry();
     for name in [

@@ -35,6 +35,37 @@ Attribute、Effect、Tags 等可选模块通过 Bevy 组件、资源和 [`ActorS
 
 默认启用 `assets-json`、`attributes`、`tags`；`effects`（依赖 `attributes` 与 `tags`）和 `ability-gameplay`（依赖 `attributes`、`tags` 与 `effects`）是独立可选模块，包含在 `full` 中但不进入 `default`。关闭默认 feature 后，JSON 加载器及其依赖不会编译，但 `ActorBuilder`、typed 图、`spawn_actor` 和 `ActorRuntimePlugin` 仍可用；[tests/builder.rs](<tests/builder.rs>) 覆盖这条路径，未启用 `ability-gameplay` 或未声明 Gameplay 定义的技能始终保持原有行为。
 
+## Runtime Parts 与恢复（v2.6）
+
+`actor_runtime::parts` 提供逻辑状态的只读访问和独立的 Rust 数据。宿主负责存储格式、版本迁移、稳定实体 ID 和定义版本匹配。运行时 ID 仅在相同编译定义下有意义；`machine_id` 相同并不能保证定义相同。无需开启 JSON 或 serde。
+
+```rust
+use actor_runtime::{prelude::*, prototype};
+use bevy::prelude::*;
+
+let setup = || {
+    let mut app = App::new();
+    app.insert_resource(prototype().unwrap()).add_plugins(ActorRuntimePlugin);
+    app
+};
+let mut src = setup();
+let player = src.world().resource::<ActorRuntime>().archetype_id("player").unwrap();
+let old = spawn_actor(src.world_mut(), player).unwrap();
+let parts = WorldParts::capture(src.world()).unwrap();
+let saved = parts.try_map_entities(|e| (e == old).then_some(42_u64).ok_or(e)).unwrap();
+
+let mut dst = setup();
+let new = dst.world_mut().spawn_empty().id();
+let mapped = saved.try_map_entities(|id| (id == 42).then_some(new).ok_or(id)).unwrap();
+let plan = mapped.prepare(dst.world_mut()).unwrap();
+assert_eq!(plan.apply().actors, 1);
+```
+
+- 在 `FixedUpdate` 之外调用 `capture`，最好在 `Last` 收取消息后。已进入 Inbox 的 Actor/权限消息会保留；未读取的请求返回 `PendingExternalMessages`，等待正常收取后再试。进行中的技能授权、绑定回执及清理工作不能跨边界恢复。隔离 Actor 不支持导出。
+- 目标运行时需在 Tick 0，使用相同定义、插件顺序、固定步长及命名空间，且没有已安装的运行时组件。先创建所有目标实体（包括外部引用），再映射每个引用。`prepare` 独占借用 World，校验失败或丢弃计划不会写入。`apply` 期间宿主观察器不得销毁目标或修改运行时。可用 `restore` 合并这两步。
+- 捕获包含已挂载的属性、标签、效果及技能组件，也包括非 Actor 目标。保留源令牌及计数器；宿主手动分配的令牌应避开插件保留区间。效果贡献只恢复一次，冷却由受保护的效果实例重建。不会重放技能费用、周期执行或上次 Tick 输出。`ActorInstance::from_parts` 只构造独立组件，安装定时器和跨实体绑定请使用完整的 World API。
+- `cargo run --release --example parts_perf -- 10000` 分别测量捕获、映射、准备与安装。只有显式调用 Parts API 才会扫描 World。
+
 ## 持续性能基准
 
 [GitHub Actions 性能工作流](<.github/workflows/performance.yml>)在 PR 中配对测试基线与候选版本，推送到 `main` 时记录该版本，也可手动触发。在 Actions → Performance 的 Summary 查看延迟与分配，下载 Artifact 查看每次运行的 CSV。[测试口径与本地复现](<PERFORMANCE.md#github-actions-持续性能基准>)。

@@ -56,7 +56,7 @@ pub struct ActorInstance {
     pub(super) sources: BTreeMap<SourceToken, PermissionSource>,
     pub(super) modifiers: MovementModifiers,
     pub(super) spawn_tick: u64,
-    fault: Option<String>,
+    pub(super) fault: Option<String>,
     #[cfg(feature = "ability-gameplay")]
     pub(super) activation_grants: Vec<AbilityActivationGrant>,
     #[cfg(feature = "ability-gameplay")]

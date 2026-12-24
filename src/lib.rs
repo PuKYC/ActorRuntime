@@ -12,6 +12,7 @@ mod core;
 mod dispatcher;
 #[cfg(feature = "effects")]
 pub mod effects;
+pub mod parts;
 mod perf;
 mod permissions;
 pub mod prelude;
@@ -75,6 +76,7 @@ pub use effects::{
     ModifierSources, PeriodFailurePolicy, PeriodPolicy, RemovalPolicy, RemovalReason, StackScope,
     StackingPolicy,
 };
+pub use parts::*;
 pub use perf::Sections as DispatchSections;
 pub use permissions::{MovementModifiers, PermissionSource, SourceToken, SourceTokenAllocator};
 pub use prototype::prototype;

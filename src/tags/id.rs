@@ -9,6 +9,14 @@ impl TagId {
     pub const fn index(self) -> usize {
         self.0 as usize
     }
+
+    /// Construct a tag identifier from its raw registry index.
+    ///
+    /// IDs are validated against a [`TagRegistry`](super::TagRegistry) when
+    /// restored from public Parts.
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 }
 
 /// Shared read-only definition of one tag. Hierarchy is resolved when the

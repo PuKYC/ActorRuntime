@@ -11,6 +11,7 @@ use super::{EffectDeadline, EffectInstanceId, EffectRequest};
 /// but keep their allocated capacity between ticks.
 #[derive(Resource, Default)]
 pub(crate) struct EffectScratch {
+    pub(crate) request_cursor: bevy::ecs::message::MessageCursor<EffectRequest>,
     pub(crate) requests: Vec<EffectRequest>,
     pub(crate) deadlines: Vec<EffectDeadline>,
     pub(crate) removals: Vec<EffectInstanceId>,

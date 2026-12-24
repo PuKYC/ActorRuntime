@@ -10,6 +10,14 @@ impl AttributeId {
     pub const fn index(self) -> usize {
         self.0 as usize
     }
+
+    /// Construct an attribute identifier from its raw registry index.
+    ///
+    /// IDs are validated against an [`AttributeRegistry`](super::AttributeRegistry)
+    /// when restored from public Parts.
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 }
 
 /// Behavior class of an attribute.

@@ -2,6 +2,8 @@
 //! attributes, tags, permissions, durations, periods, stacking, and requests.
 
 mod active;
+pub mod parts;
+pub use parts::{ActiveEffectParts, ActiveEffectsParts, EffectRuntimeParts};
 mod application;
 pub mod builder;
 mod contribution;
